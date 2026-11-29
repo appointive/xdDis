@@ -27,6 +27,7 @@ fn main() -> eframe::Result {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1376.0, 850.0])
                 .with_min_inner_size([960.0, 620.0])
+                .with_icon(theme::brand_icon())
                 .with_decorations(!cfg!(windows)),
             ..Default::default()
         },

@@ -4,6 +4,26 @@ use eframe::egui::{
 };
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(24, 24, 25);
+
+pub fn brand_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../assets/xddis-icon.png"))
+        .expect("embedded xdDis icon is a valid PNG")
+}
+
+fn brand_texture(context: &egui::Context) -> egui::TextureHandle {
+    let key = egui::Id::new("xddis-brand-texture");
+    if let Some(texture) = context.data(|data| data.get_temp(key)) {
+        return texture;
+    }
+    let icon = brand_icon();
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    let texture = context.load_texture("xdDis logo", image, egui::TextureOptions::LINEAR);
+    context.data_mut(|data| data.insert_temp(key, texture.clone()));
+    texture
+}
 pub const HEADER: Color32 = Color32::from_rgb(29, 29, 31);
 pub const SIDEBAR: Color32 = Color32::from_rgb(27, 27, 29);
 pub const RAIL: Color32 = Color32::from_rgb(21, 21, 23);
@@ -133,16 +153,12 @@ impl Icon {
         };
         match self {
             Self::Brand => {
-                line(&[
-                    (-0.35, -0.44),
-                    (0.15, -0.44),
-                    (0.45, -0.14),
-                    (0.45, 0.39),
-                    (-0.07, 0.39),
-                ]);
-                line(&[(-0.31, 0.39), (-0.47, 0.39), (-0.47, -0.26)]);
-                line(&[(-0.23, -0.14), (-0.35, 0.0), (-0.23, 0.14)]);
-                line(&[(0.10, -0.14), (0.23, 0.0), (0.10, 0.14)]);
+                painter.image(
+                    brand_texture(painter.ctx()).id(),
+                    Rect::from_center_size(center, vec2(size, size)),
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
             }
             Self::Folder => {
                 line(&[

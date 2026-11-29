@@ -1,14 +1,16 @@
 # xdDis
 
+![xdDis wordmark and a violet control-flow graph](docs/images/xddis-banner.png)
+
 **A disassembler and static analysis workbench written in Rust.**
 
-Inspect machine code in the desktop app or export analysis from the command line. xdDis uses built-in Rust decoders for x86, x86-64, AArch64, and RISC-V. It connects disassembly, intermediate representation (IR), control-flow graphs, and cross-references to the addresses they describe.
+Open a binary, follow a branch or cross-reference, and inspect the same address in disassembly, intermediate representation (IR), or a control-flow graph. On x86 and x86-64, you can also follow the reconstructed C pseudocode back to its instructions. Both the desktop app and the CLI use xdDis's built-in Rust decoders.
 
-[Quick start](#quick-start) · [Desktop](#desktop-workflow) · [Command line](#command-line) · [Architecture support](#architecture-support) · [Plugins](docs/plugins.md)
+[Quick start](#quick-start) · [Desktop](#desktop-workflow) · [Command line](#command-line) · [Architecture support](#architecture-support) · [Plugins](#plugins-and-project-resources)
 
 ## Quick start
 
-From the project directory, build with stable Rust and Cargo. On Windows with the MSVC Rust toolchain, install the Visual Studio C++ Build Tools for the native linker.
+From the project directory, build with stable Rust and Cargo. On Windows with the MSVC Rust toolchain, install the Visual Studio C++ Build Tools and a Windows SDK to link the executable and embed its icon.
 
 ```sh
 cargo build --release --locked --features gui --bins
@@ -20,6 +22,10 @@ cargo build --release --locked --features gui --bins
 | Linux or macOS | `./target/release/xddis-gui` | `./target/release/xddis --help` |
 
 For a CLI-only build, run `cargo build --release --locked --bin xddis`. You can also pass a binary path as the first argument when launching the desktop app.
+
+```powershell
+./target/release/xddis-gui.exe ./program.exe
+```
 
 ## Desktop workflow
 
@@ -117,5 +123,6 @@ The desktop **Plugins** catalog (`Ctrl+Shift+X`) installs local `.wasm` and `.wa
 - [Bundled Indirect Transfers example](examples/plugins/indirect-transfers.wat)
 - [Roadmap and project ideas](IDEAS.md)
 - [Security policy and private reporting](SECURITY.md)
+- [Logo artwork](docs/images/xddis-logo.png) and [Windows icon](assets/xddis.ico)
 
 Run the test suite with `cargo test --locked --features gui`.
