@@ -1,0 +1,382 @@
+use super::{Abi, Exit, lift, lift_x86, recovered_addresses};
+use crate::{
+    analysis::{Analysis, DecodeIssue, EdgeKind, RecoveryMethod},
+    debug::DebugSymbols,
+    decode::Flow,
+    image::Mode,
+};
+use serde::Serialize;
+use std::fmt;
+
+/// A low-level function view before C control-flow structuring. Operands retain
+/// machine widths and recovered names, and the IR may contain opaque operations.
+#[derive(Debug, Serialize)]
+pub struct IrFunction {
+    pub entry: u64,
+    pub name: String,
+    pub architecture: Mode,
+    pub blocks: Vec<IrBlock>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IrBlock {
+    pub address: u64,
+    pub recovered: bool,
+    pub operations: Vec<IrOperation>,
+    pub terminator: IrTerminator,
+}
+
+impl IrBlock {
+    pub fn header(&self) -> String {
+        let suffix = if self.recovered {
+            "  // Recovered code, incoming state unknown"
+        } else {
+            ""
+        };
+        format!("bb_{:x}:{suffix}", self.address)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct IrOperation {
+    pub address: u64,
+    pub text: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct IrTerminator {
+    pub address: u64,
+    #[serde(flatten)]
+    pub exit: IrExit,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IrExit {
+    Return {
+        value: Option<String>,
+    },
+    Jump {
+        target: u64,
+    },
+    IndirectJump {
+        operand: String,
+    },
+    Branch {
+        condition: String,
+        taken: u64,
+        other: u64,
+    },
+    Switch {
+        table_address: u64,
+        default_target: u64,
+        case_targets: Vec<u64>,
+    },
+    Stop {
+        effect: String,
+    },
+    DecodeGap {
+        resume_at: u64,
+        method: RecoveryMethod,
+    },
+}
+
+pub fn lift_ir(
+    report: &Analysis,
+    mode: Mode,
+    entry: u64,
+    abi: Abi,
+    symbols: Option<&DebugSymbols>,
+) -> Option<IrFunction> {
+    let name = symbols
+        .and_then(|symbols| symbols.function(entry))
+        .map(|function| function.name.as_str())
+        .or_else(|| {
+            report
+                .functions
+                .get(&entry)
+                .map(|function| function.name.as_str())
+        })
+        .map_or_else(|| format!("sub_{entry:x}"), str::to_owned);
+    let mut blocks = if mode.is_x86() {
+        let lifted = lift_x86(report, mode, entry, abi, symbols, lift::View::Ir)?;
+        lifted
+            .blocks
+            .into_iter()
+            .map(|(address, block)| (address, block, false))
+            .chain(
+                lifted
+                    .recovered_blocks
+                    .into_iter()
+                    .map(|(address, block)| (address, block, true)),
+            )
+            .map(|(address, block, recovered)| {
+                let operations = block
+                    .body
+                    .into_iter()
+                    .map(|line| {
+                        let address = line
+                            .address
+                            .expect("lifted operations have a source instruction");
+                        let flow = report
+                            .instructions
+                            .get(&address)
+                            .map(|instruction| instruction.flow);
+                        IrOperation {
+                            address,
+                            text: format_operation(&line.text, flow),
+                        }
+                    })
+                    .collect();
+                let exit = if let Some(table) = report.jump_tables.get(&block.exit_address) {
+                    IrExit::Switch {
+                        table_address: table.address,
+                        default_target: table.default_target,
+                        case_targets: table.case_targets.clone(),
+                    }
+                } else {
+                    match block.exit {
+                        Exit::Return(value) => IrExit::Return {
+                            value: (!value.is_empty()).then_some(value),
+                        },
+                        Exit::Switch(_) => {
+                            unreachable!("structured switches are generated only for C")
+                        }
+                        Exit::Goto(target) => IrExit::Jump { target },
+                        Exit::DecodeGap { resume_at, method } => {
+                            IrExit::DecodeGap { resume_at, method }
+                        }
+                        Exit::Branch {
+                            condition,
+                            taken,
+                            other,
+                        } => IrExit::Branch {
+                            condition,
+                            taken,
+                            other,
+                        },
+                        Exit::Stop(effect) => match effect
+                            .strip_prefix("__jump(")
+                            .and_then(|operand| operand.strip_suffix(");"))
+                        {
+                            Some(operand) => IrExit::IndirectJump {
+                                operand: operand.to_owned(),
+                            },
+                            None => IrExit::Stop {
+                                effect: format_operation(&effect, None),
+                            },
+                        },
+                    }
+                };
+                IrBlock {
+                    address,
+                    recovered,
+                    operations,
+                    terminator: IrTerminator {
+                        address: block.exit_address,
+                        exit,
+                    },
+                }
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let reachable = report.reachable_blocks(entry);
+        let after_gaps = recovered_addresses(report, entry, &reachable);
+        reachable
+            .into_iter()
+            .map(|address| control_flow_block(report, mode, address, false))
+            .chain(
+                after_gaps
+                    .into_iter()
+                    .map(|address| control_flow_block(report, mode, address, true)),
+            )
+            .collect::<Vec<_>>()
+    };
+    blocks.sort_unstable_by_key(|block| block.address);
+    (!blocks.is_empty()).then_some(IrFunction {
+        entry,
+        name,
+        architecture: mode,
+        blocks,
+    })
+}
+
+fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bool) -> IrBlock {
+    if let Some(DecodeIssue::Resynchronized { resume_at, method }) = report.issues.get(&address) {
+        return IrBlock {
+            address,
+            recovered,
+            operations: Vec::new(),
+            terminator: IrTerminator {
+                address,
+                exit: IrExit::DecodeGap {
+                    resume_at: *resume_at,
+                    method: *method,
+                },
+            },
+        };
+    }
+    let block = &report.blocks[&address];
+    let mut operations = Vec::new();
+    let mut last = address;
+    let mut exit = block
+        .successors
+        .iter()
+        .find(|edge| edge.kind != EdgeKind::Recovery)
+        .map_or_else(
+            || IrExit::Stop {
+                effect: if block.instruction_count == 0 {
+                    "unknown instruction semantics".to_owned()
+                } else {
+                    "no decoded successor".to_owned()
+                },
+            },
+            |edge| IrExit::Jump {
+                target: edge.target,
+            },
+        );
+    for instruction in report.block_instructions(block) {
+        last = instruction.address;
+        let text = match instruction.flow {
+            Flow::Next => format!("asm {:?}", instruction.text),
+            Flow::Call {
+                target: Some(target),
+            } => {
+                let name = report
+                    .functions
+                    .get(&target)
+                    .map_or_else(|| format!("{target:#x}"), |function| function.name.clone());
+                format!("call {name}")
+            }
+            Flow::Call { target: None } => format!("call_indirect machine({:?})", instruction.text),
+            flow => {
+                exit = match flow {
+                    Flow::Return => IrExit::Return { value: None },
+                    Flow::Jump {
+                        target: Some(target),
+                    } => IrExit::Jump { target },
+                    Flow::Jump { target: None } => IrExit::IndirectJump {
+                        operand: format!("machine({:?})", instruction.text),
+                    },
+                    Flow::Conditional { target } => IrExit::Branch {
+                        condition: format!("machine_condition({:?})", instruction.text),
+                        taken: target,
+                        other: instruction.fallthrough(mode),
+                    },
+                    Flow::Stop => IrExit::Stop {
+                        effect: format!("asm {:?}", instruction.text),
+                    },
+                    _ => unreachable!(),
+                };
+                break;
+            }
+        };
+        operations.push(IrOperation {
+            address: last,
+            text,
+        });
+    }
+    IrBlock {
+        address,
+        recovered,
+        operations,
+        terminator: IrTerminator {
+            address: last,
+            exit,
+        },
+    }
+}
+
+fn format_operation(statement: &str, flow: Option<Flow>) -> String {
+    let statement = statement.strip_suffix(';').unwrap_or(statement);
+    if let Some(operands) = statement
+        .strip_prefix("__asm(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        return format!("asm {operands}");
+    }
+    if let Some(target) = statement
+        .strip_prefix("__call(")
+        .and_then(|value| value.strip_suffix(')'))
+    {
+        let op = if matches!(flow, Some(Flow::Call { target: None })) {
+            "call_indirect"
+        } else {
+            "call"
+        };
+        return format!("{op} {target}");
+    }
+    for op in ["cmp", "test"] {
+        if let Some((width, operands)) = statement
+            .strip_prefix("__")
+            .and_then(|value| value.strip_prefix(op))
+            .and_then(|value| value.split_once('('))
+        {
+            return format!(
+                "flags = {op}.{width} {}",
+                operands.strip_suffix(')').unwrap_or(operands)
+            );
+        }
+    }
+    statement.to_owned()
+}
+
+impl fmt::Display for IrExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Return { value: Some(value) } => write!(f, "ret {value}"),
+            Self::Return { value: None } => f.write_str("ret"),
+            Self::Jump { target } => write!(f, "jump bb_{target:x}"),
+            Self::IndirectJump { operand } => write!(f, "jump_indirect {operand}"),
+            Self::Branch {
+                condition,
+                taken,
+                other,
+            } => write!(f, "branch {condition}, bb_{taken:x}, bb_{other:x}"),
+            Self::Stop { effect } => write!(f, "stop {effect}"),
+            Self::DecodeGap { resume_at, method } => write!(
+                f,
+                "decode_gap  // Unknown semantics, resume candidate bb_{resume_at:x} ({})",
+                method.label()
+            ),
+            Self::Switch {
+                table_address,
+                default_target,
+                case_targets,
+            } => {
+                write!(f, "switch {table_address:#x} [")?;
+                for (index, target) in case_targets.iter().enumerate() {
+                    if index != 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{index}:bb_{target:x}")?;
+                }
+                write!(f, "] (out of range → bb_{default_target:x})")
+            }
+        }
+    }
+}
+
+impl fmt::Display for IrFunction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "fn {} @ {:#x} [{}]",
+            self.name.escape_debug(),
+            self.entry,
+            self.architecture.label()
+        )?;
+        for block in &self.blocks {
+            writeln!(f, "\n{}", block.header())?;
+            for operation in &block.operations {
+                writeln!(f, "  {:#018x}  {}", operation.address, operation.text)?;
+            }
+            writeln!(
+                f,
+                "  {:#018x}  {}",
+                block.terminator.address, block.terminator.exit
+            )?;
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,121 @@
+# xdDis
+
+**A disassembler and static analysis workbench written in Rust.**
+
+Inspect machine code in the desktop app or export analysis from the command line. xdDis uses built-in Rust decoders for x86, x86-64, AArch64, and RISC-V. It connects disassembly, intermediate representation (IR), control-flow graphs, and cross-references to the addresses they describe.
+
+[Quick start](#quick-start) · [Desktop](#desktop-workflow) · [Command line](#command-line) · [Architecture support](#architecture-support) · [Plugins](docs/plugins.md)
+
+## Quick start
+
+From the project directory, build with stable Rust and Cargo. On Windows with the MSVC Rust toolchain, install the Visual Studio C++ Build Tools for the native linker.
+
+```sh
+cargo build --release --locked --features gui --bins
+```
+
+| Platform | Open the desktop app | Check the CLI |
+| --- | --- | --- |
+| Windows (PowerShell) | `./target/release/xddis-gui.exe` | `./target/release/xddis.exe --help` |
+| Linux or macOS | `./target/release/xddis-gui` | `./target/release/xddis --help` |
+
+For a CLI-only build, run `cargo build --release --locked --bin xddis`. You can also pass a binary path as the first argument when launching the desktop app.
+
+## Desktop workflow
+
+1. Choose **File → Open Binary** or drop a binary into the window. Analysis runs in the background.
+2. Select a function in **Explorer**. Use **Go to Function** (`Ctrl+P`) to jump by name or address.
+3. Inspect the same function in **Disassembly**, **IR**, **Graph**, or **Cross-References**. For x86 and x86-64, **C Pseudocode** shows reconstructed code and **Split View** keeps the disassembly and pseudocode in sync.
+
+![xdDis showing a recovered switch statement and its argument types in the C Pseudocode view](docs/images/xddis-desktop.png)
+
+*The desktop app showing C pseudocode recovered from an x86-64 jump table.*
+
+| I want to… | Where to go |
+| --- | --- |
+| Trace a branch or call | Follow the target in **Disassembly**. In **Graph**, drag to pan, scroll to zoom, or double-click a block to open its instructions. |
+| See which locations reference an address | Open **Cross-References** for the selected function or instruction. |
+| Match pseudocode or IR to machine code | Click an address-linked row. In **Split View**, selecting an instruction or a mapped C line scrolls the other pane to the corresponding address. |
+| Follow code recovered after a decode gap | Click the resume address in **IR** or **C Pseudocode**. Use **Back to gap** to return. |
+| Copy the reconstructed code | Use the copy button in **C Pseudocode**. |
+| Search strings, imports, exports, or instruction text | Open **Binary Search** with `Ctrl+Shift+F`, choose a category, and press Enter. |
+| Load symbols from another directory | Use **File → Load Symbols** and choose the matching debug file. |
+| Inspect a different universal Mach-O slice | Use **File → Architecture**. |
+
+Use `Ctrl+O` to open a file, `Ctrl+F` to focus the Explorer filter, `Ctrl+Shift+P` for the command palette, and `Alt+Left` / `Alt+Right` for navigation history.
+
+<details>
+<summary>Debug symbols and search coverage</summary>
+
+xdDis can read a matching PDB next to a PE image and validates it against the GUID and age in the CodeView record. It also reads embedded DWARF, ELF debug files named by `.gnu_debuglink` beside the binary or in its `.debug` subdirectory, and sibling Mach-O `.dSYM` bundles. Separate DWARF files are matched using the debug link checksum, ELF build ID, or Mach-O UUID as applicable.
+
+For a dSYM bundle, select its object under `Contents/Resources/DWARF/` in the desktop file picker. The CLI also accepts the bundle directory. Matching symbols can supply function names and declarations for arguments and locals. When a variable location cannot be resolved, its declaration may still be available and the affected access keeps its inferred or machine-level form.
+
+Binary Search displays up to 500 matches. String search covers null-terminated sequences of at least five printable ASCII characters, including those encoded as UTF-16LE, in file-backed non-code regions. Instruction results and incoming references reflect the portion of the binary analyzed.
+
+</details>
+
+## Command line
+
+The examples use `xddis` on your PATH. You can substitute the executable path from [Quick start](#quick-start).
+
+| Command | Output |
+| --- | --- |
+| `xddis info program.exe` | Image layout, entry point, symbols, and imports |
+| `xddis disasm program.exe --count 24` | Instruction bytes and assembly from the entry point |
+| `xddis analyze program.exe --format json` | Versioned report with functions, blocks, references, and decode issues |
+| `xddis decompile program.exe --at main` | C pseudocode for the selected x86 or x86-64 function |
+| `xddis decompile program.exe --emit ir` | Address-linked IR from the entry point |
+| `xddis cfg program.exe --format dot` | Control-flow graph in Graphviz DOT format |
+| `xddis xrefs program.exe --to main` | References to the specified symbol or address |
+| `xddis plugin program.exe --module examples/plugins/indirect-transfers.wat` | Findings from the bundled WebAssembly plugin |
+
+Replace `program.exe` with your binary. Select a location with an exact symbol name, a decimal virtual address, or a `0x`-prefixed hexadecimal address. The `main` examples require that symbol to be present. Commands that accept `--at` default to the image entry when available.
+
+```sh
+xddis analyze program.exe --format json > analysis.json
+xddis decompile program.exe --at main --debug-symbols program.pdb
+xddis decompile program.exe --emit ir-json > function.ir.json
+xddis cfg program.exe --format dot > function.dot
+xddis disasm universal-app --arch aarch64 --count 16
+xddis disasm program.exe --syntax att --count 16
+xddis cfg code.bin --raw riscv64 --base 0x80000000
+```
+
+Use a Unix shell or PowerShell 7.4 or later for the redirection examples. Run `xddis <command> --help` for the options available to each command. Use `--entry` to add analysis starting points and `--max-instructions` to adjust the default 250,000-instruction budget.
+
+## Architecture support
+
+| Architecture | Binary formats | IR | C pseudocode |
+| --- | --- | --- | --- |
+| x86 and x86-64 | PE, ELF, Mach-O, raw | Lifted operations and control flow | Yes |
+| AArch64 | PE, ELF, Mach-O, raw | Control flow with assembly | — |
+| RISC-V 32 and 64 | ELF, raw | Control flow with assembly | — |
+
+The loader accepts little-endian images. Raw input is available through the CLI with `--raw x86`, `x64`, `aarch64`, `riscv32`, or `riscv64`. For linked images, `--arch` selects a universal Mach-O slice or verifies the architecture of a thin image. Automatic slice selection prefers x86-64, then x86, then AArch64.
+
+- **x86 and x86-64** share typed operands and register effects between decoding, analysis, and lifting. The decompiler recovers common branches, loops, and guarded x86-64 jump tables. It models selected SSE, AVX, and AVX-512 operations, including mixed-precision conversions, rounding, and per-lane masking.
+- **AArch64** includes selected SVE and SVE2 vector, predicate, and memory instructions and selected SME and SME2 outer-product, tile, and register-group instructions.
+- **RISC-V** supports 16-bit compressed and 32-bit encodings, including common integer, atomic, floating-point, and system-register instructions.
+
+<details>
+<summary>Analysis and decompilation limits</summary>
+
+Function discovery uses entry points, symbols, executable exports, and supported metadata such as PE exception tables, ELF `.eh_frame`, and Mach-O `LC_FUNCTION_STARTS`. Analysis follows direct control flow. On AArch64 and RISC-V, selected PC-relative instruction sequences can also provide code or data references. On x86-64, bounds-checked tables of relative offsets or absolute pointers can be recovered as ordered switch destinations. IR and JSON preserve slot order, including repeated destinations. The C view can group cases and recover a default branch and selector offsets.
+
+Instruction coverage varies by extension. Analysis reports overlapping instruction boundaries and decode issues. When there is enough evidence to resume after an unknown encoding, the recovered code is shown separately with a resume marker. Register and flag inference stops at the gap. Indirect targets may remain unresolved.
+
+Without matching debug information, the C view infers common integer and pointer types from Windows x64, System V x64, and x86 stack calling conventions. Unsupported operations may appear as `__asm(...)`, and control flow that cannot be structured may retain labels and jumps.
+
+</details>
+
+## Plugins and project resources
+
+The desktop **Plugins** catalog (`Ctrl+Shift+X`) installs local `.wasm` and `.wat` modules. A plugin reads a snapshot of the selected function and can return findings linked to instruction addresses. The CLI can run the same modules directly.
+
+- [Plugin API and authoring guide](docs/plugins.md)
+- [Bundled Indirect Transfers example](examples/plugins/indirect-transfers.wat)
+- [Roadmap and project ideas](IDEAS.md)
+- [Security policy and private reporting](SECURITY.md)
+
+Run the test suite with `cargo test --locked --features gui`.

@@ -1,0 +1,228 @@
+use xddis::{
+    analysis::{EdgeKind, FunctionSource, Options, ReferenceKind, analyze},
+    decode::Flow,
+    decompile::{Abi, IrExit, decompile_with_abi, lift_ir},
+    image::{Image, Mode},
+};
+
+const BASE: u64 = 0x1000;
+
+fn relative_table() -> Vec<u8> {
+    let mut bytes = vec![0xcc; 0x51];
+    let dispatch = [
+        0x83, 0xf9, 2, // cmp ecx, 2
+        0x77, 0x1b, // ja 0x1020
+        0x89, 0xc8, // mov eax, ecx
+        0x48, 0x8d, 0x15, 0x32, 0, 0, 0, // lea rdx, [0x1040]
+        0x48, 0x63, 0x04, 0x82, // movsxd rax, dword [rdx + rax*4]
+        0x48, 0x01, 0xd0, // add rax, rdx
+        0xff, 0xe0, // jmp rax
+    ];
+    bytes[..dispatch.len()].copy_from_slice(&dispatch);
+    for offset in [0x20, 0x28, 0x50] {
+        bytes[offset] = 0xc3;
+    }
+    bytes[0x30..0x36].copy_from_slice(&[0xe8, 0x1b, 0, 0, 0, 0xc3]); // call 0x1050; ret
+    for (index, offset) in [-24_i32, -16, -24].into_iter().enumerate() {
+        let start = 0x40 + index * 4;
+        bytes[start..start + 4].copy_from_slice(&offset.to_le_bytes());
+    }
+    bytes
+}
+
+#[test]
+fn relative_table_discovers_cfg_cases_references_and_a_hidden_callee() {
+    let bytes = relative_table();
+    let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let table = &report.jump_tables[&0x1015];
+    assert_eq!(table.address, 0x1040);
+    assert_eq!(table.default_target, 0x1020);
+    assert_eq!(table.case_targets, [0x1028, 0x1030, 0x1028]);
+    assert_eq!(
+        report.instructions[&0x1015].flow,
+        Flow::Jump { target: None }
+    );
+    assert_eq!(
+        report.blocks[&0x1005]
+            .successors
+            .iter()
+            .map(|edge| (edge.kind, edge.target))
+            .collect::<Vec<_>>(),
+        [(EdgeKind::Case, 0x1028), (EdgeKind::Case, 0x1030)]
+    );
+    assert!(report.reachable_blocks(BASE).contains(&0x1030));
+    assert!(
+        report.functions[&0x1050]
+            .sources
+            .contains(&FunctionSource::DirectCall)
+    );
+    assert!(
+        report
+            .references_to(0x1028)
+            .iter()
+            .any(|reference| reference.source == 0x1015 && reference.kind == ReferenceKind::Branch)
+    );
+    assert!(
+        report
+            .references_to(0x1040)
+            .iter()
+            .any(|reference| reference.source == 0x1015 && reference.kind == ReferenceKind::Memory)
+    );
+    assert!(!report.instructions.contains_key(&0x1040));
+    let ir = lift_ir(&report, Mode::X64, BASE, Abi::WindowsX64, None).unwrap();
+    assert!(
+        matches!(&ir.blocks[1].terminator.exit, IrExit::Switch { table_address: 0x1040, case_targets, .. } if case_targets == &[0x1028, 0x1030, 0x1028])
+    );
+}
+
+#[test]
+fn rejects_tables_with_unproven_indices_bad_targets_or_alternate_entries() {
+    let bytes = relative_table();
+    let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+    assert!(
+        analyze(&image, &[0x1005], Options::default())
+            .unwrap()
+            .jump_tables
+            .is_empty()
+    );
+
+    let mut bypass = bytes.clone();
+    bypass[0x30..0x32].copy_from_slice(&[0xeb, 0xd3]); // case jumps back to 0x1005, bypassing the guard
+    let image = Image::raw(&bypass, Mode::X64, BASE).unwrap();
+    assert!(
+        analyze(&image, &[], Options::default())
+            .unwrap()
+            .jump_tables
+            .is_empty()
+    );
+
+    let mut unproven = bytes.clone();
+    unproven[5] = 0x88; // mov al, cl leaves the upper register bits unknown
+    let image = Image::raw(&unproven, Mode::X64, BASE).unwrap();
+    assert!(
+        analyze(&image, &[], Options::default())
+            .unwrap()
+            .jump_tables
+            .is_empty()
+    );
+
+    let mut invalid = bytes;
+    invalid[0x44..0x48].copy_from_slice(&0x1000_i32.to_le_bytes());
+    let image = Image::raw(&invalid, Mode::X64, BASE).unwrap();
+    assert!(
+        analyze(&image, &[], Options::default())
+            .unwrap()
+            .jump_tables
+            .is_empty()
+    );
+}
+
+#[test]
+fn resolves_a_guarded_absolute_pointer_table() {
+    let mut bytes = vec![0xcc; 0x50];
+    let dispatch = [
+        0x48, 0x83, 0xf9, 2, // cmp rcx, 2
+        0x73, 0x18, // jae 0x101e
+        0xff, 0x24, 0xcd, 0x40, 0x10, 0, 0, // jmp qword [rcx*8 + 0x1040]
+    ];
+    bytes[..dispatch.len()].copy_from_slice(&dispatch);
+    for offset in [0x1e, 0x20, 0x28] {
+        bytes[offset] = 0xc3;
+    }
+    bytes[0x40..0x48].copy_from_slice(&0x1020_u64.to_le_bytes());
+    bytes[0x48..0x50].copy_from_slice(&0x1028_u64.to_le_bytes());
+    let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    assert_eq!(report.jump_tables[&0x1006].case_targets, [0x1020, 0x1028]);
+}
+
+#[test]
+fn resolves_unsigned_offsets_with_a_table_displaced_from_the_origin() {
+    let mut bytes = relative_table();
+    bytes[0x0a] = 0x12; // lea rdx, [0x1020]
+    bytes[0x0e..0x12].copy_from_slice(&[0x8b, 0x44, 0x82, 0x20]); // mov eax, [rdx+rax*4+0x20]
+    for (index, offset) in [8_u32, 16, 8].into_iter().enumerate() {
+        let start = 0x40 + index * 4;
+        bytes[start..start + 4].copy_from_slice(&offset.to_le_bytes());
+    }
+    let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    assert_eq!(report.jump_tables[&0x1015].address, 0x1040);
+    assert_eq!(
+        report.jump_tables[&0x1015].case_targets,
+        [0x1028, 0x1030, 0x1028]
+    );
+}
+
+#[test]
+fn reconstructs_original_positive_and_negative_case_values_without_gotos() {
+    let mut body = relative_table();
+    body[0x28..0x2e].copy_from_slice(&[0xb8, 11, 0, 0, 0, 0xc3]);
+    body.resize(0x56, 0xcc);
+    body[0x50..0x56].copy_from_slice(&[0xb8, 12, 0, 0, 0, 0xc3]);
+    for (normalization, labels) in [
+        ([0x83, 0xe9, 10], ["10", "11", "12"]),   // sub ecx, 10
+        ([0x83, 0xc1, 3], ["-3", "-2", "-1"]),    // add ecx, 3
+        ([0x8d, 0x49, 0xf6], ["10", "11", "12"]), // lea ecx, [rcx - 10]
+    ] {
+        let bytes: Vec<_> = normalization
+            .into_iter()
+            .chain(body.iter().copied())
+            .collect();
+        let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let code = decompile_with_abi(&report, Mode::X64, BASE, Abi::WindowsX64).unwrap();
+        let text = code.to_string();
+        assert!(
+            text.contains("switch (") && text.contains("default:"),
+            "{text}"
+        );
+        for label in labels {
+            assert!(text.contains(&format!("case {label}:")), "{text}");
+        }
+        assert!(
+            !code.uses_goto && !text.contains("__switch_") && !text.contains("__jump("),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn recovers_negative_cases_when_dispatch_inherits_the_zero_extended_index() {
+    let mut body = relative_table();
+    body.copy_within(7..0x17, 5); // remove mov eax, ecx
+    body[8] = 0x34; // update the RIP-relative table address after moving lea
+    body[0x0f] = 0x8a; // movsxd rax, [rdx + rcx*4]
+    body[0x15..0x17].fill(0xcc);
+    body[0x28..0x2e].copy_from_slice(&[0xb8, 11, 0, 0, 0, 0xc3]);
+    body.resize(0x56, 0xcc);
+    body[0x50..0x56].copy_from_slice(&[0xb8, 12, 0, 0, 0, 0xc3]);
+    let bytes: Vec<_> = [0x83, 0xc1, 3] // add ecx, 3
+        .into_iter()
+        .chain(body)
+        .collect();
+    let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let code = decompile_with_abi(&report, Mode::X64, BASE, Abi::WindowsX64).unwrap();
+    let text = code.to_string();
+    for label in ["case -3:", "case -2:", "case -1:", "default:"] {
+        assert!(text.contains(label), "{text}");
+    }
+    assert!(!code.uses_goto && !text.contains("__jump("), "{text}");
+}
+
+#[test]
+fn keeps_dispatch_effects_when_a_case_returns_the_computed_target_register() {
+    let bytes = relative_table();
+    let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let text = decompile_with_abi(&report, Mode::X64, BASE, Abi::WindowsX64)
+        .unwrap()
+        .to_string();
+    assert!(
+        text.contains("switch (__switch_1005)") && text.contains("default:"),
+        "{text}"
+    );
+    assert!(text.contains("rax =") && text.contains("case 2:"), "{text}");
+}

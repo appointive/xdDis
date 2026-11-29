@@ -1,0 +1,151 @@
+use super::{bits, signed};
+use crate::{decode::Flow, image::Mode};
+
+pub(in crate::decode) fn flow(
+    bytes: &[u8],
+    address: u64,
+    mode: Mode,
+    mnemonic: &str,
+) -> Option<(Flow, bool)> {
+    let target = |displacement| mode.wrap_address(address.wrapping_add_signed(displacement));
+    let result = match bytes.len() {
+        2 => compressed(
+            u32::from(u16::from_le_bytes(bytes.try_into().ok()?)),
+            mode,
+            target,
+        ),
+        4 => standard(
+            u32::from_le_bytes(bytes.try_into().ok()?),
+            mode,
+            target,
+            mnemonic,
+        ),
+        _ => return None,
+    };
+    Some(result)
+}
+
+fn standard(word: u32, mode: Mode, target: impl Fn(i64) -> u64, mnemonic: &str) -> (Flow, bool) {
+    let rd = bits(word, 7, 5);
+    match word & 0x7f {
+        0x6f => {
+            let immediate = (bits(word, 31, 1) << 20)
+                | (bits(word, 21, 10) << 1)
+                | (bits(word, 20, 1) << 11)
+                | (bits(word, 12, 8) << 12);
+            (transfer(rd, Some(target(signed(immediate, 21)))), true)
+        }
+        0x63 => {
+            let immediate = (bits(word, 31, 1) << 12)
+                | (bits(word, 25, 6) << 5)
+                | (bits(word, 8, 4) << 1)
+                | (bits(word, 7, 1) << 11);
+            (
+                Flow::Conditional {
+                    target: target(signed(immediate, 13)),
+                },
+                true,
+            )
+        }
+        0x67 => {
+            let base = bits(word, 15, 5);
+            let immediate = signed(bits(word, 20, 12), 12);
+            let absolute = (base == 0).then(|| mode.wrap_address(immediate as u64) & !1);
+            if rd == 0 && matches!(base, 1 | 5) && immediate == 0 {
+                (Flow::Return, false)
+            } else {
+                (transfer(rd, absolute), false)
+            }
+        }
+        _ => (
+            match mnemonic {
+                "mret" | "sret" | "uret" | "dret" => Flow::Return,
+                "ebreak" | "unimp" => Flow::Stop,
+                _ => Flow::Next,
+            },
+            false,
+        ),
+    }
+}
+
+fn compressed(word: u32, mode: Mode, target: impl Fn(i64) -> u64) -> (Flow, bool) {
+    let function = bits(word, 13, 3);
+    match (word & 3, function) {
+        (1, 5) | (1, 1) if function == 5 || mode == Mode::RiscV32 => {
+            let immediate = (bits(word, 12, 1) << 11)
+                | (bits(word, 11, 1) << 4)
+                | (bits(word, 9, 2) << 8)
+                | (bits(word, 8, 1) << 10)
+                | (bits(word, 7, 1) << 6)
+                | (bits(word, 6, 1) << 7)
+                | (bits(word, 3, 3) << 1)
+                | (bits(word, 2, 1) << 5);
+            let rd = u32::from(function == 1);
+            (transfer(rd, Some(target(signed(immediate, 12)))), true)
+        }
+        (1, 6 | 7) => {
+            let immediate = (bits(word, 12, 1) << 8)
+                | (bits(word, 10, 2) << 3)
+                | (bits(word, 5, 2) << 6)
+                | (bits(word, 3, 2) << 1)
+                | (bits(word, 2, 1) << 5);
+            (
+                Flow::Conditional {
+                    target: target(signed(immediate, 9)),
+                },
+                true,
+            )
+        }
+        (2, 4) if bits(word, 2, 5) == 0 => {
+            let base = bits(word, 7, 5);
+            let link = bits(word, 12, 1);
+            let flow = match (link, base) {
+                (1, 0) => Flow::Stop, // C.EBREAK
+                (0, 1 | 5) => Flow::Return,
+                (0, 0) => Flow::Stop, // Reserved encoding.
+                _ => transfer(link, None),
+            };
+            (flow, false)
+        }
+        _ if word == 0 => (Flow::Stop, false),
+        _ => (Flow::Next, false),
+    }
+}
+
+fn transfer(rd: u32, target: Option<u64>) -> Flow {
+    if matches!(rd, 1 | 5) {
+        Flow::Call { target }
+    } else {
+        Flow::Jump { target }
+    }
+}
+
+pub(super) fn paired_memory_target(mode: Mode, address: u64, auipc: u32, word: u32) -> Option<u64> {
+    let base = auipc_base(mode, address, auipc, word)?;
+    let immediate = match word & 0x7f {
+        0x13 if bits(word, 12, 3) == 0 && bits(word, 7, 5) != 0 => bits(word, 20, 12),
+        0x03 => bits(word, 20, 12),
+        0x23 => (bits(word, 25, 7) << 5) | bits(word, 7, 5),
+        _ => return None,
+    };
+    Some(mode.wrap_address(base.wrapping_add_signed(signed(immediate, 12))))
+}
+
+pub(super) fn paired_transfer(mode: Mode, address: u64, auipc: u32, word: u32) -> Option<Flow> {
+    if word & 0x7f != 0x67 {
+        return None;
+    }
+    let base = auipc_base(mode, address, auipc, word)?;
+    let immediate = signed(bits(word, 20, 12), 12);
+    let target = mode.wrap_address(base.wrapping_add_signed(immediate)) & !1;
+    Some(transfer(bits(word, 7, 5), Some(target)))
+}
+
+fn auipc_base(mode: Mode, address: u64, auipc: u32, word: u32) -> Option<u64> {
+    let register = bits(auipc, 7, 5);
+    if auipc & 0x7f != 0x17 || register == 0 || bits(word, 15, 5) != register {
+        return None;
+    }
+    let upper = i64::from((auipc & 0xffff_f000) as i32);
+    Some(mode.wrap_address(address.wrapping_add_signed(upper)))
+}

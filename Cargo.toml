@@ -1,0 +1,31 @@
+[package]
+name = "xddis"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Static disassembly and control-flow analysis for x86, AArch64, and RISC-V"
+default-run = "xddis"
+
+[[bin]]
+name = "xddis-gui"
+path = "src/gui/main.rs"
+required-features = ["gui"]
+
+[features]
+gui = ["dep:eframe", "dep:rfd", "dep:raw-window-handle"]
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = { version = "0.6", optional = true }
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+crc32fast = "1.5"
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
+gimli = { version = "0.32", default-features = false, features = ["read", "std"] }
+object = { version = "0.37", default-features = false, features = ["read", "std", "compression"] }
+pdb = "0.8"
+rfd = { version = "0.15.4", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+wasmi = "0.46.0"
