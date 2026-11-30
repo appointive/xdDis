@@ -1,6 +1,6 @@
 # xdDis
 
-![xdDis wordmark and a violet control-flow graph](docs/images/xddis-banner.png)
+![xdDis XD logo above “Binary analysis,” beside a control-flow graph](docs/images/xddis-banner.png)
 
 **A disassembler and static analysis workbench written in Rust.**
 
@@ -123,6 +123,6 @@ The desktop **Plugins** catalog (`Ctrl+Shift+X`) installs local `.wasm` and `.wa
 - [Bundled Indirect Transfers example](examples/plugins/indirect-transfers.wat)
 - [Roadmap and project ideas](IDEAS.md)
 - [Security policy and private reporting](SECURITY.md)
-- [Logo artwork](docs/images/xddis-logo.png) and [Windows icon](assets/xddis.ico)
+- [Transparent XD logo](assets/xddis-icon.png) and [Windows icon](assets/xddis.ico)
 
 Run the test suite with `cargo test --locked --features gui`.
