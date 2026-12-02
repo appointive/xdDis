@@ -7,6 +7,8 @@ xdDis provides x86, AArch64, and RISC-V static analysis. The desktop app has dis
 - [ ] **Save and reopen an analysis workspace.** Restore the selected function, open tabs, bookmarks, and panel layout. Identify the binary by content hash and let the user locate it again if it moved.
 - [ ] **Rename and annotate.** Let users rename functions, arguments, and locals and attach comments to instructions or pseudocode. Keep edits local to the workspace, support undo, and show whether a name came from symbols, inference, or a user edit.
 - [x] **Search binary contents.** Search strings, imports, exports, and instruction text in a dedicated sidebar. Open matching code locations or follow incoming references from addressed results.
+- [x] **Keep the desktop responsive during binary search.** Run each scan in the background, show progress in the sidebar, and publish results only for the current request.
+- [ ] **Move expensive function views off the UI thread.** Prioritize decompilation and graph layout for large functions. Reuse prepared views and discard results when the selected function changes.
 - [x] **Synchronize split editors.** Show the disassembly and pseudocode side by side with a shared instruction selection.
 - [x] **Navigate and highlight recovered code.** In the IR and C editors, follow a decode gap to the resumed block and use Back to gap to return to its origin. Use a distinct gutter and background for recovered code.
 - [ ] **Keep several functions open.** Give each function a tab with its own address, layout, and scroll position.
@@ -26,6 +28,11 @@ xdDis provides x86, AArch64, and RISC-V static analysis. The desktop app has dis
 - [x] **Recover multi-block access groups and SIMD loops.** Compare paths that complete an iteration, show vector width and stride, and keep early exits and scalar tails visible. Lift common packed integer operations and unsigned subtraction branches used by Clang.
 - [x] **Lift floating-point SIMD and AVX-512 masks.** Show float and double lanes, fused operations, and mask merge, zeroing, and conditional memory access. Recover typed pointers where the observed accesses agree.
 - [x] **Lift mixed-precision x86 SIMD loops.** Decode and show SSE, AVX, and AVX-512 conversions between single and double precision and common packed integer types. Preserve rounding, truncation, and per-lane masking. Count loop elements using the selected memory stream's recovered type.
+- [x] **Lift x86 BMI1/BMI2 bit manipulation.** Show bit extraction, deposit, lowest-bit operations, and flag-preserving shifts and rotates. Recover selected zero and carry branches when the inputs and subsequent flag uses are known.
+- [x] **Expand scalar bit operations on AArch64 and RISC-V.** Decode AArch64 bit and byte reversal, leading-bit counts, division, and variable shifts. Cover selected RISC-V Zba, Zbb, and Zbs operations on RV32 and RV64.
+- [x] **Recover immediate BMI flag consumers.** Turn supported `setcc` and register `cmovcc` instructions into C comparisons and conditional assignments after BMI operations.
+- [x] **Simplify widened booleans.** Collapse adjacent `setcc` and `movzx` when the widening write replaces the same register. Show the comparison directly in the assignment or return.
+- [ ] **Propagate x86 flags across instructions and blocks.** Recover additional flag consumers when their inputs and lifetimes can be proven.
 - [ ] **Recover more loop forms.** Handle more fully expanded operation patterns and several independent updates of the counter. Extend typed SIMD coverage to gathers, scatters, and additional conversion families.
 - [ ] **Expand the built-in decoders.** Grow the AArch64 SVE/SME and x86 VEX/EVEX fixture sets alongside the Rust decoders. Prioritize remaining memory addressing modes, SME tile and indexed operations, and x86 conversion and permutation forms. Check exact operands, instruction lengths, and reserved encodings against assembler fixtures.
 - [ ] **Build a type browser.** Show structures, enums, typedefs, and field offsets recovered from symbols. Let users apply a type to a local or argument and see the pseudocode update.

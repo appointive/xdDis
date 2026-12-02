@@ -313,6 +313,14 @@ pub(crate) struct Instruction {
 }
 
 impl Instruction {
+    pub(crate) fn bit_operation(&self) -> Option<&'static str> {
+        match self.name {
+            "andn" | "blsr" | "blsmsk" | "blsi" | "bzhi" | "bextr" | "pext" | "pdep" | "shlx"
+            | "shrx" | "sarx" | "rorx" => Some(self.name),
+            _ => None,
+        }
+    }
+
     pub(crate) fn ip(&self) -> u64 {
         self.ip
     }

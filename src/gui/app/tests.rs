@@ -6,7 +6,11 @@ use xddis::image::Image;
 fn assembly_shows_a_decode_gap_and_the_resumed_instruction() {
     let image = Image::raw(&[0xd9, 0xf0, 0xc3], Mode::X64, 0x1000).unwrap();
     let mut app = App {
-        workspace: Some(Workspace::from_image(PathBuf::from("fixture.bin"), image).unwrap()),
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
         ..App::default()
     };
     app.explorer.reset(app.workspace.as_ref().unwrap());
@@ -95,7 +99,11 @@ fn c_resume_scrolls_to_a_block_outside_the_viewport() {
     bytes.push(0xc3);
     let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
     let mut app = App {
-        workspace: Some(Workspace::from_image(PathBuf::from("fixture.bin"), image).unwrap()),
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
         ..App::default()
     };
     app.explorer.reset(app.workspace.as_ref().unwrap());
@@ -130,7 +138,11 @@ fn editor_shortcuts_find_an_instruction_and_run_a_command() {
     let bytes = [0xe8, 1, 0, 0, 0, 0xc3, 0x90, 0xc3];
     let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
     let mut app = App {
-        workspace: Some(Workspace::from_image(PathBuf::from("fixture.bin"), image).unwrap()),
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
         ..App::default()
     };
     app.explorer.reset(app.workspace.as_ref().unwrap());
@@ -186,7 +198,11 @@ fn function_workspace_switches_views_and_follows_reference_targets() {
     ];
     let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
     let mut app = App {
-        workspace: Some(Workspace::from_image(PathBuf::from("fixture.bin"), image).unwrap()),
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
         ..App::default()
     };
     app.explorer.reset(app.workspace.as_ref().unwrap());
@@ -256,7 +272,11 @@ fn function_workspace_switches_views_and_follows_reference_targets() {
 fn binary_search_opens_from_its_shortcut_and_jumps_to_an_instruction() {
     let image = Image::raw(&[0x31, 0xc0, 0x90, 0xc3], Mode::X64, 0x1000).unwrap();
     let mut app = App {
-        workspace: Some(Workspace::from_image(PathBuf::from("fixture.bin"), image).unwrap()),
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
         ..App::default()
     };
     app.explorer.reset(app.workspace.as_ref().unwrap());
@@ -273,8 +293,19 @@ fn binary_search_opens_from_its_shortcut_and_jumps_to_an_instruction() {
     );
     assert!(matches!(app.sidebar, Sidebar::Search));
     frame(&mut app, &context, vec![Event::Text("NOP".to_owned())]);
-    let output = frame(&mut app, &context, vec![key(Key::Enter, Modifiers::NONE)]);
-    let result = text_center_between(&output, "nop", 50.0, 340.0).unwrap();
+    let mut output = frame(&mut app, &context, vec![key(Key::Enter, Modifiers::NONE)]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let result = loop {
+        if let Some(result) = text_center_between(&output, "nop", 50.0, 340.0) {
+            break result;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "search result did not appear"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        output = frame(&mut app, &context, Vec::new());
+    };
     let output = click(&mut app, &context, result);
     assert_eq!(app.location.map(|location| location.address), Some(0x1002));
     assert!(text_center_between(&output, "Incoming references (0)", 50.0, 340.0).is_some());
@@ -288,7 +319,11 @@ fn aarch64_listing_renders_named_targets_and_explains_pseudocode_scope() {
         .collect();
     let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
     let mut app = App {
-        workspace: Some(Workspace::from_image(PathBuf::from("fixture.bin"), image).unwrap()),
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
         ..App::default()
     };
     app.explorer.reset(app.workspace.as_ref().unwrap());
@@ -314,7 +349,11 @@ fn split_view_navigation_keeps_both_editors_open() {
     ];
     let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
     let mut app = App {
-        workspace: Some(Workspace::from_image(PathBuf::from("fixture.bin"), image).unwrap()),
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
         ..App::default()
     };
     app.explorer.reset(app.workspace.as_ref().unwrap());
@@ -340,7 +379,11 @@ fn ir_rows_navigate_to_the_original_instruction() {
     let bytes = [0x85, 0xff, 0x74, 0x01, 0xc3, 0xc3];
     let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
     let mut app = App {
-        workspace: Some(Workspace::from_image(PathBuf::from("fixture.bin"), image).unwrap()),
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
         ..App::default()
     };
     app.explorer.reset(app.workspace.as_ref().unwrap());

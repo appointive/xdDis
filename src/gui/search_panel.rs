@@ -6,10 +6,68 @@ use super::{
 use eframe::egui::{
     self, ComboBox, Context, Key, Label, RichText, ScrollArea, Sense, SidePanel, TextEdit, Ui, vec2,
 };
+use std::sync::{Arc, mpsc};
 use xddis::search::{Hit, Kind, Results};
 
 const RESULT_LIMIT: usize = 500;
 const ROW_HEIGHT: f32 = 43.0;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xddis::image::{Image, Mode};
+
+    #[test]
+    fn a_new_search_supersedes_a_running_request() {
+        let image = Image::raw(&[0x90, 0xc3], Mode::X64, 0x1000).unwrap();
+        let workspace = Arc::new(Workspace::from_image("fixture.bin".into(), image).unwrap());
+        let context = Context::default();
+        let request = |query: &str| Request {
+            query: query.to_owned(),
+            kind: Some(Kind::Instruction),
+        };
+        let (sender, result) = mpsc::channel();
+        let mut panel = SearchPanel {
+            job: Some(SearchJob {
+                request: request("nop"),
+                result,
+            }),
+            ..SearchPanel::default()
+        };
+        panel.set_request(Some(request("ret")));
+        panel.update_search(&context, &workspace);
+        assert!(
+            panel
+                .job
+                .as_ref()
+                .is_some_and(|job| job.request == request("nop"))
+        );
+        sender
+            .send(workspace.search.find(&workspace.report, "nop", None, 1))
+            .unwrap();
+        panel.update_search(&context, &workspace);
+        assert!(panel.results.hits.is_empty());
+        let job = panel.job.take().unwrap();
+        assert!(job.request == request("ret"));
+        let results = job
+            .result
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(results.hits.len(), 1);
+        assert_eq!(results.hits[0].address, Some(0x1001));
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Request {
+    query: String,
+    kind: Option<Kind>,
+}
+
+struct SearchJob {
+    request: Request,
+    result: mpsc::Receiver<Results>,
+}
 
 #[derive(Default)]
 pub struct SearchPanel {
@@ -20,6 +78,9 @@ pub struct SearchPanel {
     selected: Option<usize>,
     focus: bool,
     reset_scroll: bool,
+    pending: Option<Request>,
+    job: Option<SearchJob>,
+    error: Option<String>,
 }
 
 impl SearchPanel {
@@ -30,7 +91,7 @@ impl SearchPanel {
     pub fn show(
         &mut self,
         context: &Context,
-        workspace: Option<&Workspace>,
+        workspace: Option<&Arc<Workspace>>,
         current: Option<&FunctionView>,
     ) -> Option<Location> {
         SidePanel::left("binary-search")
@@ -52,7 +113,7 @@ impl SearchPanel {
     fn contents(
         &mut self,
         ui: &mut Ui,
-        workspace: &Workspace,
+        workspace: &Arc<Workspace>,
         current: Option<&FunctionView>,
     ) -> Option<Location> {
         ui.add_space(7.0);
@@ -88,19 +149,28 @@ impl SearchPanel {
             })
             .inner;
         if enter || clicked || previous_kind != self.kind {
-            self.submitted = !self.query.trim().is_empty();
-            self.results =
-                workspace
-                    .search
-                    .find(&workspace.report, &self.query, self.kind, RESULT_LIMIT);
-            self.selected = None;
-            self.reset_scroll = true;
+            let query = self.query.trim();
+            self.set_request((!query.is_empty()).then(|| Request {
+                query: query.to_owned(),
+                kind: self.kind,
+            }));
         } else if search.changed() {
-            self.submitted = false;
-            self.selected = None;
+            self.set_request(None);
         }
+        self.update_search(ui.ctx(), workspace);
         if !self.submitted {
             ui.label(muted("Enter text to search the binary.").size(13.0));
+            return None;
+        }
+        if self.pending.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(muted("Searching binary…").size(13.0));
+            });
+            return None;
+        }
+        if let Some(error) = &self.error {
+            ui.label(muted(error).size(13.0));
             return None;
         }
         if self.results.hits.is_empty() {
@@ -123,6 +193,61 @@ impl SearchPanel {
             return destination.or(reference);
         }
         destination
+    }
+
+    fn set_request(&mut self, request: Option<Request>) {
+        self.submitted = request.is_some();
+        self.pending = request;
+        self.results = Results::default();
+        self.selected = None;
+        self.reset_scroll = true;
+        self.error = None;
+    }
+
+    fn update_search(&mut self, context: &Context, workspace: &Arc<Workspace>) {
+        if let Some(job) = &self.job {
+            let finished = match job.result.try_recv() {
+                Ok(results) => Ok(results),
+                Err(mpsc::TryRecvError::Disconnected) => Err("Search was interrupted.".to_owned()),
+                Err(mpsc::TryRecvError::Empty) => return,
+            };
+            // A new submission replaces any queued search while the worker is busy.
+            if self.pending.as_ref() == Some(&job.request) {
+                self.finish(finished);
+            }
+            self.job = None;
+        }
+        let Some(request) = self.pending.clone() else {
+            return;
+        };
+        let (sender, result) = mpsc::channel();
+        let workspace = Arc::clone(workspace);
+        let context = context.clone();
+        let criteria = request.clone();
+        match std::thread::Builder::new()
+            .name("xddis-search".into())
+            .spawn(move || {
+                let results = workspace.search.find(
+                    &workspace.report,
+                    &criteria.query,
+                    criteria.kind,
+                    RESULT_LIMIT,
+                );
+                if sender.send(results).is_ok() {
+                    context.request_repaint();
+                }
+            }) {
+            Ok(_) => self.job = Some(SearchJob { request, result }),
+            Err(error) => self.finish(Err(format!("Could not start search. {error}"))),
+        }
+    }
+
+    fn finish(&mut self, outcome: Result<Results, String>) {
+        self.pending = None;
+        match outcome {
+            Ok(results) => self.results = results,
+            Err(error) => self.error = Some(error),
+        }
     }
 
     fn result_list(

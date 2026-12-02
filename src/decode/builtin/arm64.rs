@@ -16,6 +16,40 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     if let Some(text) = scalable::decode(word).or_else(|| system(word)) {
         return Some(next(text));
     }
+    let unary = match word & 0x7fff_fc00 {
+        0x5ac0_0000 => Some("rbit"),
+        0x5ac0_0400 => Some("rev16"),
+        0x5ac0_0800 => Some(if wide { "rev32" } else { "rev" }),
+        0x5ac0_0c00 if wide => Some("rev"),
+        0x5ac0_1000 => Some("clz"),
+        0x5ac0_1400 => Some("cls"),
+        _ => None,
+    };
+    if let Some(name) = unary {
+        return Some(next(format!(
+            "{name} {}, {}",
+            reg(rd, wide, false),
+            reg(rn, wide, false)
+        )));
+    }
+    let binary = match word & 0x7fe0_fc00 {
+        0x1ac0_0800 => Some("udiv"),
+        0x1ac0_0c00 => Some("sdiv"),
+        0x1ac0_2000 => Some("lsl"),
+        0x1ac0_2400 => Some("lsr"),
+        0x1ac0_2800 => Some("asr"),
+        0x1ac0_2c00 => Some("ror"),
+        _ => None,
+    };
+    if let Some(name) = binary {
+        let rm = bits(word, 16, 5);
+        return Some(next(format!(
+            "{name} {}, {}, {}",
+            reg(rd, wide, false),
+            reg(rn, wide, false),
+            reg(rm, wide, false)
+        )));
+    }
     let branch = |name: &str, operands: &str| {
         let flow = semantics::flow(word, address, name);
         let target = flow.target()?;

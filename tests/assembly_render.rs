@@ -4,6 +4,64 @@ use xddis::{
 };
 
 #[test]
+fn renders_riscv_bitmanip_extensions_with_xlen_specific_encodings() {
+    for (mode, cases) in [
+        (
+            Mode::RiscV32,
+            &[
+                (0x20c5c533_u32, "sh2add a0, a1, a2"),
+                (0x6985d513, "rev8 a0, a1"),
+                (0x61f5d513, "rori a0, a1, 31"),
+                (0x49f59513, "bclri a0, a1, 31"),
+            ][..],
+        ),
+        (
+            Mode::RiscV64,
+            &[
+                (0x20c5e53b_u32, "sh3add.uw a0, a1, a2"),
+                (0x0bf5951b, "slli.uw a0, a1, 63"),
+                (0x6b85d513, "rev8 a0, a1"),
+                (0x4bf5d513, "bexti a0, a1, 63"),
+                (0x6005951b, "clzw a0, a1"),
+            ][..],
+        ),
+    ] {
+        let mut decoder = Disassembler::new(mode, Syntax::Intel);
+        for &(word, expected) in cases {
+            let decoded = decoder.decode(&word.to_le_bytes(), 0x1000).unwrap();
+            assert_eq!(decoded.text, expected);
+            assert_eq!(decoded.flow, xddis::decode::Flow::Next);
+        }
+    }
+    let mut rv32 = Disassembler::new(Mode::RiscV32, Syntax::Intel);
+    assert!(rv32.decode(&0x4bf5d513_u32.to_le_bytes(), 0x1000).is_err());
+    let mut rv64 = Disassembler::new(Mode::RiscV64, Syntax::Intel);
+    assert!(rv64.decode(&0x6985d513_u32.to_le_bytes(), 0x1000).is_err());
+}
+
+#[test]
+fn renders_aarch64_scalar_bit_operations_and_division() {
+    let mut decoder = Disassembler::new(Mode::Arm64, Syntax::Intel);
+    for (word, expected) in [
+        (0xdac0_0020_u32, "rbit x0, x1"),
+        (0x5ac0_08e6, "rev w6, w7"),
+        (0xdac0_08a4, "rev32 x4, x5"),
+        (0x9ac5_0c83, "sdiv x3, x4, x5"),
+        (0x1ad1_2e0f, "ror w15, w16, w17"),
+    ] {
+        assert_eq!(
+            decoder.decode(&word.to_le_bytes(), 0x1000).unwrap().text,
+            expected
+        );
+    }
+    assert!(
+        decoder
+            .decode(&0x5ac0_0c00_u32.to_le_bytes(), 0x1000)
+            .is_err()
+    );
+}
+
+#[test]
 fn renders_simd_reduction_shifts_lane_extraction_and_broadcast() {
     let mut decoder = Disassembler::new(Mode::X64, Syntax::Intel);
     for (bytes, text) in [

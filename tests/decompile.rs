@@ -7,6 +7,146 @@ use xddis::{
 };
 
 #[test]
+fn lifts_x86_bmi_and_recovers_supported_flag_branches() {
+    let code = recover(
+        &[
+            0xc4, 0xe2, 0xf0, 0xf2, 0xc2, // andn rax, rcx, rdx
+            0xc4, 0xe2, 0xf8, 0xf3, 0xc8, // blsr rax, rax
+            0xc4, 0xe2, 0xfa, 0xf5, 0xc1, // pext rax, rax, rcx
+            0xc4, 0xe2, 0xb2, 0xf7, 0xc0, // sarx rax, rax, r9
+            0xc4, 0xe3, 0xfb, 0xf0, 0xc0, 0x11, // rorx rax, rax, 17
+            0xc3,
+        ],
+        Mode::X64,
+        Abi::WindowsX64,
+    )
+    .to_string();
+    assert!(!code.contains("__asm("), "{code}");
+    for operation in [
+        "&",
+        "__clear_lowest_bit64(",
+        "__pext64(",
+        "__sar64(",
+        "__ror64(",
+    ] {
+        assert!(code.contains(operation), "{code}");
+    }
+    let flags = recover(
+        &[
+            0xc4, 0xe2, 0xf8, 0xf3, 0xc9, // blsr rax, rcx
+            0x72, 0x01, // jb below
+            0xc3, 0x31, 0xc0, 0xc3,
+        ],
+        Mode::X64,
+        Abi::WindowsX64,
+    )
+    .to_string();
+    assert!(
+        flags.contains("arg1 == 0")
+            && !flags.contains("__asm(")
+            && !flags.contains("__x86_condition"),
+        "{flags}"
+    );
+
+    let zero = recover(
+        &[
+            0xc4, 0xe2, 0xf8, 0xf3, 0x09, 0x74, 0x01, 0xc3, 0x31, 0xc0, 0xc3,
+        ], // blsr rax, [rcx]; je
+        Mode::X64,
+        Abi::WindowsX64,
+    )
+    .to_string();
+    assert!(
+        zero.contains("== 0") && !zero.contains("__x86_condition"),
+        "{zero}"
+    );
+    assert_eq!(zero.matches("*(uint64_t *)").count(), 1, "{zero}");
+
+    for bytes in [
+        &[
+            0xc4, 0xe2, 0xf0, 0xf3, 0xc9, 0x72, 0x01, 0xc3, 0x31, 0xc0, 0xc3,
+        ][..], // carry reads the overwritten rcx
+        &[
+            0xc4, 0xe2, 0xf8, 0xf3, 0xc9, 0x74, 0x01, 0xc3, 0x48, 0x83, 0xd0, 0, 0xc3,
+        ][..], // carry is still live on the taken path
+    ] {
+        let opaque = recover(bytes, Mode::X64, Abi::WindowsX64).to_string();
+        assert!(opaque.contains("__asm(\"blsr"), "{opaque}");
+    }
+}
+
+#[test]
+fn recovers_bmi_boolean_and_conditional_register_writes() {
+    let boolean = recover(
+        &[
+            0xc4, 0xe2, 0xf0, 0xf2, 0xc2, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3,
+        ], // andn; sete al; movzx eax, al; ret
+        Mode::X64,
+        Abi::WindowsX64,
+    )
+    .to_string();
+    assert!(
+        boolean.contains("return (uint32_t)(result == 0);")
+            && !boolean.contains("& ~(uint64_t)0xff")
+            && !boolean.contains("__x86_condition")
+            && !boolean.contains("__asm("),
+        "{boolean}"
+    );
+
+    let select = recover(
+        &[0xc4, 0xe2, 0xf8, 0xf3, 0xc9, 0x48, 0x0f, 0x42, 0xc2, 0xc3], // blsr rax, rcx; cmovb rax, rdx; ret
+        Mode::X64,
+        Abi::WindowsX64,
+    )
+    .to_string();
+    assert!(
+        select.contains("if (arg1 == 0)")
+            && !select.contains("__x86_condition")
+            && !select.contains("__asm("),
+        "{select}"
+    );
+
+    for bytes in [
+        &[0xc4, 0xe2, 0xf8, 0xf3, 0xc9, 0x48, 0x0f, 0x42, 0x02, 0xc3][..], // cmovb reads memory even when false
+        &[
+            0xc4, 0xe2, 0xf8, 0xf3, 0xc9, 0x0f, 0x92, 0xc0, 0x48, 0x83, 0xd0, 0, 0xc3,
+        ][..], // setb leaves carry live for adc
+    ] {
+        let opaque = recover(bytes, Mode::X64, Abi::WindowsX64).to_string();
+        assert!(opaque.contains("__asm(\"blsr"), "{opaque}");
+    }
+}
+
+#[test]
+fn folds_boolean_widening_only_when_the_same_register_is_replaced() {
+    let c = |bytes| recover(bytes, Mode::X64, Abi::WindowsX64).to_string();
+    let equal = c(&[0x39, 0xd1, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]);
+    assert!(
+        equal.contains("return ") && equal.contains(" == ") && !equal.contains("0xff"),
+        "{equal}"
+    );
+    assert!(!equal.contains("__cmp"), "{equal}");
+    let memory = c(&[0x39, 0x11, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3]);
+    assert_eq!(memory.matches("*(uint32_t *)").count(), 1, "{memory}");
+    assert!(
+        !memory.contains("__cmp") && !memory.contains("__x86_condition"),
+        "{memory}"
+    );
+    let live = c(&[
+        0x39, 0xd1, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0x11, 0xd0, 0xc3,
+    ]);
+    assert!(live.contains("__cmp"), "{live}");
+
+    for bytes in [
+        &[0x39, 0xd1, 0x0f, 0x94, 0xc1, 0x0f, 0xb6, 0xc1, 0xc3][..], // sete cl; movzx eax, cl
+        &[0x39, 0xd1, 0x0f, 0x94, 0xc0, 0x66, 0x0f, 0xb6, 0xc0, 0xc3][..], // sete al; movzx ax, al
+    ] {
+        let preserved = c(bytes);
+        assert!(preserved.contains("0xff"), "{preserved}");
+    }
+}
+
+#[test]
 fn recovered_x86_code_is_visible_without_reusing_pre_gap_register_and_flag_state() {
     let bytes = [
         0x85, 0xc9, // test ecx, ecx

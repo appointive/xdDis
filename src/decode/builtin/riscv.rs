@@ -8,6 +8,8 @@ use crate::{
     image::Mode,
 };
 
+mod bitmanip;
+
 pub(super) fn decode(mode: Mode, bytes: &[u8], address: u64) -> Option<Decoded> {
     let first = u16::from_le_bytes(bytes.get(..2)?.try_into().ok()?);
     if first & 3 != 3 {
@@ -24,6 +26,9 @@ pub(super) fn decode(mode: Mode, bytes: &[u8], address: u64) -> Option<Decoded> 
     let (dest, left, right) = (reg(rd), reg(rs1), reg(rs2));
     let imm = signed_immediate(i64::from(signed(bits(word, 20, 12), 12)));
     let next = |text| Decoded::new(4, text, Flow::Next);
+    if let Some(text) = bitmanip::render(word, wide, dest, left, right) {
+        return Some(next(text));
+    }
     let branch = |prefix: &str| {
         let (flow, _) = semantics::flow(raw, address, mode, "")?;
         let target = flow.target()?;

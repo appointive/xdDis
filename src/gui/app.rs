@@ -15,7 +15,7 @@ use eframe::egui::{
     self, Align, CentralPanel, Context, FontId, Key, Label, Layout, Modifiers, Rect, RichText,
     Sense, SidePanel, TopBottomPanel, Ui, UiBuilder, pos2, vec2,
 };
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::Arc};
 use xddis::{
     decompile::{Abi, decompile_with_debug, lift_ir},
     image::{Format, Mode},
@@ -74,7 +74,7 @@ enum Sidebar {
 
 #[derive(Default)]
 pub struct App {
-    workspace: Option<Workspace>,
+    workspace: Option<Arc<Workspace>>,
     loading: Option<PendingLoad>,
     choose_symbols: bool,
     choose_plugin: bool,
@@ -152,7 +152,7 @@ impl App {
                 if self.sidebar == Sidebar::Search {
                     self.search.focus();
                 }
-                self.workspace = Some(workspace);
+                self.workspace = Some(Arc::new(workspace));
                 self.function = None;
                 self.location = None;
                 self.graph = None;
@@ -619,7 +619,7 @@ impl App {
 
     fn workspace(&mut self, ui: &mut Ui) -> bool {
         if self.show_plugins {
-            let workspace = self.workspace.as_ref();
+            let workspace = self.workspace.as_deref();
             let entry = self.location.map(|location| location.function);
             match self.plugins.show(ui, workspace, entry) {
                 plugin_panel::Action::None => {}
@@ -916,7 +916,7 @@ impl App {
             Sidebar::Explorer => {
                 if let Some(address) = self.explorer.show(
                     context,
-                    self.workspace.as_ref(),
+                    self.workspace.as_deref(),
                     self.location.map(|location| location.function),
                 ) {
                     self.navigate(
@@ -945,7 +945,7 @@ impl App {
         if let Some(palette) = &mut self.palette {
             match palette.show(
                 context,
-                self.workspace.as_ref(),
+                self.workspace.as_deref(),
                 self.function.as_ref(),
                 self.loading.is_some(),
             ) {

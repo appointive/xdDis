@@ -67,11 +67,9 @@ impl InstructionInfo {
         let op = instruction.mnemonic();
         let width = instruction.mode.bitness() as usize / 8;
         let stack = Register::integer(4, width, true);
-        let default = if op == Unknown && !instruction.vector_instruction {
-            ReadCondWrite
-        } else {
-            Read
-        };
+        let bit_operation = instruction.bit_operation().is_some();
+        let opaque = op == Unknown && !instruction.vector_instruction && !bit_operation;
+        let default = if opaque { ReadCondWrite } else { Read };
         self.operands[..instruction.op_count() as usize].fill(default);
         if instruction.op_count() != 0 {
             self.operands[0] = match op {
@@ -90,6 +88,7 @@ impl InstructionInfo {
                 Imul if instruction.op_count() == 2 => ReadWrite,
                 Cmpxchg => ReadCondWrite,
                 Nop => None,
+                _ if bit_operation => Write,
                 _ if instruction.vector_instruction => {
                     if is_vector_compare(instruction) {
                         Read
@@ -235,7 +234,7 @@ impl InstructionInfo {
                 self.memory
                     .push(UsedMemory(if repeated { CondWrite } else { Write }));
             }
-            Unknown if !instruction.vector_instruction => {
+            Unknown if opaque => {
                 // Unmodelled implicit accesses must inhibit C simplifications.
                 for id in 0..(if width == 8 { 16 } else { 8 }) {
                     self.register(Register::integer(id, width, true), ReadCondWrite);
@@ -279,6 +278,7 @@ impl Instruction {
             Movsb | Movsw | Movsd | Movsq => F::DF,
             Loope | Loopne => F::ZF,
             Pushf => u32::MAX,
+            Unknown if self.bit_operation().is_some() => 0,
             Unknown if !self.vector_instruction => u32::MAX,
             _ => match self.condition {
                 ConditionCode::None => 0,
@@ -306,6 +306,10 @@ impl Instruction {
             Cmc | Stc => F::CF,
             Bt | Btc | Btr | Bts => F::STATUS & !F::ZF,
             Popf | Iret => u32::MAX,
+            Unknown if self.bit_operation().is_some() => match self.name {
+                "andn" | "blsr" | "blsmsk" | "blsi" | "bzhi" | "bextr" => F::STATUS,
+                _ => 0,
+            },
             Unknown if !self.vector_instruction => u32::MAX,
             Unknown if is_vector_compare(self) => F::STATUS,
             _ => 0,

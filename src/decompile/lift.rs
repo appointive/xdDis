@@ -55,7 +55,8 @@ pub(super) fn block(
     let mut tail = VecDeque::new();
     let mut info = InstructionInfoFactory::new();
     let mut last = block.address;
-    for decoded in report.block_instructions(block) {
+    let mut instructions = report.block_instructions(block).peekable();
+    while let Some(decoded) = instructions.next() {
         last = decoded.address;
         let origin = Some(last);
         let instruction =
@@ -178,6 +179,43 @@ pub(super) fn block(
         }
 
         returned = None;
+        if plain && view == View::Pseudocode && is_setcc(instruction.mnemonic()) {
+            if let Some((next, statement, redundant)) =
+                instructions.peek().copied().and_then(|next| {
+                    let flags = previous_flags.as_ref()?;
+                    let code = instruction.condition_code();
+                    let compare = match flags {
+                        Flags::Compare(compare) if site.flags_dead(compare.writes) => body
+                            .iter()
+                            .rposition(|line| line.address == Some(compare.address))
+                            .and_then(|index| {
+                                compare.condition(code, true).map(|value| (index, value))
+                            }),
+                        _ => None,
+                    };
+                    let (condition, redundant) = match compare {
+                        Some((index, condition)) => (condition, Some(index)),
+                        None => (flags.compare(code)?, None),
+                    };
+                    let statement =
+                        widen_setcc(&instruction, next, mode, &condition, &mut returned)?;
+                    Some((next, statement, redundant))
+                })
+            {
+                instructions.next();
+                last = next.address;
+                tail.clear();
+                if let Some(index) = redundant {
+                    body.remove(index);
+                }
+                body.push(Line {
+                    address: origin,
+                    decode_gap: None,
+                    text: statement,
+                });
+                continue;
+            }
+        }
         let mask_test = (plain && view == View::Pseudocode)
             .then(|| simd::MaskTest::new(&instruction, &mut coverage.simd_registers))
             .flatten();
@@ -191,6 +229,30 @@ pub(super) fn block(
         } else if matches!(instruction.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) {
             flags = Flags::from_instruction(&instruction, mode, site);
             flags.as_ref().map(Flags::expression)
+        } else if let Some(name) = instruction.bit_operation() {
+            let written = instruction.rflags_modified();
+            let bit_flags = (view == View::Pseudocode && written != 0)
+                .then(|| {
+                    bit_condition(
+                        &instruction,
+                        name,
+                        instructions.peek().copied()?,
+                        mode,
+                        recovery,
+                    )
+                })
+                .flatten();
+            if written == 0 || site.flags_dead(written) || bit_flags.is_some() {
+                let statement = lower_bit_operation(&instruction, name, mode, site, &mut returned);
+                if statement.is_some() {
+                    flags = bit_flags.or_else(|| {
+                        previous_flags.filter(|flags| flags.survives(&instruction, &mut info))
+                    });
+                }
+                statement
+            } else {
+                None
+            }
         } else {
             let statement = (view == View::Pseudocode)
                 .then(|| {
@@ -263,6 +325,66 @@ pub(super) fn block(
         exit,
         exit_address: last,
     }
+}
+
+fn is_setcc(mnemonic: Mnemonic) -> bool {
+    use Mnemonic::*;
+    matches!(
+        mnemonic,
+        Seta | Setae
+            | Setb
+            | Setbe
+            | Sete
+            | Setg
+            | Setge
+            | Setl
+            | Setle
+            | Setne
+            | Setno
+            | Setnp
+            | Setns
+            | Seto
+            | Setp
+            | Sets
+    )
+}
+
+fn widen_setcc(
+    instruction: &Instruction,
+    next: &crate::decode::Instruction,
+    mode: Mode,
+    condition: &str,
+    returned: &mut Option<String>,
+) -> Option<String> {
+    if instruction.op0_kind() != OpKind::Register
+        || next.address != instruction.ip().checked_add(instruction.len() as u64)?
+        || !matches!(next.flow, Flow::Next)
+    {
+        return None;
+    }
+    let copy = Decoder::with_ip(
+        mode.bitness(),
+        &next.bytes,
+        next.address,
+        DecoderOptions::NONE,
+    )
+    .decode();
+    let destination = copy.op0_register();
+    let byte = instruction.op0_register();
+    if copy.mnemonic() != Mnemonic::Movzx
+        || copy.has_lock_prefix()
+        || copy.has_rep_prefix()
+        || copy.has_repne_prefix()
+        || copy.op1_kind() != OpKind::Register
+        || copy.op1_register() != byte
+        || destination.size() < 4
+        || destination.full_register() != byte.full_register()
+    {
+        return None;
+    }
+    // The widening write replaces the original byte and all other bits in the
+    // same register. Neither instruction writes flags or touches memory.
+    Operand::Register(destination, None).write(mode, condition, returned, false)
 }
 
 fn inlineable_assignment(
@@ -361,6 +483,100 @@ fn call(
         None => operand(instruction, 0, mode, site)?.read(mode),
     };
     Some(format!("__call({callee});"))
+}
+
+fn lower_bit_operation(
+    instruction: &Instruction,
+    name: &str,
+    mode: Mode,
+    site: Site<'_>,
+    returned: &mut Option<String>,
+) -> Option<String> {
+    let dest = operand(instruction, 0, mode, site)?;
+    let bits = dest.bits()?;
+    let input = operand(instruction, 1, mode, site)?.read(mode);
+    let third = || operand(instruction, 2, mode, site).map(|operand| operand.read(mode));
+    let value = match name {
+        "andn" => format!("~({input}) & {}", third()?),
+        "blsr" => format!("__clear_lowest_bit{bits}({input})"),
+        "blsmsk" => format!("__mask_through_lowest_bit{bits}({input})"),
+        "blsi" => format!("__isolate_lowest_bit{bits}({input})"),
+        name => {
+            let operation = match name {
+                "shlx" => "shl",
+                "shrx" => "shr",
+                "sarx" => "sar",
+                "rorx" => "ror",
+                _ => name,
+            };
+            format!("__{operation}{bits}({input}, {})", third()?)
+        }
+    };
+    dest.write(mode, &value, returned, false)
+}
+
+fn bit_condition(
+    instruction: &Instruction,
+    name: &str,
+    next: &crate::decode::Instruction,
+    mode: Mode,
+    recovery: &Recovery,
+) -> Option<Flags> {
+    use ConditionCode::{ae, b, e, ne};
+    if !recovery
+        .site(next.address)
+        .flags_dead(instruction.rflags_modified())
+    {
+        return None;
+    }
+    let consumer = Decoder::with_ip(
+        mode.bitness(),
+        &next.bytes,
+        next.address,
+        DecoderOptions::NONE,
+    )
+    .decode();
+    let supported_consumer = match consumer.mnemonic() {
+        Mnemonic::Sete | Mnemonic::Setne | Mnemonic::Setb | Mnemonic::Setae => {
+            operand(&consumer, 0, mode, recovery.site(next.address)).is_some()
+        }
+        Mnemonic::Cmove | Mnemonic::Cmovne | Mnemonic::Cmovb | Mnemonic::Cmovae => {
+            consumer.op1_kind() == OpKind::Register
+        }
+        _ => matches!(next.flow, Flow::Conditional { .. }),
+    };
+    if !supported_consumer
+        || consumer.has_lock_prefix()
+        || consumer.has_rep_prefix()
+        || consumer.has_repne_prefix()
+    {
+        return None;
+    }
+    let code = consumer.condition_code();
+    let dest = Operand::Register(instruction.op0_register(), None);
+    let value = match (name, code) {
+        ("andn" | "blsr" | "blsi" | "bextr", e | ne) => {
+            let operator = if code == e { "==" } else { "!=" };
+            format!("{} {operator} 0", dest.read(mode))
+        }
+        ("blsr" | "blsmsk" | "blsi", b | ae)
+            if instruction.op1_kind() == OpKind::Register
+                && instruction.op1_register().full_register()
+                    != instruction.op0_register().full_register() =>
+        {
+            // These carry flags depend on the input. Reading a distinct register
+            // is safe after the result write. Memory and aliases stay opaque.
+            let operator = if (code == b) == (name != "blsi") {
+                "=="
+            } else {
+                "!="
+            };
+            let input = operand(instruction, 1, mode, recovery.site(instruction.ip()))?;
+            format!("{} {operator} 0", input.read(mode))
+        }
+        _ => return None,
+    };
+    Some(Flags::BitCondition { code, value })
 }
 
 fn lower(
@@ -465,10 +681,7 @@ fn lower(
             format!("__{op}{bits}({}, {})", dest.read(mode), rhs()?)
         }
         Pop if matches!(dest, Operand::Register(..)) => format!("__pop{bits}()"),
-        Seta | Setae | Setb | Setbe | Sete | Setg | Setge | Setl | Setle | Setne | Setno
-        | Setnp | Setns | Seto | Setp | Sets => {
-            condition(instruction, previous_flags, asm, coverage)
-        }
+        mnemonic if is_setcc(mnemonic) => condition(instruction, previous_flags, asm, coverage),
         Cmova | Cmovae | Cmovb | Cmovbe | Cmove | Cmovg | Cmovge | Cmovl | Cmovle | Cmovne
         | Cmovno | Cmovnp | Cmovns | Cmovo | Cmovp | Cmovs => {
             // A memory CMOV source is read even when the condition is false.
@@ -535,6 +748,10 @@ fn subtraction_input(
 enum Flags {
     Compare(Comparison),
     Mask(simd::MaskTest),
+    BitCondition {
+        code: ConditionCode,
+        value: String,
+    },
     Result {
         bits: u32,
         value: String,
@@ -666,7 +883,7 @@ impl Flags {
         match self {
             Self::Compare(compare) => compare.expression(),
             Self::Mask(test) => test.expression(),
-            Self::Result { .. } => {
+            Self::Result { .. } | Self::BitCondition { .. } => {
                 unreachable!("result flags are implicit in the previous statement")
             }
         }
@@ -676,6 +893,10 @@ impl Flags {
         match self {
             Self::Compare(compare) => compare.condition(code, false),
             Self::Mask(test) => test.condition(code),
+            Self::BitCondition {
+                code: consumer,
+                value,
+            } => (*consumer == code).then(|| value.clone()),
             Self::Result {
                 bits,
                 value,

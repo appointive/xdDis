@@ -44,7 +44,7 @@ For a CLI-only build, run `cargo build --release --locked --bin xddis`. You can 
 | Match pseudocode or IR to machine code | Click an address-linked row. In **Split View**, selecting an instruction or a mapped C line scrolls the other pane to the corresponding address. |
 | Follow code recovered after a decode gap | Click the resume address in **IR** or **C Pseudocode**. Use **Back to gap** to return. |
 | Copy the reconstructed code | Use the copy button in **C Pseudocode**. |
-| Search strings, imports, exports, or instruction text | Open **Binary Search** with `Ctrl+Shift+F`, choose a category, and press Enter. |
+| Search strings, imports, exports, or instruction text | Open **Binary Search** with `Ctrl+Shift+F`, choose a category, and press Enter. The scan runs in the background so you can keep navigating. |
 | Load symbols from another directory | Use **File → Load Symbols** and choose the matching debug file. |
 | Inspect a different universal Mach-O slice | Use **File → Architecture**. |
 
@@ -100,9 +100,9 @@ Use a Unix shell or PowerShell 7.4 or later for the redirection examples. Run `x
 
 The loader accepts little-endian images. Raw input is available through the CLI with `--raw x86`, `x64`, `aarch64`, `riscv32`, or `riscv64`. For linked images, `--arch` selects a universal Mach-O slice or verifies the architecture of a thin image. Automatic slice selection prefers x86-64, then x86, then AArch64.
 
-- **x86 and x86-64** share typed operands and register effects between decoding, analysis, and lifting. The decompiler recovers common branches, loops, and guarded x86-64 jump tables. It models selected SSE, AVX, and AVX-512 operations, including mixed-precision conversions, rounding, and per-lane masking.
-- **AArch64** includes selected SVE and SVE2 vector, predicate, and memory instructions and selected SME and SME2 outer-product, tile, and register-group instructions.
-- **RISC-V** supports 16-bit compressed and 32-bit encodings, including common integer, atomic, floating-point, and system-register instructions.
+- **x86 and x86-64** share typed operands and register effects between decoding, analysis, and lifting. The decompiler recovers common branches, loops, and guarded x86-64 jump tables. It models selected BMI1/BMI2 operations and immediate zero and carry conditions used by branches, boolean writes, and register moves. SIMD support includes selected SSE, AVX, and AVX-512 operations such as mixed-precision conversions, rounding, and per-lane masking.
+- **AArch64** includes scalar bit reversal, byte reversal, bit counts, division, and register-controlled shifts and rotations. Vector coverage includes selected SVE, SVE2, SME, and SME2 instructions.
+- **RISC-V** supports 16-bit compressed and 32-bit encodings, including common integer, atomic, floating-point, and system-register instructions and selected Zba, Zbb, and Zbs bit-manipulation instructions.
 
 <details>
 <summary>Analysis and decompilation limits</summary>
