@@ -3,7 +3,7 @@ name = "xddis"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Static disassembly and control-flow analysis for x86, AArch64, and RISC-V"
+description = "Static disassembly and control-flow analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF"
 default-run = "xddis"
 
 [[bin]]

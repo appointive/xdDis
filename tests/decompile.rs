@@ -7,6 +7,45 @@ use xddis::{
 };
 
 #[test]
+fn reuses_register_comparisons_across_a_single_control_flow_edge() {
+    let c = |bytes| recover(bytes, Mode::X64, Abi::WindowsX64).to_string();
+    let shared = c(&[
+        0x39, 0xd1, // cmp ecx, edx
+        0x72, 0x07, // jb low
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // return flags.ZF
+        0x31, 0xc0, 0xc3, // low: return 0
+    ]);
+    assert!(
+        !shared.contains("__x86_condition") && shared.contains(" == "),
+        "{shared}"
+    );
+
+    let memory = c(&[
+        0x39, 0x11, // cmp [rcx], edx
+        0x72, 0x07, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, 0x31, 0xc0, 0xc3,
+    ]);
+    assert!(
+        memory.contains("__x86_condition") && memory.matches("*(uint32_t *)").count() == 1,
+        "{memory}"
+    );
+
+    let changed = c(&[
+        0x39, 0xd1, 0x72, 0x0a, 0x44, 0x89,
+        0xc1, // mov ecx, r8d overwrites one comparison operand
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, 0x31, 0xc0, 0xc3,
+    ]);
+    assert!(changed.contains("__x86_condition"), "{changed}");
+
+    let join = c(&[
+        0x85, 0xc9, 0x74, 0x05, // test ecx, ecx; je join
+        0x44, 0x39, 0xc2, // cmp edx, r8d produces different flags
+        0xeb, 0, // jmp join
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3,
+    ]);
+    assert!(join.contains("__x86_condition"), "{join}");
+}
+
+#[test]
 fn lifts_x86_bmi_and_recovers_supported_flag_branches() {
     let code = recover(
         &[

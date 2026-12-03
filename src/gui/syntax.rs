@@ -168,6 +168,8 @@ fn is_register(word: &str, mode: Mode) -> bool {
     };
     match mode {
         Mode::X86 | Mode::X64 => is_x86_register(word),
+        Mode::LoongArch64 => numbered("r", 31),
+        Mode::Ebpf => numbered("r", 10) || numbered("w", 10),
         Mode::Arm64 => {
             matches!(
                 word,

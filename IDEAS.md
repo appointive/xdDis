@@ -1,6 +1,6 @@
 # xdDis product ideas
 
-xdDis provides x86, AArch64, and RISC-V static analysis. The desktop app has disassembly, IR, C pseudocode for x86, control-flow graphs, cross-references, binary search, and a WebAssembly plugin catalog. The decompiler can use matching PDB and DWARF symbols.
+xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. The desktop app has disassembly, IR, C pseudocode for x86, control-flow graphs, cross-references, binary search, and a WebAssembly plugin catalog. The decompiler can use matching PDB and DWARF symbols.
 
 ## Next release
 
@@ -8,11 +8,15 @@ xdDis provides x86, AArch64, and RISC-V static analysis. The desktop app has dis
 - [ ] **Rename and annotate.** Let users rename functions, arguments, and locals and attach comments to instructions or pseudocode. Keep edits local to the workspace, support undo, and show whether a name came from symbols, inference, or a user edit.
 - [x] **Search binary contents.** Search strings, imports, exports, and instruction text in a dedicated sidebar. Open matching code locations or follow incoming references from addressed results.
 - [x] **Keep the desktop responsive during binary search.** Run each scan in the background, show progress in the sidebar, and publish results only for the current request.
-- [ ] **Move expensive function views off the UI thread.** Prioritize decompilation and graph layout for large functions. Reuse prepared views and discard results when the selected function changes.
+- [x] **Prepare C pseudocode in the background.** Keep Split View usable during decompilation and display results for the selected function.
+- [x] **Move IR and graph layout off the UI thread.** Cache four recent functions per view and workspace for IR, C, and the graph. Preserve the graph zoom and pan while its layout is cached.
+- [ ] **Cancel stale view preparation.** Stop building an uncached view when the user has moved on, so the latest request starts sooner on large functions.
+- [ ] **Measure desktop responsiveness on large functions.** Add repeatable fixtures and measure initial rendering, function navigation, and the time to revisit a cached graph.
 - [x] **Synchronize split editors.** Show the disassembly and pseudocode side by side with a shared instruction selection.
 - [x] **Navigate and highlight recovered code.** In the IR and C editors, follow a decode gap to the resumed block and use Back to gap to return to its origin. Use a distinct gutter and background for recovered code.
 - [ ] **Keep several functions open.** Give each function a tab with its own address, layout, and scroll position.
-- [ ] **Add a graph minimap.** Show the viewport and make it possible to jump across large control-flow graphs.
+- [x] **Add a graph minimap.** Show the viewport and let users click or drag to move across control-flow graphs.
+- [ ] **Save named graph views.** Save a function's zoom, pan, and selected block as a named bookmark that can be reopened from the workspace.
 - [ ] **Make partial analysis actionable.** Show progress and the reason analysis stopped. Let users cancel or raise the instruction limit and continue from the current workspace.
 
 ## Analysis and decompilation
@@ -30,9 +34,11 @@ xdDis provides x86, AArch64, and RISC-V static analysis. The desktop app has dis
 - [x] **Lift mixed-precision x86 SIMD loops.** Decode and show SSE, AVX, and AVX-512 conversions between single and double precision and common packed integer types. Preserve rounding, truncation, and per-lane masking. Count loop elements using the selected memory stream's recovered type.
 - [x] **Lift x86 BMI1/BMI2 bit manipulation.** Show bit extraction, deposit, lowest-bit operations, and flag-preserving shifts and rotates. Recover selected zero and carry branches when the inputs and subsequent flag uses are known.
 - [x] **Expand scalar bit operations on AArch64 and RISC-V.** Decode AArch64 bit and byte reversal, leading-bit counts, division, and variable shifts. Cover selected RISC-V Zba, Zbb, and Zbs operations on RV32 and RV64.
+- [x] **Decode AArch64 bitfields and more RISC-V extensions.** Render common bitfield and extract aliases on AArch64. Cover RISC-V Zicond and selected Zbc, Zbkb, and Zbkx operations with RV32 and RV64 encoding checks.
 - [x] **Recover immediate BMI flag consumers.** Turn supported `setcc` and register `cmovcc` instructions into C comparisons and conditional assignments after BMI operations.
 - [x] **Simplify widened booleans.** Collapse adjacent `setcc` and `movzx` when the widening write replaces the same register. Show the comparison directly in the assignment or return.
-- [ ] **Propagate x86 flags across instructions and blocks.** Recover additional flag consumers when their inputs and lifetimes can be proven.
+- [x] **Reuse x86 register comparisons in successors.** Carry a final register-only compare or test across a single known incoming edge. Keep memory operands and competing flag sources on conservative paths.
+- [ ] **Propagate x86 flags across more instructions and joins.** Reuse a known flag producer across several blocks or merge paths that preserve identical operands and flags.
 - [ ] **Recover more loop forms.** Handle more fully expanded operation patterns and several independent updates of the counter. Extend typed SIMD coverage to gathers, scatters, and additional conversion families.
 - [ ] **Expand the built-in decoders.** Grow the AArch64 SVE/SME and x86 VEX/EVEX fixture sets alongside the Rust decoders. Prioritize remaining memory addressing modes, SME tile and indexed operations, and x86 conversion and permutation forms. Check exact operands, instruction lengths, and reserved encodings against assembler fixtures.
 - [ ] **Build a type browser.** Show structures, enums, typedefs, and field offsets recovered from symbols. Let users apply a type to a local or argument and see the pseudocode update.
@@ -47,6 +53,8 @@ xdDis provides x86, AArch64, and RISC-V static analysis. The desktop app has dis
 ## Longer-term ideas
 
 - [x] **Add AArch64 and RISC-V disassembly.** Support native instruction rendering, control-flow graphs, and cross-references on AArch64 and RISC-V 32/64.
+- [x] **Add initial LoongArch64 and eBPF disassembly.** Recognize common integer and memory instructions and classify branches, calls, and returns.
+- [ ] **Deepen LoongArch64 and eBPF coverage.** Add LoongArch64 floating-point and vector instructions and support relocatable eBPF ELF sections and their relocations.
 - [ ] **Extend pseudocode to AArch64.** Add an instruction lifter and recover arguments and stack variables using the AArch64 calling conventions on Windows, macOS, and Linux.
 - [ ] **Compare builds side by side.** Match functions by symbols and normalized instructions, highlight changed blocks, and leave ambiguous matches for manual review.
 - [x] **Expose a versioned WebAssembly plugin API.** Let local modules read a selected function, its instructions, blocks, and cross-references and return address-linked findings. Run modules from the desktop catalog or CLI.

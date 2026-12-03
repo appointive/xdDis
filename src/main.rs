@@ -174,6 +174,10 @@ enum ArchitectureArg {
     RiscV32,
     #[value(name = "riscv64", alias = "rv64")]
     RiscV64,
+    #[value(name = "loongarch64", alias = "la64")]
+    LoongArch64,
+    #[value(name = "ebpf", alias = "bpf")]
+    Ebpf,
 }
 
 impl From<ArchitectureArg> for Mode {
@@ -184,6 +188,8 @@ impl From<ArchitectureArg> for Mode {
             ArchitectureArg::Arm64 => Self::Arm64,
             ArchitectureArg::RiscV32 => Self::RiscV32,
             ArchitectureArg::RiscV64 => Self::RiscV64,
+            ArchitectureArg::LoongArch64 => Self::LoongArch64,
+            ArchitectureArg::Ebpf => Self::Ebpf,
         }
     }
 }

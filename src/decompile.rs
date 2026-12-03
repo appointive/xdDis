@@ -376,6 +376,11 @@ fn lift_x86(
         recovered.apply_debug(debug, mode, entry);
     }
     let mut count = lift::Coverage::default();
+    let mut incoming = if view == lift::View::Pseudocode {
+        lift::incoming_comparisons(report, mode, entry, &reachable, &recovered)
+    } else {
+        BTreeMap::new()
+    };
     let mut blocks = reachable
         .iter()
         .map(|&address| {
@@ -388,6 +393,7 @@ fn lift_x86(
                     &recovered,
                     &mut count,
                     view,
+                    incoming.remove(&address),
                 ),
             )
         })
@@ -416,6 +422,7 @@ fn lift_x86(
                         &unknown,
                         &mut count,
                         view,
+                        None,
                     ),
                 )
             })

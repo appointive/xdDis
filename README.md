@@ -39,9 +39,9 @@ For a CLI-only build, run `cargo build --release --locked --bin xddis`. You can 
 
 | I want to… | Where to go |
 | --- | --- |
-| Trace a branch or call | Follow the target in **Disassembly**. In **Graph**, drag to pan, scroll to zoom, or double-click a block to open its instructions. |
+| Trace a branch or call | Follow the target in **Disassembly**. In **Graph**, pan with the minimap, scroll to zoom, or double-click a block to open its instructions. |
 | See which locations reference an address | Open **Cross-References** for the selected function or instruction. |
-| Match pseudocode or IR to machine code | Click an address-linked row. In **Split View**, selecting an instruction or a mapped C line scrolls the other pane to the corresponding address. |
+| Match pseudocode or IR to machine code | Click an address-linked row. **Split View** keeps disassembly available while the C view loads in the background, then synchronizes the two panes by address. |
 | Follow code recovered after a decode gap | Click the resume address in **IR** or **C Pseudocode**. Use **Back to gap** to return. |
 | Copy the reconstructed code | Use the copy button in **C Pseudocode**. |
 | Search strings, imports, exports, or instruction text | Open **Binary Search** with `Ctrl+Shift+F`, choose a category, and press Enter. The scan runs in the background so you can keep navigating. |
@@ -97,12 +97,16 @@ Use a Unix shell or PowerShell 7.4 or later for the redirection examples. Run `x
 | x86 and x86-64 | PE, ELF, Mach-O, raw | Lifted operations and control flow | Yes |
 | AArch64 | PE, ELF, Mach-O, raw | Control flow with assembly | — |
 | RISC-V 32 and 64 | ELF, raw | Control flow with assembly | — |
+| LoongArch64 | ELF, raw | Control flow with assembly | — |
+| eBPF (little-endian) | Raw, linked ELF | Control flow with assembly | — |
 
-The loader accepts little-endian images. Raw input is available through the CLI with `--raw x86`, `x64`, `aarch64`, `riscv32`, or `riscv64`. For linked images, `--arch` selects a universal Mach-O slice or verifies the architecture of a thin image. Automatic slice selection prefers x86-64, then x86, then AArch64.
+The loader accepts little-endian images. Raw input is available through the CLI with `--raw x86`, `x64`, `aarch64`, `riscv32`, `riscv64`, `loongarch64`, or `ebpf`. For linked images, `--arch` selects a universal Mach-O slice or verifies the architecture of a thin image. Automatic slice selection prefers x86-64, then x86, then AArch64.
 
-- **x86 and x86-64** share typed operands and register effects between decoding, analysis, and lifting. The decompiler recovers common branches, loops, and guarded x86-64 jump tables. It models selected BMI1/BMI2 operations and immediate zero and carry conditions used by branches, boolean writes, and register moves. SIMD support includes selected SSE, AVX, and AVX-512 operations such as mixed-precision conversions, rounding, and per-lane masking.
-- **AArch64** includes scalar bit reversal, byte reversal, bit counts, division, and register-controlled shifts and rotations. Vector coverage includes selected SVE, SVE2, SME, and SME2 instructions.
-- **RISC-V** supports 16-bit compressed and 32-bit encodings, including common integer, atomic, floating-point, and system-register instructions and selected Zba, Zbb, and Zbs bit-manipulation instructions.
+- **x86 and x86-64** share typed operands and register effects between decoding, analysis, and lifting. Disassembly also covers `movbe` and `crc32`. The decompiler recovers common branches, loops, guarded x86-64 jump tables, and selected BMI1/BMI2 operations. SIMD support includes selected SSE, AVX, and AVX-512 operations such as mixed-precision conversions, rounding, and per-lane masking.
+- **AArch64** includes scalar bit reversal, byte reversal, bit counts, bitfield operations and aliases, division, multiply-add and multiply-subtract, shifts, and rotations. Vector coverage includes selected SVE, SVE2, SME, and SME2 instructions.
+- **RISC-V** supports 16-bit compressed and 32-bit encodings, including common integer, atomic, floating-point, and system-register instructions. Extension coverage includes Zicond, Zawrs, Zihintpause, and selected Zba, Zbb, Zbc, Zbs, Zbkb, and Zbkx operations.
+- **LoongArch64** has initial scalar integer, memory, and control-flow decoding. It resolves direct PC-relative branches and calls.
+- **eBPF** has initial coverage for ALU32 and ALU64 operations, memory operands, two-slot immediates, branches, and helper and local calls. Use raw input for instruction streams extracted from relocatable eBPF objects.
 
 <details>
 <summary>Analysis and decompilation limits</summary>

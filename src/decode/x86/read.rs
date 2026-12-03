@@ -891,6 +891,28 @@ impl Reader<'_> {
                 match op {
                     0x38 | 0x3a => {
                         let opcode = self.byte()?;
+                        if op == 0x38 && matches!(opcode, 0xf0 | 0xf1) {
+                            let modrm = self.byte()?;
+                            if prefix.repeat == 0xf2 {
+                                let source =
+                                    self.rm(modrm, if opcode == 0xf0 { 1 } else { width })?;
+                                let destination = self.reg_field(modrm, width.max(4));
+                                self.named("crc32", width.max(4), [destination, source]);
+                            } else if prefix.repeat == 0 && modrm < 0xc0 {
+                                let memory = self.rm(modrm, width)?;
+                                let register = self.reg_field(modrm, width);
+                                let operands = if opcode == 0xf0 {
+                                    [register, memory]
+                                } else {
+                                    [memory, register]
+                                };
+                                self.named("movbe", width, operands);
+                            } else {
+                                return None;
+                            }
+                            self.instruction.prefix.repeat = 0;
+                            return Some(());
+                        }
                         self.vector_map(if op == 0x38 { 2 } else { 3 }, opcode, encoding)?;
                     }
                     _ => self.vector(op, encoding)?,

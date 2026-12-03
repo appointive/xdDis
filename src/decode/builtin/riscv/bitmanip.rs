@@ -15,6 +15,9 @@ pub(super) fn render(word: u32, wide: bool, dest: &str, left: &str, right: &str)
                 (0x33, 0x20, 6) => "orn",
                 (0x33, 0x20, 7) => "andn",
                 (0x33, 0x05, 4..=7) => ["min", "minu", "max", "maxu"][(funct - 4) as usize],
+                (0x33, 0x05, 1..=3) => ["clmul", "clmulr", "clmulh"][(funct - 1) as usize],
+                (0x33, 0x07, 5) => "czero.eqz",
+                (0x33, 0x07, 7) => "czero.nez",
                 (0x33, 0x30, 1) => "rol",
                 (0x33, 0x30, 5) => "ror",
                 (0x33, 0x14, 1) => "bset",
@@ -33,6 +36,11 @@ pub(super) fn render(word: u32, wide: bool, dest: &str, left: &str, right: &str)
                 (0x3b, 0x04, 4) if wide && bits(word, 20, 5) == 0 => {
                     return Some(format!("zext.h {dest}, {left}"));
                 }
+                (0x33, 0x04, 4) => "pack",
+                (0x33, 0x04, 7) => "packh",
+                (0x3b, 0x04, 4) if wide => "packw",
+                (0x33, 0x14, 2) => "xperm4",
+                (0x33, 0x14, 4) => "xperm8",
                 _ => return None,
             };
             (name, right.to_owned())
@@ -45,6 +53,9 @@ pub(super) fn render(word: u32, wide: bool, dest: &str, left: &str, right: &str)
                 (0x13, 1, 0x604) => Some("sext.b"),
                 (0x13, 1, 0x605) => Some("sext.h"),
                 (0x13, 5, 0x287) => Some("orc.b"),
+                (0x13, 5, 0x687) => Some("brev8"),
+                (0x13, 1, 0x08f) if !wide => Some("zip"),
+                (0x13, 5, 0x08f) if !wide => Some("unzip"),
                 (0x13, 5, 0x698) if !wide => Some("rev8"),
                 (0x13, 5, 0x6b8) if wide => Some("rev8"),
                 (0x1b, 1, 0x600..=0x602) if wide => {

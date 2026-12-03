@@ -41,19 +41,26 @@ impl Graph {
         let mut connections = Vec::new();
         let mut bounds = Rect::NOTHING;
         if view.blocks.contains(&view.entry) {
-            let mut queue = VecDeque::from([(view.entry, 0)]);
             let mut rows = BTreeMap::<usize, Vec<u64>>::new();
-            let mut depths = BTreeMap::from([(view.entry, 0)]);
-            while let Some((address, depth)) = queue.pop_front() {
-                rows.entry(depth).or_default().push(address);
-                if !view.blocks.contains(&address) {
+            let mut depths = BTreeMap::new();
+            let mut queue = VecDeque::new();
+            for root in std::iter::once(view.entry).chain(view.blocks.iter().copied()) {
+                let Entry::Vacant(entry) = depths.entry(root) else {
                     continue;
-                }
-                let block = &workspace.report.blocks[&address];
-                for edge in block.successors.iter().rev() {
-                    if let Entry::Vacant(entry) = depths.entry(edge.target) {
-                        entry.insert(depth + 1);
-                        queue.push_back((edge.target, depth + 1));
+                };
+                let depth = rows.last_key_value().map_or(0, |(&last, _)| last + 2);
+                entry.insert(depth);
+                queue.push_back((root, depth));
+                while let Some((address, depth)) = queue.pop_front() {
+                    rows.entry(depth).or_default().push(address);
+                    if !view.blocks.contains(&address) {
+                        continue;
+                    }
+                    for edge in workspace.report.blocks[&address].successors.iter().rev() {
+                        if let Entry::Vacant(entry) = depths.entry(edge.target) {
+                            entry.insert(depth + 1);
+                            queue.push_back((edge.target, depth + 1));
+                        }
                     }
                 }
             }
@@ -143,6 +150,13 @@ impl Graph {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::drag());
         let canvas = response.rect;
         let painter = painter.with_clip_rect(canvas);
+        let minimap = (self.nodes.len() > 1 && canvas.width() >= 360.0 && canvas.height() >= 240.0)
+            .then(|| {
+                Rect::from_min_size(
+                    canvas.right_bottom() - vec2(165.0, 115.0),
+                    vec2(152.0, 102.0),
+                )
+            });
         if self.needs_fit {
             self.zoom = ((canvas.width() - 40.0) / self.bounds.width())
                 .min((canvas.height() - 40.0) / self.bounds.height())
@@ -219,6 +233,52 @@ impl Graph {
             if node_response.clicked() {
                 event = Some((node.address, repeated_click(&node_response)));
             }
+        }
+        if let Some(rect) = minimap {
+            let map = ui
+                .interact(rect, response.id.with("minimap"), Sense::click_and_drag())
+                .on_hover_cursor(egui::CursorIcon::Crosshair)
+                .on_hover_text("Graph overview. Click or drag to move the viewport.");
+            let scale = ((rect.width() - 12.0) / self.bounds.width())
+                .min((rect.height() - 12.0) / self.bounds.height());
+            let project = |point: Pos2| rect.center() + (point - self.bounds.center()) * scale;
+            let navigation = (map.clicked() || map.dragged())
+                .then(|| map.interact_pointer_pos())
+                .flatten();
+            if let Some(pointer) = navigation {
+                let point = self.bounds.center()
+                    + (pointer.clamp(rect.min, rect.max) - rect.center()) / scale;
+                self.offset = -(point.to_vec2() * self.zoom);
+                ui.ctx().request_repaint();
+            }
+            let overview = painter.with_clip_rect(rect);
+            overview.rect_filled(rect, 6, SURFACE);
+            for node in &self.nodes {
+                let size = (node.rect.size() * scale).max(vec2(1.0, 1.0));
+                let color = if selected_block == Some(node.address) {
+                    ACCENT
+                } else {
+                    MUTED.gamma_multiply(0.55)
+                };
+                overview.rect_filled(
+                    Rect::from_center_size(project(node.rect.center()), size),
+                    1,
+                    color,
+                );
+            }
+            let center = pos2(-self.offset.x / self.zoom, -self.offset.y / self.zoom);
+            let viewport =
+                Rect::from_center_size(project(center), canvas.size() * (scale / self.zoom))
+                    .intersect(rect.shrink(2.0));
+            if viewport.is_positive() {
+                overview.rect_stroke(
+                    viewport,
+                    2,
+                    Stroke::new(1.25_f32, ACCENT),
+                    StrokeKind::Inside,
+                );
+            }
+            overview.rect_stroke(rect, 6, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
         }
         painter.rect_stroke(canvas, 8, Stroke::new(1.0_f32, BORDER), StrokeKind::Inside);
         event

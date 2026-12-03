@@ -37,13 +37,12 @@ fn assembly_shows_a_decode_gap_and_the_resumed_instruction() {
         &context,
         text_center(&output, "IR", 300.0).unwrap(),
     );
-    assert!(
-        text_center(
-            &output,
-            "bb_1002:  // Recovered code, incoming state unknown",
-            300.0
-        )
-        .is_some()
+    let output = wait_for_text(
+        &mut app,
+        &context,
+        output,
+        "bb_1002:  // Recovered code, incoming state unknown",
+        300.0,
     );
     let back = text_center(&output, "Back to gap", 300.0).unwrap();
     let output = click(&mut app, &context, back);
@@ -67,6 +66,7 @@ fn assembly_shows_a_decode_gap_and_the_resumed_instruction() {
         &context,
         text_center(&output, "C Pseudocode", 300.0).unwrap(),
     );
+    let output = wait_for_text(&mut app, &context, output, "0x1002", 300.0);
     assert!(
         text_center(
             &output,
@@ -119,6 +119,7 @@ fn c_resume_scrolls_to_a_block_outside_the_viewport() {
         &context,
         text_center(&output, "C Pseudocode", 300.0).unwrap(),
     );
+    let output = wait_for_text(&mut app, &context, output, "0x1006", 300.0);
     assert!(text_center(&output, "loc_1006:", 300.0).is_none());
     let target = text_center(&output, "0x1006", 300.0).unwrap();
     click(&mut app, &context, target);
@@ -218,6 +219,13 @@ fn function_workspace_switches_views_and_follows_reference_targets() {
     let pseudo = text_center(&output, "C Pseudocode", 300.0).unwrap();
     let output = click(&mut app, &context, pseudo);
     assert!(matches!(app.pane, Pane::Pseudocode));
+    let output = wait_for_text(
+        &mut app,
+        &context,
+        output,
+        "    if ((uint32_t)rdi == 0) {",
+        300.0,
+    );
     let branch = text_center(&output, "    if ((uint32_t)rdi == 0) {", 300.0).unwrap();
     let output = click(&mut app, &context, branch);
     assert!(matches!(app.pane, Pane::Assembly));
@@ -227,8 +235,24 @@ fn function_workspace_switches_views_and_follows_reference_targets() {
     let graph = text_center(&output, "Graph", 300.0).unwrap();
     let output = click(&mut app, &context, graph);
     assert!(matches!(app.pane, Pane::Graph));
-    assert!(text_center(&output, "Taken Branch", 300.0).is_some());
+    let output = wait_for_text(&mut app, &context, output, "Taken Branch", 300.0);
+    let minimap = output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            Shape::Rect(shape)
+                if shape.fill == SURFACE && shape.rect.size() == vec2(152.0, 102.0) =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+        .expect("graph minimap");
+    let before = text_center(&output, "0x100c", 300.0).unwrap();
+    let output = click(&mut app, &context, minimap.center() + vec2(10.0, 0.0));
+    assert_eq!(app.location.map(|location| location.address), Some(0x1000));
     let block = text_center(&output, "0x100c", 300.0).unwrap();
+    assert!(block.x < before.x - 5.0, "the minimap should pan the graph");
     click(&mut app, &context, block);
     assert!(matches!(app.pane, Pane::Graph));
     assert_eq!(app.location.map(|location| location.address), Some(0x100c));
@@ -339,7 +363,6 @@ fn aarch64_listing_renders_named_targets_and_explains_pseudocode_scope() {
     let tab = text_center(&output, "C Pseudocode", 300.0).unwrap();
     let output = click(&mut app, &context, tab);
     assert!(text_center(&output, "C pseudocode for x86 and x86-64", 300.0).is_some());
-    assert!(app.c_listing.is_none());
 }
 
 #[test]
@@ -368,6 +391,13 @@ fn split_view_navigation_keeps_both_editors_open() {
     let output = click(&mut app, &context, tab);
     assert!(matches!(app.pane, Pane::Split));
     assert!(text_center_between(&output, "test edi, edi", 300.0, 750.0).is_some());
+    let output = wait_for_text(
+        &mut app,
+        &context,
+        output,
+        "    if ((uint32_t)rdi == 0) {",
+        670.0,
+    );
     let branch = text_center(&output, "    if ((uint32_t)rdi == 0) {", 670.0).unwrap();
     click(&mut app, &context, branch);
     assert_eq!(app.location.map(|location| location.address), Some(0x1002));
@@ -397,12 +427,9 @@ fn ir_rows_navigate_to_the_original_instruction() {
     let tab = text_center(&output, "IR", 300.0).unwrap();
     let output = click(&mut app, &context, tab);
     assert!(matches!(app.pane, Pane::Ir));
-    let row = text_center(
-        &output,
-        "branch (uint32_t)rdi == 0, bb_1005, bb_1004",
-        350.0,
-    )
-    .unwrap();
+    let branch = "branch (uint32_t)rdi == 0, bb_1005, bb_1004";
+    let output = wait_for_text(&mut app, &context, output, branch, 350.0);
+    let row = text_center(&output, branch, 350.0).unwrap();
     click(&mut app, &context, row);
     assert!(matches!(app.pane, Pane::Assembly));
     assert_eq!(app.location.map(|location| location.address), Some(0x1002));
@@ -446,6 +473,25 @@ fn click(app: &mut App, context: &Context, pos: Pos2) -> FullOutput {
         );
     }
     frame(app, context, Vec::new())
+}
+
+fn wait_for_text(
+    app: &mut App,
+    context: &Context,
+    mut output: FullOutput,
+    text: &str,
+    min_x: f32,
+) -> FullOutput {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while text_center(&output, text, min_x).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected {text:?} after the view finished loading"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        output = frame(app, context, Vec::new());
+    }
+    output
 }
 
 fn text_center(output: &FullOutput, text: &str, min_x: f32) -> Option<Pos2> {

@@ -10,10 +10,10 @@ use crate::decode::x86::{
     OpAccess, OpKind, Register,
 };
 use crate::{
-    analysis::{Analysis, DecodeIssue},
+    analysis::{Analysis, DecodeIssue, EdgeKind},
     decode::Flow,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Default)]
 pub(super) struct Coverage {
@@ -28,6 +28,88 @@ pub(super) enum View {
     Ir,
 }
 
+pub(super) fn incoming_comparisons(
+    report: &Analysis,
+    mode: Mode,
+    entry: u64,
+    reachable: &BTreeSet<u64>,
+    recovery: &Recovery,
+) -> BTreeMap<u64, Comparison> {
+    let mut predecessors = BTreeMap::<u64, Option<u64>>::new();
+    for &source in reachable {
+        for edge in &report.blocks[&source].successors {
+            if edge.target == entry
+                || !reachable.contains(&edge.target)
+                || report.functions.contains_key(&edge.target)
+            {
+                continue;
+            }
+            let predecessor = match edge.kind {
+                EdgeKind::Fallthrough | EdgeKind::Jump | EdgeKind::Taken | EdgeKind::NotTaken => {
+                    Some(source)
+                }
+                EdgeKind::Case | EdgeKind::Recovery => None,
+            };
+            predecessors
+                .entry(edge.target)
+                .and_modify(|previous| {
+                    if *previous != predecessor {
+                        *previous = None;
+                    }
+                })
+                .or_insert(predecessor);
+        }
+    }
+    predecessors
+        .into_iter()
+        .filter_map(|(target, predecessor)| {
+            let source = predecessor?;
+            if source == target
+                || report.issues.contains_key(&source)
+                || report.issues.contains_key(&target)
+            {
+                return None;
+            }
+            let mut instructions = report.block_instructions(&report.blocks[&source]).rev();
+            let decode = |instruction: &crate::decode::Instruction| {
+                Decoder::with_ip(
+                    mode.bitness(),
+                    &instruction.bytes,
+                    instruction.address,
+                    DecoderOptions::NONE,
+                )
+                .decode()
+            };
+            let last = instructions.next()?;
+            let mut candidate = decode(last);
+            if matches!(last.flow, Flow::Jump { target: Some(_) })
+                && candidate.mnemonic() == Mnemonic::Jmp
+                || matches!(last.flow, Flow::Conditional { .. })
+                    && candidate.condition_code() != ConditionCode::None
+            {
+                candidate = decode(instructions.next()?);
+            } else if !matches!(last.flow, Flow::Next) {
+                return None;
+            }
+            if !matches!(candidate.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
+                || candidate.has_lock_prefix()
+                || candidate.has_rep_prefix()
+                || candidate.has_repne_prefix()
+                || recovery.site(candidate.ip()).frame_operation()
+            {
+                return None;
+            }
+            let Flags::Compare(comparison) =
+                Flags::from_instruction(&candidate, mode, recovery.site(candidate.ip()))?
+            else {
+                return None;
+            };
+            // Reusing a memory operand in a successor would read it again.
+            comparison.register_only.then_some((target, comparison))
+        })
+        .collect()
+}
+
 pub(super) fn block(
     report: &Analysis,
     mode: Mode,
@@ -35,6 +117,7 @@ pub(super) fn block(
     recovery: &Recovery,
     coverage: &mut Coverage,
     view: View,
+    incoming: Option<Comparison>,
 ) -> Block {
     if let Some(DecodeIssue::Resynchronized { resume_at, method }) =
         report.issues.get(&block.address)
@@ -50,7 +133,7 @@ pub(super) fn block(
         };
     }
     let mut body = Vec::new();
-    let mut flags = None;
+    let mut flags = incoming.map(Flags::Compare);
     let mut returned = None;
     let mut tail = VecDeque::new();
     let mut info = InstructionInfoFactory::new();
@@ -764,7 +847,7 @@ struct Subtraction {
     right: String,
 }
 
-struct Comparison {
+pub(super) struct Comparison {
     address: u64,
     writes: u32,
     bits: u32,

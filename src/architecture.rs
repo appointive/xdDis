@@ -13,13 +13,17 @@ pub enum Mode {
     RiscV32,
     #[serde(rename = "riscv64")]
     RiscV64,
+    #[serde(rename = "loongarch64")]
+    LoongArch64,
+    #[serde(rename = "ebpf")]
+    Ebpf,
 }
 
 impl Mode {
     pub fn bitness(self) -> u32 {
         match self {
             Self::X86 | Self::RiscV32 => 32,
-            Self::X64 | Self::Arm64 | Self::RiscV64 => 64,
+            Self::X64 | Self::Arm64 | Self::RiscV64 | Self::LoongArch64 | Self::Ebpf => 64,
         }
     }
 
@@ -30,6 +34,8 @@ impl Mode {
             Self::Arm64 => "AArch64",
             Self::RiscV32 => "RISC-V 32",
             Self::RiscV64 => "RISC-V 64",
+            Self::LoongArch64 => "LoongArch64",
+            Self::Ebpf => "eBPF",
         }
     }
 
@@ -40,7 +46,8 @@ impl Mode {
     pub(crate) fn instruction_alignment(self) -> u64 {
         match self {
             Self::X86 | Self::X64 => 1,
-            Self::Arm64 => 4,
+            Self::Arm64 | Self::LoongArch64 => 4,
+            Self::Ebpf => 8,
             Self::RiscV32 | Self::RiscV64 => 2,
         }
     }
@@ -60,6 +67,8 @@ impl Mode {
             Architecture::Aarch64 => Some(Self::Arm64),
             Architecture::Riscv32 => Some(Self::RiscV32),
             Architecture::Riscv64 => Some(Self::RiscV64),
+            Architecture::LoongArch64 => Some(Self::LoongArch64),
+            Architecture::Bpf => Some(Self::Ebpf),
             _ => None,
         }
     }
@@ -71,6 +80,8 @@ impl Mode {
             Self::Arm64 => Architecture::Aarch64,
             Self::RiscV32 => Architecture::Riscv32,
             Self::RiscV64 => Architecture::Riscv64,
+            Self::LoongArch64 => Architecture::LoongArch64,
+            Self::Ebpf => Architecture::Bpf,
         }
     }
 }

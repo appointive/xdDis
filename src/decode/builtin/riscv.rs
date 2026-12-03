@@ -179,6 +179,7 @@ pub(super) fn decode(mode: Mode, bytes: &[u8], address: u64) -> Option<Decoded> 
             }
         }
         0x0f => match word {
+            0x0100_000f => "pause".into(),
             0x0000_100f => "fence.i".into(),
             0x8330_000f => "fence.tso".into(),
             _ if funct == 0 && word >> 28 == 0 && rd == 0 && rs1 == 0 => {
@@ -231,6 +232,8 @@ pub(super) fn decode(mode: Mode, bytes: &[u8], address: u64) -> Option<Decoded> 
                 0x3020_0073 => "mret",
                 0x7b20_0073 => "dret",
                 0x1050_0073 => return Some(next("wfi".into())),
+                0x00d0_0073 => return Some(next("wrs.nto".into())),
+                0x01d0_0073 => return Some(next("wrs.sto".into())),
                 _ if word & 0xfe00_7fff == 0x1200_0073 => {
                     return Some(next(format!("sfence.vma {left}, {right}")));
                 }

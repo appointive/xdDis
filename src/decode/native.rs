@@ -11,7 +11,7 @@ pub(super) fn paired_memory_target(
     match mode {
         Mode::Arm64 => arm64::paired_memory_target(address, previous, word),
         Mode::RiscV32 | Mode::RiscV64 => riscv::paired_memory_target(mode, address, previous, word),
-        Mode::X86 | Mode::X64 => None,
+        Mode::X86 | Mode::X64 | Mode::LoongArch64 | Mode::Ebpf => None,
     }
 }
 

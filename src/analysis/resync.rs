@@ -121,7 +121,14 @@ fn encoded_length(mode: Mode, bytes: &[u8], address: u64) -> Option<usize> {
         return None;
     }
     let length = match mode {
-        Mode::Arm64 => 4,
+        Mode::Arm64 | Mode::LoongArch64 => 4,
+        Mode::Ebpf => {
+            if *bytes.first()? == 0x18 {
+                16
+            } else {
+                8
+            }
+        }
         Mode::RiscV32 | Mode::RiscV64 => {
             let [first, second, ..] = *bytes else {
                 return None;

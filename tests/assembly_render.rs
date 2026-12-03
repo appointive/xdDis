@@ -4,6 +4,175 @@ use xddis::{
 };
 
 #[test]
+fn renders_loongarch64_integer_memory_and_control_flow() {
+    use xddis::decode::Flow;
+    let mut decoder = Disassembler::new(Mode::LoongArch64, Syntax::Intel);
+    for (word, text, flow) in [
+        (0x0010_98a4_u32, "add.d $r4, $r5, $r6", Flow::Next),
+        (0x28ff_c0a4, "ld.d $r4, $r5, -16", Flow::Next),
+        (
+            0x5400_0400,
+            "bl 0x1004",
+            Flow::Call {
+                target: Some(0x1004),
+            },
+        ),
+        (
+            0x5800_0485,
+            "beq $r4, $r5, 0x1004",
+            Flow::Conditional { target: 0x1004 },
+        ),
+        (0x4c00_0020, "jirl $r0, $r1, 0", Flow::Return),
+    ] {
+        let decoded = decoder.decode(&word.to_le_bytes(), 0x1000).unwrap();
+        assert_eq!((decoded.text.as_str(), decoded.flow), (text, flow));
+    }
+    assert!(
+        decoder
+            .decode(&0x0010_98a4_u32.to_le_bytes(), 0x1002)
+            .is_err()
+    );
+}
+
+#[test]
+fn renders_ebpf_slots_and_distinguishes_helpers_from_local_calls() {
+    use xddis::decode::Flow;
+    let mut decoder = Disassembler::new(Mode::Ebpf, Syntax::Intel);
+    let load = [
+        0x18, 1, 0, 0, 0x88, 0x77, 0x66, 0x55, 0, 0, 0, 0, 0x44, 0x33, 0x22, 0x11,
+    ];
+    let decoded = decoder.decode(&load, 0x1000).unwrap();
+    assert_eq!(decoded.text, "lddw r1, 0x1122334455667788");
+    assert_eq!(decoded.end(), 0x1010);
+    assert!(decoder.decode(&load[..8], 0x1000).is_err());
+    for (bytes, text, flow) in [
+        (
+            [0x15, 1, 1, 0, 0, 0, 0, 0],
+            "jeq r1, 0, 0x1020",
+            Flow::Conditional { target: 0x1020 },
+        ),
+        (
+            [0x85, 0, 0, 0, 1, 0, 0, 0],
+            "call helper 1",
+            Flow::Call { target: None },
+        ),
+        (
+            [0x85, 0x10, 0, 0, 1, 0, 0, 0],
+            "call 0x1020",
+            Flow::Call {
+                target: Some(0x1020),
+            },
+        ),
+        ([0x95, 0, 0, 0, 0, 0, 0, 0], "exit", Flow::Return),
+    ] {
+        let decoded = decoder.decode(&bytes, 0x1010).unwrap();
+        assert_eq!((decoded.text.as_str(), decoded.flow), (text, flow));
+    }
+}
+
+#[test]
+fn renders_added_x86_aarch64_and_riscv_encodings() {
+    let mut x86 = Disassembler::new(Mode::X64, Syntax::Intel);
+    for (bytes, expected) in [
+        (
+            &[0x48, 0x0f, 0x38, 0xf0, 0x01][..],
+            "movbe rax, qword ptr [rcx]",
+        ),
+        (
+            &[0x66, 0x0f, 0x38, 0xf1, 0x01][..],
+            "movbe word ptr [rcx], ax",
+        ),
+        (&[0xf2, 0x48, 0x0f, 0x38, 0xf1, 0xc1][..], "crc32 rax, rcx"),
+    ] {
+        assert_eq!(x86.decode(bytes, 0x1000).unwrap().text, expected);
+    }
+    assert!(x86.decode(&[0x0f, 0x38, 0xf0, 0xc1], 0x1000).is_err());
+    let mut arm = Disassembler::new(Mode::Arm64, Syntax::Intel);
+    assert_eq!(
+        arm.decode(&0x9b02_0c20_u32.to_le_bytes(), 0x1000)
+            .unwrap()
+            .text,
+        "madd x0, x1, x2, x3"
+    );
+    assert_eq!(
+        arm.decode(&0x1b02_fc20_u32.to_le_bytes(), 0x1000)
+            .unwrap()
+            .text,
+        "mneg w0, w1, w2"
+    );
+    for mode in [Mode::RiscV32, Mode::RiscV64] {
+        let mut riscv = Disassembler::new(mode, Syntax::Intel);
+        for (word, expected) in [
+            (0x0100_000f_u32, "pause"),
+            (0x00d0_0073, "wrs.nto"),
+            (0x01d0_0073, "wrs.sto"),
+        ] {
+            assert_eq!(
+                riscv.decode(&word.to_le_bytes(), 0x1000).unwrap().text,
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn renders_aarch64_bitfields_and_extract_aliases() {
+    let mut decoder = Disassembler::new(Mode::Arm64, Syntax::Intel);
+    for (word, expected) in [
+        (0xd351_7420_u32, "ubfx x0, x1, #17, #13"),
+        (0x1318_38e6, "sbfiz w6, w7, #8, #15"),
+        (0xb360_3d28, "bfi x8, x9, #32, #16"),
+        (0xb36e_1fec, "bfc x12, #18, #8"),
+        (0xd341_01ee, "lsl x14, x15, #63"),
+        (0x9340_1eb4, "sxtb x20, w21"),
+        (0x93c6_fca4, "extr x4, x5, x6, #63"),
+        (0x1388_7d07, "ror w7, w8, #31"),
+    ] {
+        let decoded = decoder.decode(&word.to_le_bytes(), 0x1000).unwrap();
+        assert_eq!(decoded.text, expected);
+        assert_eq!(decoded.flow, xddis::decode::Flow::Next);
+    }
+    for reserved in [0x1388_8107_u32, 0x1351_7420, 0x7340_0000, 0xf340_0000] {
+        assert!(
+            decoder.decode(&reserved.to_le_bytes(), 0x1000).is_err(),
+            "{reserved:#x}"
+        );
+    }
+}
+
+#[test]
+fn renders_riscv_conditional_zeroing_and_extended_bit_operations() {
+    for mode in [Mode::RiscV32, Mode::RiscV64] {
+        let mut decoder = Disassembler::new(mode, Syntax::Intel);
+        for (word, expected) in [
+            (0x0ec5_d533_u32, "czero.eqz a0, a1, a2"),
+            (0x0ec5_f533, "czero.nez a0, a1, a2"),
+            (0x0ac5_a533, "clmulr a0, a1, a2"),
+            (0x08c5_c533, "pack a0, a1, a2"),
+            (0x6875_d513, "brev8 a0, a1"),
+            (0x28c5_c533, "xperm8 a0, a1, a2"),
+        ] {
+            assert_eq!(
+                decoder.decode(&word.to_le_bytes(), 0x1000).unwrap().text,
+                expected
+            );
+        }
+        for (word, encoding_mode, expected) in [
+            (0x08f5_9513_u32, Mode::RiscV32, "zip a0, a1"),
+            (0x08f5_d513, Mode::RiscV32, "unzip a0, a1"),
+            (0x08c5_c53b, Mode::RiscV64, "packw a0, a1, a2"),
+        ] {
+            let result = decoder.decode(&word.to_le_bytes(), 0x1000);
+            if mode == encoding_mode {
+                assert_eq!(result.unwrap().text, expected);
+            } else {
+                assert!(result.is_err(), "{word:#x}");
+            }
+        }
+    }
+}
+
+#[test]
 fn renders_riscv_bitmanip_extensions_with_xlen_specific_encodings() {
     for (mode, cases) in [
         (

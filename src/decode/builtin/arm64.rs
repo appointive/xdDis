@@ -1,6 +1,7 @@
 use super::{Decoded, bits, immediate, signed, signed_immediate};
 use crate::decode::{Flow, native::arm64 as semantics, render::arm64::system};
 
+mod bitfield;
 mod scalable;
 
 const CONDITIONS: [&str; 16] = [
@@ -13,7 +14,10 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     let rd = bits(word, 0, 5);
     let rn = bits(word, 5, 5);
     let next = |text| Decoded::new(4, text, Flow::Next);
-    if let Some(text) = scalable::decode(word).or_else(|| system(word)) {
+    if let Some(text) = scalable::decode(word)
+        .or_else(|| system(word))
+        .or_else(|| bitfield::render(word))
+    {
         return Some(next(text));
     }
     let unary = match word & 0x7fff_fc00 {
@@ -49,6 +53,27 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
             reg(rn, wide, false),
             reg(rm, wide, false)
         )));
+    }
+    if word & 0x7fe0_0000 == 0x1b00_0000 {
+        let rm = bits(word, 16, 5);
+        let ra = bits(word, 10, 5);
+        let subtract = bits(word, 15, 1) != 0;
+        let name = match (subtract, ra == 31) {
+            (false, true) => "mul",
+            (true, true) => "mneg",
+            (false, false) => "madd",
+            (true, false) => "msub",
+        };
+        let mut text = format!(
+            "{name} {}, {}, {}",
+            reg(rd, wide, false),
+            reg(rn, wide, false),
+            reg(rm, wide, false)
+        );
+        if ra != 31 {
+            text.push_str(&format!(", {}", reg(ra, wide, false)));
+        }
+        return Some(next(text));
     }
     let branch = |name: &str, operands: &str| {
         let flow = semantics::flow(word, address, name);

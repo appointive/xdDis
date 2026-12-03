@@ -3,6 +3,8 @@ use super::{Flow, Instruction, Syntax};
 use crate::image::Mode;
 
 mod arm64;
+mod ebpf;
+mod loongarch;
 mod riscv;
 
 struct Decoded {
@@ -41,6 +43,8 @@ pub(super) fn decode(
         Mode::X86 | Mode::X64 => return None,
         Mode::Arm64 => arm64::decode(bytes, address),
         Mode::RiscV32 | Mode::RiscV64 => riscv::decode(mode, bytes, address),
+        Mode::LoongArch64 => loongarch::decode(bytes, address),
+        Mode::Ebpf => ebpf::decode(bytes, address),
     }?;
     address.checked_add(decoded.length as u64)?;
     Some(Instruction {

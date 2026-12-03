@@ -2,7 +2,7 @@ use super::{
     explorer::Explorer,
     graph::Graph,
     listing::{self, AssemblyAction, AssemblySettings, CListing, CodeAction, IrListing},
-    load::Load,
+    load::{Load, ViewLoad, ViewStatus},
     model::{FunctionView, Location, Workspace},
     palette::{self, Action, Outcome, Palette},
     plugin_panel::{self, PluginPanel},
@@ -88,15 +88,15 @@ pub struct App {
     reveal_instruction: Option<u64>,
     reveal_pseudocode: Option<u64>,
     gap_visit: Option<GapVisit>,
-    function: Option<FunctionView>,
+    function: Option<Arc<FunctionView>>,
     location: Option<Location>,
     back: Vec<Location>,
     forward: Vec<Location>,
     pane: Pane,
     assembly: AssemblySettings,
-    c_listing: Option<CListing>,
-    ir_listing: Option<IrListing>,
-    graph: Option<Graph>,
+    pseudocode: ViewLoad<CListing>,
+    ir_listing: ViewLoad<IrListing>,
+    graph: ViewLoad<Graph>,
     scope: Scope,
     direction: Direction,
 }
@@ -155,9 +155,9 @@ impl App {
                 self.workspace = Some(Arc::new(workspace));
                 self.function = None;
                 self.location = None;
-                self.graph = None;
-                self.c_listing = None;
-                self.ir_listing = None;
+                self.graph.clear();
+                self.pseudocode.clear();
+                self.ir_listing.clear();
                 self.gap_visit = None;
                 self.pane = resume.map_or(Pane::Assembly, |(_, pane)| pane);
                 self.scope = Scope::Function;
@@ -217,10 +217,7 @@ impl App {
     fn set_location(&mut self, location: Location) {
         if let Some(workspace) = &self.workspace {
             if self.function.as_ref().map(|view| view.entry) != Some(location.function) {
-                self.function = Some(FunctionView::new(workspace, location.function));
-                self.graph = None;
-                self.c_listing = None;
-                self.ir_listing = None;
+                self.function = Some(Arc::new(FunctionView::new(workspace, location.function)));
                 self.explorer.reveal();
             }
             self.location = Some(location);
@@ -260,7 +257,7 @@ impl App {
                 let target = self
                     .workspace
                     .as_ref()
-                    .and_then(|workspace| workspace.location(target, self.function.as_ref()));
+                    .and_then(|workspace| workspace.location(target, self.function.as_deref()));
                 if let Some(target) = target {
                     self.gap_visit = Some(GapVisit {
                         target,
@@ -279,7 +276,7 @@ impl App {
     }
 
     fn gap_return_targets<'a>(
-        &'a self,
+        visit: Option<&'a GapVisit>,
         workspace: &Workspace,
         view: &'a FunctionView,
         location: Location,
@@ -295,7 +292,7 @@ impl App {
         if !view.blocks.contains(&start) || location.address >= block.end {
             return &[];
         }
-        if let Some(visit) = &self.gap_visit {
+        if let Some(visit) = visit {
             if visit.target.function == location.function
                 && (start..block.end).contains(&visit.target.address)
             {
@@ -721,29 +718,47 @@ impl App {
                     );
                     return false;
                 }
-                if self.c_listing.is_none() && !view.blocks.is_empty() {
-                    let abi = Abi::for_image(workspace.format, workspace.mode);
-                    self.c_listing = decompile_with_debug(
-                        &workspace.report,
-                        workspace.mode,
-                        view.entry,
-                        abi,
-                        workspace.debug_symbols.as_ref(),
-                    )
-                    .map(CListing::new);
-                }
-                let Some(code) = &self.c_listing else {
-                    centered_text(
-                        ui,
-                        "Pseudocode unavailable",
-                        "This function has no decoded blocks.",
-                    );
-                    return false;
-                };
-                let reveal_pseudocode = self.reveal_pseudocode.take();
                 let split = self.pane == Pane::Split;
                 let reveal_instruction = split.then(|| self.reveal_instruction.take()).flatten();
-                let gap_sources = self.gap_return_targets(workspace, view, location);
+                let gap_sources =
+                    Self::gap_return_targets(self.gap_visit.as_ref(), workspace, view, location);
+                let state = if view.blocks.is_empty() {
+                    ViewStatus::Unavailable
+                } else {
+                    self.pseudocode
+                        .update(workspace, view.entry, ui.ctx(), |workspace, entry| {
+                            decompile_with_debug(
+                                &workspace.report,
+                                workspace.mode,
+                                entry,
+                                Abi::for_image(workspace.format, workspace.mode),
+                                workspace.debug_symbols.as_ref(),
+                            )
+                            .map(CListing::new)
+                        })
+                };
+                let show_code = |ui: &mut Ui| {
+                    match state {
+                        ViewStatus::Ready(code) => {
+                            return code.show(
+                                ui,
+                                location,
+                                self.reveal_pseudocode.take(),
+                                gap_sources,
+                            );
+                        }
+                        ViewStatus::Waiting => loading_view(ui, "Decompiling function…"),
+                        ViewStatus::Unavailable => centered_text(
+                            ui,
+                            "Pseudocode unavailable",
+                            "xdDis could not generate C for this function.",
+                        ),
+                        ViewStatus::Failed(error) => {
+                            centered_text(ui, "Pseudocode unavailable", error)
+                        }
+                    }
+                    None
+                };
                 let (action, jump) = if split {
                     workbench::split(
                         ui,
@@ -759,14 +774,11 @@ impl App {
                         |ui| {
                             ui.label(RichText::new("C Pseudocode").strong());
                             ui.add_space(4.0);
-                            code.show(ui, location, reveal_pseudocode, gap_sources)
+                            show_code(ui)
                         },
                     )
                 } else {
-                    (
-                        None,
-                        code.show(ui, location, reveal_pseudocode, gap_sources),
-                    )
+                    (None, show_code(ui))
                 };
                 if let Some(action) = jump {
                     self.follow_code_action(action, location);
@@ -774,38 +786,74 @@ impl App {
                 action
             }
             Pane::Ir => {
-                if self.ir_listing.is_none() && !view.blocks.is_empty() {
-                    self.ir_listing = lift_ir(
-                        &workspace.report,
-                        workspace.mode,
-                        view.entry,
-                        Abi::for_image(workspace.format, workspace.mode),
-                        workspace.debug_symbols.as_ref(),
-                    )
-                    .map(IrListing::new);
-                }
-                if let Some(ir) = &self.ir_listing {
-                    let reveal = self.reveal_instruction.take();
-                    let gap_sources = self.gap_return_targets(workspace, view, location);
-                    if let Some(action) = ir.show(ui, location, reveal, gap_sources) {
-                        self.follow_code_action(action, location);
-                    }
+                let state = if view.blocks.is_empty() {
+                    ViewStatus::Unavailable
                 } else {
-                    centered_text(ui, "IR unavailable", "This function has no decoded blocks.");
+                    self.ir_listing
+                        .update(workspace, view.entry, ui.ctx(), |workspace, entry| {
+                            lift_ir(
+                                &workspace.report,
+                                workspace.mode,
+                                entry,
+                                Abi::for_image(workspace.format, workspace.mode),
+                                workspace.debug_symbols.as_ref(),
+                            )
+                            .map(IrListing::new)
+                        })
+                };
+                match state {
+                    ViewStatus::Ready(ir) => {
+                        let reveal = self.reveal_instruction.take();
+                        let gap_sources = Self::gap_return_targets(
+                            self.gap_visit.as_ref(),
+                            workspace,
+                            view,
+                            location,
+                        );
+                        if let Some(action) = ir.show(ui, location, reveal, gap_sources) {
+                            self.follow_code_action(action, location);
+                        }
+                    }
+                    ViewStatus::Waiting => {
+                        loading_view(ui, "Building intermediate representation…")
+                    }
+                    ViewStatus::Unavailable => {
+                        centered_text(ui, "IR unavailable", "This function has no decoded blocks.");
+                    }
+                    ViewStatus::Failed(error) => centered_text(ui, "IR unavailable", error),
                 }
                 None
             }
             Pane::Graph => {
                 let selected_block = view.blocks.range(..=location.address).next_back().copied();
-                let graph = self
-                    .graph
-                    .get_or_insert_with(|| Graph::new(workspace, view));
-                if let Some((address, reveal)) =
-                    graph.show(ui, workspace, view.entry, selected_block)
-                {
-                    if let Some(target) = workspace.location(address, Some(view)) {
-                        self.navigate(target, reveal);
+                let function = Arc::clone(view);
+                let state =
+                    self.graph
+                        .update(workspace, view.entry, ui.ctx(), move |workspace, _| {
+                            Some(Graph::new(workspace, &function))
+                        });
+                match state {
+                    ViewStatus::Ready(graph) => {
+                        let target = graph
+                            .show(ui, workspace, view.entry, selected_block)
+                            .and_then(|(address, reveal)| {
+                                workspace
+                                    .location(address, Some(view))
+                                    .map(|target| (target, reveal))
+                            });
+                        if let Some((target, reveal)) = target {
+                            self.navigate(target, reveal);
+                        }
                     }
+                    ViewStatus::Waiting => loading_view(ui, "Laying out control-flow graph…"),
+                    ViewStatus::Unavailable => {
+                        centered_text(
+                            ui,
+                            "Graph unavailable",
+                            "This function has no decoded blocks.",
+                        );
+                    }
+                    ViewStatus::Failed(error) => centered_text(ui, "Graph unavailable", error),
                 }
                 None
             }
@@ -931,7 +979,7 @@ impl App {
             Sidebar::Search => {
                 if let Some(location) =
                     self.search
-                        .show(context, self.workspace.as_ref(), self.function.as_ref())
+                        .show(context, self.workspace.as_ref(), self.function.as_deref())
                 {
                     self.navigate(location, true);
                 }
@@ -946,7 +994,7 @@ impl App {
             match palette.show(
                 context,
                 self.workspace.as_deref(),
-                self.function.as_ref(),
+                self.function.as_deref(),
                 self.loading.is_some(),
             ) {
                 Outcome::Pending => {}
@@ -1050,6 +1098,15 @@ fn tab(ui: &mut Ui, pane: Pane, active: bool) -> egui::Response {
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, true, label));
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn loading_view(ui: &mut Ui, label: &str) {
+    ui.centered_and_justified(|ui| {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(muted(label));
+        });
+    });
 }
 
 #[cfg(test)]
