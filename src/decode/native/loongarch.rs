@@ -1,5 +1,7 @@
 use super::{Flow, bits, signed};
 
+pub(in crate::decode) mod vector;
+
 #[derive(Clone, Copy)]
 struct Value {
     address: u64,
@@ -53,6 +55,21 @@ impl AddressTracker {
                 self.write(rd, None);
             }
             return address.and_then(Value::target);
+        }
+        if let Some(instruction) = vector::decode(word) {
+            let offset = match instruction.memory() {
+                Some(vector::Memory::Offset(offset)) => Some(Value::constant(offset as u64)),
+                Some(vector::Memory::Indexed) => self.read(rk),
+                None => None,
+            };
+            if instruction.writes_gpr() {
+                self.write(rd, None);
+            }
+            return self
+                .read(rj)
+                .zip(offset)
+                .and_then(|(base, offset)| base.add(offset))
+                .and_then(Value::target);
         }
 
         match high_opcode {
@@ -200,6 +217,24 @@ impl AddressTracker {
             .and_then(|(a, b)| a.add(b));
         Some((address, load))
     }
+}
+
+pub(in crate::decode) fn compare_mnemonic(word: u32) -> Option<&'static str> {
+    let names = match bits(word, 16, 4) {
+        0 => ["fcmp.caf", "fcmp.saf"],
+        1 => ["fcmp.clt", "fcmp.slt"],
+        2 => ["fcmp.ceq", "fcmp.seq"],
+        3 => ["fcmp.cle", "fcmp.sle"],
+        4 => ["fcmp.cun", "fcmp.sun"],
+        5 => ["fcmp.cult", "fcmp.sult"],
+        6 => ["fcmp.cueq", "fcmp.sueq"],
+        7 => ["fcmp.cule", "fcmp.sule"],
+        8 => ["fcmp.cne", "fcmp.sne"],
+        10 => ["fcmp.cor", "fcmp.sor"],
+        12 => ["fcmp.cune", "fcmp.sune"],
+        _ => return None,
+    };
+    Some(names[bits(word, 15, 1) as usize])
 }
 
 pub(in crate::decode) fn indexed_integer_memory(word: u32) -> Option<(&'static str, bool)> {

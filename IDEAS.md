@@ -97,7 +97,9 @@ cargo test --locked --release --features gui --bin xddis-gui checkpoint_formats_
 - [x] **Add initial LoongArch64 and eBPF disassembly.** Recognize common integer and memory instructions and classify branches, calls, and returns.
 - [x] **Decode LoongArch64 scalar floating point.** Render arithmetic, comparisons, conversions, mixed-register moves, and floating-point loads and stores. Follow condition-register branches in the control-flow graph.
 - [x] **Recover LoongArch64 PC-relative data references.** Track known register values within blocks for page-relative and extreme code-model addressing, including indexed integer and floating-point memory operands.
-- [ ] **Deepen LoongArch64 and eBPF coverage.** Add LoongArch64 vector instructions and support relocatable eBPF ELF sections and their relocations.
+- [x] **Decode common LoongArch64 LSX and LASX instructions.** Cover vector arithmetic, comparisons, conversions, shifts, lane transfers, and memory operands. Recover references from PC-relative vector loads and stores. Check exact operands against 524 assembler cases and analyze LLVM-generated kernels in both vector modes.
+- [ ] **Expand LoongArch64 vector support.** Cover more widening and narrowing arithmetic, permutations, and reductions. Lift vector effects into the IR so data-flow analysis can follow SIMD values.
+- [ ] **Support relocatable eBPF ELF files.** Interpret executable sections and apply relocations to resolve code and data references.
 - [ ] **Extend pseudocode to AArch64.** Add an instruction lifter and recover arguments and stack variables using the AArch64 calling conventions on Windows, macOS, and Linux.
 - [ ] **Compare builds side by side.** Match functions by symbols and normalized instructions, highlight changed blocks, and leave ambiguous matches for manual review.
 - [x] **Expose a versioned WebAssembly plugin API.** Let local modules read a selected function, its instructions, blocks, and cross-references and return address-linked findings. Run modules from the desktop catalog or CLI.

@@ -1,4 +1,5 @@
 use super::{Decoded, Flow, bits, signed};
+use crate::decode::native::loongarch::compare_mnemonic;
 
 pub(super) fn decode(word: u32) -> Option<Decoded> {
     let (fd, fj, fk) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 10, 5));
@@ -32,25 +33,9 @@ pub(super) fn decode(word: u32) -> Option<Decoded> {
         if fd >= 8 {
             return None;
         }
-        let condition = match bits(word, 16, 4) {
-            0 => "af",
-            1 => "lt",
-            2 => "eq",
-            3 => "le",
-            4 => "un",
-            5 => "ult",
-            6 => "ueq",
-            7 => "ule",
-            8 => "ne",
-            10 => "or",
-            12 => "une",
-            _ => return None,
-        };
-        let signaling = if bits(word, 15, 1) == 0 { 'c' } else { 's' };
+        let name = compare_mnemonic(word)?;
         let precision = if word >> 20 == 0x0c1 { 's' } else { 'd' };
-        return next(format!(
-            "fcmp.{signaling}{condition}.{precision} $fcc{fd}, $f{fj}, $f{fk}"
-        ));
+        return next(format!("{name}.{precision} $fcc{fd}, $f{fj}, $f{fk}"));
     }
 
     let opcode = word & 0xffff_fc00;

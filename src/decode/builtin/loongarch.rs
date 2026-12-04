@@ -1,5 +1,5 @@
 use super::{Decoded, Flow, bits, signed};
-use crate::decode::native::loongarch::{immediate_shift, indexed_integer_memory};
+use crate::decode::native::loongarch::{immediate_shift, indexed_integer_memory, vector};
 
 mod float;
 
@@ -130,7 +130,11 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
                 0x0d => "pcalau12i",
                 0x0e => "pcaddu12i",
                 0x0f => "pcaddu18i",
-                _ => return float::decode(word),
+                _ => {
+                    return float::decode(word).or_else(|| {
+                        vector::decode(word).map(|instruction| next(instruction.to_string()))
+                    });
+                }
             };
             return Some(next(format!(
                 "{name} $r{rd}, {}",

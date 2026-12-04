@@ -224,3 +224,120 @@ fn combines_loongarch64_extended_offsets_and_discards_values_after_calls() {
     }
     assert_eq!(report.instructions[&(base + 0x2c)].memory_target, None);
 }
+
+#[test]
+fn renders_loongarch64_lsx_and_lasx_operands() {
+    let mut decoder = Disassembler::new(Mode::LoongArch64, Syntax::Intel);
+    // Assembled using Zig's LLVM backend with `cc -target loongarch64-linux-gnu -mlasx -c`.
+    for (word, expected) in [
+        (0x2c20_00ff_u32, "vld $vr31, $r7, -2048"),
+        (0x2cdf_ffe1, "xvst $xr1, $r31, 2047"),
+        (0x3840_1543, "vldx $vr3, $r10, $r5"),
+        (0x384c_7ba2, "xvstx $xr2, $r29, $r30"),
+        (0x3050_020f, "vldrepl.h $vr15, $r16, -2048"),
+        (0x3213_fc9f, "xvldrepl.d $xr31, $r4, 2040"),
+        (0x312e_0236, "vstelm.w $vr22, $r17, -512, 3"),
+        (0x33fd_fd24, "xvstelm.b $xr4, $r9, 127, 31"),
+        (0x337e_0124, "xvstelm.h $xr4, $r9, -256, 15"),
+        (0x700b_50bf, "vadd.w $vr31, $vr5, $vr20"),
+        (0x740d_fc20, "xvsub.d $xr0, $xr1, $xr31"),
+        (0x704c_24e3, "vssub.bu $vr3, $vr7, $vr9"),
+        (0x7405_ded5, "xvsle.du $xr21, $xr22, $xr23"),
+        (0x7477_358b, "xvmin.wu $xr11, $xr12, $xr13"),
+        (0x7116_8d98, "vpackev.h $vr24, $vr12, $vr3"),
+        (0x751c_4a62, "xvilvh.b $xr2, $xr19, $xr18"),
+        (0x7127_147d, "vxor.v $vr29, $vr3, $vr5"),
+        (0x0d2e_8e2d, "xvbitsel.v $xr13, $xr17, $xr3, $xr29"),
+        (0x732c_3fe8, "vslli.b $vr8, $vr31, 7"),
+        (0x7735_fdc3, "xvsrai.d $xr3, $xr14, 63"),
+        (0x76a0_7de9, "xvrotri.h $xr9, $xr15, 15"),
+        (0x7330_fcc2, "vsrli.w $vr2, $vr6, 31"),
+        (0x77d3_fe50, "xvandi.b $xr16, $xr18, 255"),
+        (0x739b_913f, "vshuf4i.w $vr31, $vr9, 228"),
+        (0x77e2_0006, "xvldi $xr6, -4096"),
+        (0x729f_053b, "vreplgr2vr.h $vr27, $r9"),
+        (0x769f_0e64, "xvreplgr2vr.d $xr4, $r19"),
+        (0x72eb_bfe8, "vinsgr2vr.b $vr8, $r31, 15"),
+        (0x76eb_dfb9, "xvinsgr2vr.w $xr25, $r29, 7"),
+        (0x72f3_f5d5, "vpickve2gr.du $r21, $vr14, 1"),
+        (0x76f3_de90, "xvpickve2gr.wu $r16, $xr20, 7"),
+        (0x729c_9be7, "vseteqz.v $fcc7, $vr31"),
+        (0x769c_9d06, "xvsetnez.v $fcc6, $xr8"),
+        (0x7130_ad49, "vfadd.s $vr9, $vr10, $vr11"),
+        (0x7541_7be0, "xvfmaxa.d $xr0, $xr31, $xr30"),
+        (0x091b_0f6d, "vfmadd.s $vr13, $vr27, $vr3, $vr22"),
+        (0x0ae2_64e3, "xvfnmsub.d $xr3, $xr7, $xr25, $xr4"),
+        (0x0c55_30bf, "vfcmp.cult.s $vr31, $vr5, $vr12"),
+        (0x0cac_af07, "xvfcmp.sune.d $xr7, $xr24, $xr11"),
+        (0x729c_e862, "vfsqrt.d $vr2, $vr3"),
+        (0x769d_6733, "xvfrintrz.s $xr19, $xr25"),
+        (0x729d_ec20, "vfcvth.s.h $vr0, $vr1"),
+        (0x769e_0d87, "xvffint.d.lu $xr7, $xr12"),
+        (0x754b_4c88, "xvftintrz.w.d $xr8, $xr4, $xr19"),
+    ] {
+        let instruction = decoder.decode(&word.to_le_bytes(), 0x1000).unwrap();
+        assert_eq!(instruction.text, expected, "{word:#010x}");
+        assert_eq!(instruction.end(), 0x1004);
+        assert_eq!(instruction.flow, Flow::Next);
+    }
+
+    for word in [
+        0x732c_0000_u32, // Missing immediate shift size tag.
+        0x76eb_8000,     // LASX insertion has no byte lane encoding here.
+        0x72ef_f800,     // Reserved LSX extraction tag.
+        0x729c_9808,     // Reserved vector condition destination bit.
+        0x0ca9_0000,     // Reserved comparison predicate.
+    ] {
+        assert!(
+            decoder.decode(&word.to_le_bytes(), 0x1000).is_err(),
+            "{word:#010x}"
+        );
+    }
+}
+
+#[test]
+fn tracks_loongarch64_vector_memory_and_invalidates_extracted_gprs() {
+    let base = 0x1ffc;
+    let bytes: Vec<_> = [
+        0x1a00_0044_u32, // pcalau12i $r4, 2
+        0x02c0_5005,     // addi.d $r5, $r0, 20
+        0x700b_0c24,     // vadd.w $vr4, $vr1, $vr3
+        0x2c3f_c084,     // vld $vr4, $r4, -16
+        0x3848_10a4,     // xvldx $xr4, $r5, $r4
+        0x3213_fc80,     // xvldrepl.d $xr0, $r4, 2040
+        0x315e_0094,     // vstelm.h $vr20, $r4, -256, 7
+        0x72ef_ec84,     // vpickve2gr.w $r4, $vr4, 3
+        0x2c80_0082,     // xvld $xr2, $r4, 0
+        0x1a00_0067,     // pcalau12i $r7, 3
+        0x76f3_ed65,     // xvpickve2gr.du $r5, $xr11, 3
+        0x2c40_80e1,     // vst $vr1, $r7, 32
+        0x3844_14e1,     // vstx $vr1, $r7, $r5
+        0x4c00_0020,     // jirl $r0, $r1, 0
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let image = Image::raw(&bytes, Mode::LoongArch64, base).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+
+    assert!(report.issues.is_empty());
+    let mut targets: Vec<_> = report
+        .references
+        .iter()
+        .filter(|reference| reference.kind == ReferenceKind::Memory)
+        .map(|reference| (reference.source - base, reference.target))
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            (0x0c, 0x2ff0),
+            (0x10, 0x3014),
+            (0x14, 0x37f8),
+            (0x18, 0x2f00),
+            (0x2c, 0x5020)
+        ]
+    );
+    assert_eq!(report.instructions[&(base + 0x20)].memory_target, None);
+    assert_eq!(report.instructions[&(base + 0x30)].memory_target, None);
+}
