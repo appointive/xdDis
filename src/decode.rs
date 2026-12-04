@@ -123,9 +123,7 @@ fn decode_x86(
     })
 }
 
-pub(crate) fn paired_memory_target(mode: Mode, previous: (u64, u32), word: u32) -> Option<u64> {
-    native::paired_memory_target(mode, previous, word)
-}
+pub(crate) use native::MemoryReferences;
 
 pub(crate) fn paired_transfer(
     mode: Mode,

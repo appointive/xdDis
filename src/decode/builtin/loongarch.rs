@@ -1,4 +1,5 @@
 use super::{Decoded, Flow, bits, signed};
+use crate::decode::native::loongarch::{immediate_shift, indexed_integer_memory};
 
 mod float;
 
@@ -9,6 +10,12 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     let target = |raw, width| address.wrapping_add_signed(i64::from(signed(raw, width)) * 4);
     let offset16 = bits(word, 10, 16);
     match word >> 26 {
+        0x04 => {
+            return Some(next(format!(
+                "addu16i.d $r{rd}, $r{rj}, {}",
+                signed(offset16, 16)
+            )));
+        }
         0x14 | 0x15 => {
             let target = target(offset16 | bits(word, 0, 10) << 16, 26);
             let call = word >> 26 == 0x15;
@@ -96,11 +103,18 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     if let Some(name) = tri {
         return Some(next(format!("{name} $r{rd}, $r{rj}, $r{rk}")));
     }
+    if let Some((name, _)) = indexed_integer_memory(word) {
+        return Some(next(format!("{name} $r{rd}, $r{rj}, $r{rk}")));
+    }
+    if let Some((name, amount)) = immediate_shift(word) {
+        return Some(next(format!("{name} $r{rd}, $r{rj}, {amount}")));
+    }
     let opcode = word >> 22;
     let imm12 = bits(word, 10, 12);
     let name = match opcode {
         0x0a => "addi.w",
         0x0b => "addi.d",
+        0x0c => "lu52i.d",
         0x0d => "andi",
         0x0e => "ori",
         0x0f => "xori",
@@ -111,6 +125,7 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
         _ => {
             let name = match word >> 25 {
                 0x0a => "lu12i.w",
+                0x0b => "lu32i.d",
                 0x0c => "pcaddi",
                 0x0d => "pcalau12i",
                 0x0e => "pcaddu12i",

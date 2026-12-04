@@ -1,5 +1,5 @@
 use crate::decode::{
-    Disassembler, Flow, Instruction, Syntax, paired_memory_target, paired_transfer,
+    Disassembler, Flow, Instruction, MemoryReferences, Syntax, paired_transfer,
 };
 use crate::image::{Image, Mode};
 use anyhow::{Result, ensure};
@@ -297,32 +297,23 @@ pub fn analyze(image: &Image<'_>, extra_entries: &[u64], options: Options) -> Re
         analyzer.resolve_jump_tables(options.max_instructions);
     }
     if !image.mode.is_x86() {
-        add_paired_references(image.mode, &mut analyzer.report);
+        add_native_references(image.mode, &mut analyzer.report);
     }
     analyzer.report.references.sort_unstable();
     analyzer.report.references.dedup();
     Ok(analyzer.report)
 }
 
-fn add_paired_references(mode: Mode, report: &mut Analysis) {
+fn add_native_references(mode: Mode, report: &mut Analysis) {
     for block in report.blocks.values() {
-        // A second instruction at a known entry point could have a different register value.
-        let mut previous = None;
+        // A block entry can be reached with different register values.
+        let mut references = MemoryReferences::new(mode);
         for instruction in report
             .instructions
             .range_mut(block.address..block.end)
             .map(|(_, instruction)| instruction)
         {
-            let word = instruction
-                .bytes
-                .as_slice()
-                .try_into()
-                .ok()
-                .map(u32::from_le_bytes);
-            if let Some(target) = previous
-                .zip(word)
-                .and_then(|(previous, word)| paired_memory_target(mode, previous, word))
-            {
+            if let Some(target) = references.target(instruction) {
                 instruction.memory_target = Some(target);
                 report.references.push(Reference {
                     source: instruction.address,
@@ -330,7 +321,6 @@ fn add_paired_references(mode: Mode, report: &mut Analysis) {
                     kind: ReferenceKind::Memory,
                 });
             }
-            previous = word.map(|word| (instruction.address, word));
         }
     }
 }

@@ -121,3 +121,106 @@ fn follows_loongarch64_floating_condition_branches() {
                 && reference.kind == ReferenceKind::Branch)
     );
 }
+
+#[test]
+fn tracks_loongarch64_data_addresses_until_the_register_or_block_changes() {
+    let base = 0x1ffc;
+    // Zig's LoongArch64 assembler produced these words.
+    let bytes: Vec<_> = [
+        0x1a00_0044_u32, // pcalau12i $r4, 2
+        0x0010_2d49,     // add.w $r9, $r10, $r11
+        0x29c0_0064,     // st.d $r4, $r3, 0
+        0x0101_18a4,     // fadd.d $f4, $f5, $f6
+        0x28ff_c085,     // ld.d $r5, $r4, -16
+        0x02c2_c086,     // addi.d $r6, $r4, 176
+        0x0380_2087,     // ori $r7, $r4, 8
+        0x02c0_5008,     // addi.d $r8, $r0, 20
+        0x380c_2087,     // ldx.d $r7, $r4, $r8
+        0x3834_1108,     // fldx.d $f8, $r8, $r4
+        0x28c0_00eb,     // ld.d $r11, $r7, 0
+        0x0114_b904,     // movfr2gr.d $r4, $f8
+        0x28c0_008c,     // ld.d $r12, $r4, 0
+        0x28c0_20cc,     // ld.d $r12, $r6, 8
+        0x1800_0540,     // pcaddi $r0, 42
+        0x28c0_000d,     // ld.d $r13, $r0, 0
+        0x4c00_0020,     // jirl $r0, $r1, 0
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let image = Image::raw(&bytes, Mode::LoongArch64, base).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+
+    assert!(report.issues.is_empty());
+    let mut targets: Vec<_> = report
+        .references
+        .iter()
+        .filter(|reference| reference.kind == ReferenceKind::Memory)
+        .map(|reference| (reference.source - base, reference.target))
+        .collect();
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            (0x10, 0x2ff0),
+            (0x14, 0x30b0),
+            (0x18, 0x3008),
+            (0x20, 0x3014),
+            (0x24, 0x3014),
+            (0x34, 0x30b8)
+        ]
+    );
+    assert_eq!(
+        report.instructions[&(base + 0x24)].memory_target,
+        Some(0x3014)
+    );
+    assert_eq!(report.references_to(0x3014).len(), 2);
+
+    let split = analyze(&image, &[base + 4], Options::default()).unwrap();
+    assert!(split.references.is_empty());
+}
+
+#[test]
+fn combines_loongarch64_extended_offsets_and_discards_values_after_calls() {
+    let base = 0x1ffc;
+    let bytes: Vec<_> = [
+        0x1dff_ffe4_u32, // pcaddu12i $r4, -1
+        0x02ff_e005,     // addi.d $r5, $r0, -8
+        0x1600_0025,     // lu32i.d $r5, 1
+        0x0300_04a5,     // lu52i.d $r5, $r5, 1
+        0x380c_10a6,     // ldx.d $r6, $r5, $r4
+        0x0010_9487,     // add.d $r7, $r4, $r5
+        0x0041_fd08,     // slli.d $r8, $r8, 63
+        0x28c0_20e9,     // ld.d $r9, $r7, 8
+        0x381c_00e5,     // stx.d $r5, $r7, $r0
+        0x19ff_ffcd,     // pcaddi $r13, -2
+        0x5400_0800,     // bl 8
+        0x28c0_01a9,     // ld.d $r9, $r13, 0
+        0x4c00_0020,     // jirl $r0, $r1, 0
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let image = Image::raw(&bytes, Mode::LoongArch64, base).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+
+    assert!(report.issues.is_empty());
+    assert_eq!(
+        report.instructions[&(base + 0x18)].text,
+        "slli.d $r8, $r8, 63"
+    );
+    let address = 0x0010_0002_0000_0ff4;
+    for (offset, expected) in [
+        (0x10, address),
+        (0x14, address),
+        (0x1c, address + 8),
+        (0x20, address),
+        (0x24, base + 0x1c),
+    ] {
+        assert_eq!(
+            report.instructions[&(base + offset)].memory_target,
+            Some(expected)
+        );
+    }
+    assert_eq!(report.instructions[&(base + 0x2c)].memory_target, None);
+}

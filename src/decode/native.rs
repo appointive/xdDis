@@ -2,16 +2,49 @@ use super::{Flow, Instruction};
 use crate::image::Mode;
 
 pub(super) mod arm64;
+pub(in crate::decode) mod loongarch;
 pub(super) mod riscv;
-pub(super) fn paired_memory_target(
+
+pub(crate) struct MemoryReferences {
     mode: Mode,
-    (address, previous): (u64, u32),
-    word: u32,
-) -> Option<u64> {
-    match mode {
-        Mode::Arm64 => arm64::paired_memory_target(address, previous, word),
-        Mode::RiscV32 | Mode::RiscV64 => riscv::paired_memory_target(mode, address, previous, word),
-        Mode::X86 | Mode::X64 | Mode::LoongArch64 | Mode::Ebpf => None,
+    previous: Option<(u64, u32)>,
+    loongarch: loongarch::AddressTracker,
+}
+
+impl MemoryReferences {
+    pub(crate) fn new(mode: Mode) -> Self {
+        Self {
+            mode,
+            previous: None,
+            loongarch: loongarch::AddressTracker::default(),
+        }
+    }
+
+    pub(crate) fn target(&mut self, instruction: &Instruction) -> Option<u64> {
+        let word = instruction
+            .bytes
+            .as_slice()
+            .try_into()
+            .ok()
+            .map(u32::from_le_bytes);
+        let previous = std::mem::replace(
+            &mut self.previous,
+            word.map(|word| (instruction.address, word)),
+        );
+        let word = word?;
+        if self.mode == Mode::LoongArch64 {
+            return self
+                .loongarch
+                .target(instruction.address, word, instruction.flow);
+        }
+        let (address, previous) = previous?;
+        match self.mode {
+            Mode::Arm64 => arm64::paired_memory_target(address, previous, word),
+            Mode::RiscV32 | Mode::RiscV64 => {
+                riscv::paired_memory_target(self.mode, address, previous, word)
+            }
+            _ => None,
+        }
     }
 }
 
