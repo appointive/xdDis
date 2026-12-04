@@ -1,3 +1,4 @@
+use crate::decode::{Disassembler, Instruction, InvalidInstruction};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use object::read::macho::{FatArch, MachOFatFile32, MachOFatFile64};
 use object::{
@@ -9,6 +10,7 @@ use std::collections::BTreeSet;
 
 pub use crate::architecture::Mode;
 
+mod ebpf;
 mod metadata;
 
 const MACHO_MODES: [Mode; 3] = [Mode::X64, Mode::X86, Mode::Arm64];
@@ -74,6 +76,8 @@ pub struct Image<'a> {
     pub warnings: Vec<String>,
     #[serde(skip)]
     code_regions: Vec<usize>,
+    #[serde(skip)]
+    ebpf_relocations: Option<ebpf::Relocations>,
 }
 
 impl<'a> Image<'a> {
@@ -90,11 +94,6 @@ impl<'a> Image<'a> {
             BinaryFormat::MachO => Format::MachO,
             other => bail!("unsupported binary format: {other:?}"),
         };
-        ensure!(
-            !matches!(file.kind(), ObjectKind::Relocatable | ObjectKind::Core),
-            "expected a linked binary image, found {:?}",
-            file.kind()
-        );
         let architecture = file.architecture();
         let mode = Mode::from_object(architecture)
             .with_context(|| format!("unsupported architecture: {architecture:?}"))?;
@@ -105,6 +104,17 @@ impl<'a> Image<'a> {
             preferred.unwrap_or(mode).label()
         );
         ensure!(file.is_little_endian(), "expected a little-endian image");
+        if matches!(format, Format::Elf)
+            && mode == Mode::Ebpf
+            && file.kind() == ObjectKind::Relocatable
+        {
+            return ebpf::read(&file);
+        }
+        ensure!(
+            !matches!(file.kind(), ObjectKind::Relocatable | ObjectKind::Core),
+            "expected a linked binary image, found {:?}",
+            file.kind()
+        );
 
         let base = match format {
             Format::Elf => file
@@ -142,6 +152,7 @@ impl<'a> Image<'a> {
             function_starts: Vec::new(),
             warnings: Vec::new(),
             code_regions: Vec::new(),
+            ebpf_relocations: None,
         };
         image.index_code()?;
         image.entry = entry.filter(|&address| image.code_at(address).is_some());
@@ -188,6 +199,7 @@ impl<'a> Image<'a> {
             function_starts: Vec::new(),
             warnings: Vec::new(),
             code_regions: Vec::new(),
+            ebpf_relocations: None,
         };
         image.index_code()?;
         Ok(image)
@@ -367,6 +379,41 @@ impl<'a> Image<'a> {
         self.regions[region].code(address)
     }
 
+    /// Decode from this image and resolve any instruction relocation at the address.
+    pub fn decode_at(
+        &self,
+        decoder: &mut Disassembler,
+        address: u64,
+    ) -> Result<Instruction, InvalidInstruction> {
+        let bytes = self
+            .code_at(address)
+            .ok_or(InvalidInstruction { address })?;
+        self.decode_instruction(decoder, bytes, address)
+    }
+
+    pub(crate) fn decode_instruction(
+        &self,
+        decoder: &mut Disassembler,
+        bytes: &[u8],
+        address: u64,
+    ) -> Result<Instruction, InvalidInstruction> {
+        if !decoder.supports_image(self.mode) {
+            return Err(InvalidInstruction { address });
+        }
+        if let Some(instruction) = self
+            .ebpf_relocations
+            .as_ref()
+            .and_then(|relocations| relocations.decode(bytes, address))
+        {
+            return Ok(instruction);
+        }
+        decoder.decode(bytes, address)
+    }
+
+    pub fn is_relocatable(&self) -> bool {
+        self.ebpf_relocations.is_some()
+    }
+
     pub(crate) fn file_data_at(&self, address: u64, size: usize) -> Option<&'a [u8]> {
         let end = address.checked_add(size as u64)?;
         let mut matches = self.regions.iter().filter(|region| {
@@ -517,26 +564,7 @@ fn read_regions<'a>(file: &object::File<'a>, slice_offset: u64) -> Result<Vec<Re
             }
             _ => false,
         };
-        let name = section
-            .name_bytes()
-            .map(lossy_name)
-            .unwrap_or_else(|_| format!("section_{}", section.index().0));
-        let bytes = section
-            .data()
-            .with_context(|| format!("invalid file data for {name}"))?;
-        let size = section.size();
-        let file_size = (bytes.len() as u64).min(size);
-        regions.push(Region {
-            name,
-            address: section.address(),
-            size,
-            file_offset: section
-                .file_range()
-                .and_then(|(offset, _)| slice_offset.checked_add(offset)),
-            file_size,
-            executable,
-            bytes: &bytes[..file_size as usize],
-        });
+        regions.push(read_section_region(&section, slice_offset, executable)?);
     }
 
     if file.format() == BinaryFormat::Elf
@@ -564,6 +592,33 @@ fn read_regions<'a>(file: &object::File<'a>, slice_offset: u64) -> Result<Vec<Re
         }
     }
     Ok(regions)
+}
+
+fn read_section_region<'a>(
+    section: &impl ObjectSection<'a>,
+    slice_offset: u64,
+    executable: bool,
+) -> Result<Region<'a>> {
+    let name = section
+        .name_bytes()
+        .map(lossy_name)
+        .unwrap_or_else(|_| format!("section_{}", section.index().0));
+    let bytes = section
+        .data()
+        .with_context(|| format!("invalid file data for {name}"))?;
+    let size = section.size();
+    let file_size = (bytes.len() as u64).min(size);
+    Ok(Region {
+        name,
+        address: section.address(),
+        size,
+        file_offset: section
+            .file_range()
+            .and_then(|(offset, _)| slice_offset.checked_add(offset)),
+        file_size,
+        executable,
+        bytes: &bytes[..file_size as usize],
+    })
 }
 
 fn lossy_name(bytes: &[u8]) -> String {

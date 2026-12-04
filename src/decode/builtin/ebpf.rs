@@ -1,5 +1,18 @@
 use super::{Decoded, Flow};
 
+pub(crate) fn ebpf_lddw_hint(source: u8) -> Option<&'static str> {
+    Some(match source {
+        0 => "",
+        1 => "map_fd ",
+        2 => "map_value ",
+        3 => "btf_id ",
+        4 => "function ",
+        5 => "map_index ",
+        6 => "map_index_value ",
+        _ => return None,
+    })
+}
+
 pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     let &[opcode, regs, a, b, c, d, e, f] = bytes.get(..8)? else {
         return None;
@@ -17,16 +30,7 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
         }
         let high = u32::from_le_bytes(upper[4..].try_into().ok()?);
         let value = (u64::from(high) << 32) | u64::from(imm as u32);
-        let hint = match src {
-            0 => "",
-            1 => "map_fd ",
-            2 => "map_value ",
-            3 => "btf_id ",
-            4 => "function ",
-            5 => "map_index ",
-            6 => "map_index_value ",
-            _ => return None,
-        };
+        let hint = ebpf_lddw_hint(src)?;
         return Some(Decoded::new(
             16,
             format!("lddw r{dst}, {hint}{value:#x}"),

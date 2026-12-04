@@ -110,7 +110,10 @@ fn candidate(
         .into_iter()
         .chain(next)
         .min();
-    let decoded = analyzer.decoder.decode(code.get(offset..)?, address).ok()?;
+    let decoded = analyzer
+        .image
+        .decode_instruction(&mut analyzer.decoder, code.get(offset..)?, address)
+        .ok()?;
     bound
         .is_none_or(|bound| decoded.end() <= bound)
         .then_some(address)

@@ -7,6 +7,7 @@ mod builtin;
 mod native;
 mod render;
 pub(crate) mod x86;
+pub(crate) use builtin::ebpf_lddw_hint;
 pub(crate) use x86::x86_envelope_length;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +76,10 @@ pub struct Disassembler {
 impl Disassembler {
     pub fn new(mode: Mode, syntax: Syntax) -> Self {
         Self { mode, syntax }
+    }
+
+    pub(crate) fn supports_image(&self, mode: Mode) -> bool {
+        self.mode == mode && self.syntax.supported_by(mode)
     }
 
     pub fn decode(

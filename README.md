@@ -128,7 +128,7 @@ Use a Unix shell or PowerShell 7.4 or later for the redirection examples. Run `x
 | AArch64 | PE, ELF, Mach-O, raw | Control flow with assembly | — |
 | RISC-V 32 and 64 | ELF, raw | Control flow with assembly | — |
 | LoongArch64 | ELF, raw | Control flow with assembly | — |
-| eBPF (little-endian) | Raw, linked ELF | Control flow with assembly | — |
+| eBPF (little-endian) | Raw, linked and relocatable ELF | Control flow with assembly | — |
 
 The loader accepts little-endian images. Raw input is available through the CLI with `--raw x86`, `x64`, `aarch64`, `riscv32`, `riscv64`, `loongarch64`, or `ebpf`. For linked images, `--arch` selects a universal Mach-O slice or verifies the architecture of a thin image. Automatic slice selection prefers x86-64, then x86, then AArch64.
 
@@ -136,7 +136,7 @@ The loader accepts little-endian images. Raw input is available through the CLI 
 - **AArch64** includes scalar bit reversal, byte reversal, bit counts, bitfield operations and aliases, division, multiply-add and multiply-subtract, shifts, and rotations. Vector coverage includes selected SVE, SVE2, SME, and SME2 instructions.
 - **RISC-V** supports 16-bit compressed and 32-bit encodings, including common integer, atomic, floating-point, and system-register instructions. Extension coverage includes Zicond, Zawrs, Zihintpause, and selected Zba, Zbb, Zbc, Zbs, Zbkb, and Zbkx operations.
 - **LoongArch64** decodes scalar instructions and common 128-bit LSX and 256-bit LASX operations, including integer and floating-point arithmetic, comparisons, shifts, lane transfers, and vector loads and stores. It resolves direct PC-relative control flow and tracks PC-relative data addresses for scalar and vector memory operands, including the multi-register sequences used by the extreme code model.
-- **eBPF** has initial coverage for ALU32 and ALU64 operations, memory operands, two-slot immediates, branches, and helper and local calls. Use raw input for instruction streams extracted from relocatable eBPF objects.
+- **eBPF** decodes ALU32 and ALU64 operations, memory operands, two-slot immediates, branches, and helper and local calls. Relocatable ELF objects use synthetic section addresses for navigation. `R_BPF_64_32` resolves calls between sections, and `R_BPF_64_64` resolves addresses and feeds cross-references for later loads and stores. Undefined symbols remain named in the listing and imports. Function and data names come from the ELF symbol table.
 
 <details>
 <summary>Analysis and decompilation limits</summary>

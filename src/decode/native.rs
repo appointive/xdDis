@@ -2,6 +2,7 @@ use super::{Flow, Instruction};
 use crate::image::Mode;
 
 pub(super) mod arm64;
+mod ebpf;
 pub(in crate::decode) mod loongarch;
 pub(super) mod riscv;
 
@@ -9,6 +10,7 @@ pub(crate) struct MemoryReferences {
     mode: Mode,
     previous: Option<(u64, u32)>,
     loongarch: loongarch::AddressTracker,
+    ebpf: ebpf::AddressTracker,
 }
 
 impl MemoryReferences {
@@ -17,10 +19,14 @@ impl MemoryReferences {
             mode,
             previous: None,
             loongarch: loongarch::AddressTracker::default(),
+            ebpf: ebpf::AddressTracker::default(),
         }
     }
 
     pub(crate) fn target(&mut self, instruction: &Instruction) -> Option<u64> {
+        if self.mode == Mode::Ebpf {
+            return self.ebpf.target(instruction);
+        }
         let word = instruction
             .bytes
             .as_slice()

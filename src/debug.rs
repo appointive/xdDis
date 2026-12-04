@@ -3,7 +3,7 @@ mod ms_pdb;
 
 use crate::decode::x86::Register;
 use anyhow::{Context, Result, bail, ensure};
-use object::{BinaryFormat, Object};
+use object::{Architecture, BinaryFormat, Object, ObjectKind};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -63,6 +63,14 @@ impl DebugSymbols {
     ) -> Result<Option<Self>> {
         let (slice, _) = native_slice(bytes, architecture)?;
         let image = object::File::parse(slice)?;
+        if image.architecture() == Architecture::Bpf && image.kind() == ObjectKind::Relocatable {
+            // DWARF section addresses need the same relocation as the synthetic image layout.
+            ensure!(
+                explicit.is_none(),
+                "external debug information for relocatable eBPF objects is unsupported"
+            );
+            return Ok(None);
+        }
         let codeview = image.pdb_info()?;
         if let Some(path) = explicit {
             if path

@@ -7,6 +7,8 @@ mod ebpf;
 mod loongarch;
 mod riscv;
 
+pub(crate) use ebpf::ebpf_lddw_hint;
+
 struct Decoded {
     length: usize,
     text: String,

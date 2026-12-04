@@ -483,6 +483,7 @@ fn write_json(out: &mut impl Write, value: &impl Serialize) -> Result<()> {
 
 fn show_image(out: &mut impl Write, image: &Image<'_>) -> Result<()> {
     let format = match image.format {
+        Format::Elf if image.is_relocatable() => "relocatable ELF",
         Format::Elf => "ELF",
         Format::Pe => "PE",
         Format::MachO => "Mach-O",
@@ -587,7 +588,7 @@ fn disassemble(
         if remaining.is_empty() {
             break;
         }
-        let instruction = decoder.decode(remaining, address)?;
+        let instruction = image.decode_at(&mut decoder, address)?;
         write_instruction(out, &instruction, "")?;
         remaining = &remaining[instruction.bytes.len()..];
         address = instruction.end();

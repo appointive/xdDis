@@ -469,6 +469,18 @@ fn run_analysis(
     for &address in &image.function_starts {
         analyzer.add_function(address, FunctionSource::MachOFunctionStarts);
     }
+    if image.is_relocatable() {
+        for region in image
+            .regions()
+            .iter()
+            .filter(|region| region.executable && region.file_size > 0)
+        {
+            let range = region.address..region.address + region.file_size;
+            if analyzer.report.functions.range(range).next().is_none() {
+                analyzer.add_function(region.address, FunctionSource::Fallback);
+            }
+        }
+    }
     if analyzer.pending.is_empty() {
         if let Some(start) = image.default_start() {
             analyzer.add_function(start, FunctionSource::Fallback);
@@ -871,7 +883,10 @@ impl Analyzer<'_, '_> {
                     break 'work;
                 }
                 self.attempts += 1;
-                let Ok(instruction) = self.decoder.decode(bytes, address) else {
+                let Ok(instruction) =
+                    self.image
+                        .decode_instruction(&mut self.decoder, bytes, address)
+                else {
                     self.report
                         .issues
                         .insert(address, DecodeIssue::InvalidInstruction);
