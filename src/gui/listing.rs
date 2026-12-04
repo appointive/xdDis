@@ -1,4 +1,6 @@
 use super::{
+    annotation_dialog::EditDialog,
+    annotations::{self, BindingKey, BindingKind, Target},
     model::{DisasmRow, FunctionView, Location, Workspace},
     syntax::{self, Language},
     theme::*,
@@ -21,12 +23,15 @@ pub enum AssemblyAction {
     Select(u64),
     Follow(Location),
     References(u64),
+    Comment(u64),
 }
 
 pub enum CodeAction {
     Assembly(u64),
     Resume { source: u64, target: u64 },
     ReturnToGap(Location),
+    Comment(u64),
+    EditBindings(Box<EditDialog>),
 }
 
 pub struct AssemblySettings {
@@ -70,6 +75,7 @@ pub fn assembly(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if icon_button(ui, Icon::Copy, "Copy Function Disassembly").clicked() {
                 let mut text = String::new();
+                let annotations = workspace.annotations.read().unwrap();
                 for row in &view.rows {
                     match row {
                         DisasmRow::Block(address) => {
@@ -85,7 +91,11 @@ pub fn assembly(
                         }
                         DisasmRow::Instruction(address) => {
                             let insn = &workspace.report.instructions[address];
-                            let _ = writeln!(text, "    {address:#018x}  {}", insn.text);
+                            let _ = write!(text, "    {address:#018x}  {}", insn.text);
+                            if let Some(comment) = annotations.data.comments.get(address) {
+                                let _ = write!(text, "  ; {}", annotations::one_line(comment));
+                            }
+                            text.push('\n');
                         }
                     }
                 }
@@ -286,9 +296,10 @@ fn assembly_table(
                 let destination = target_address(insn);
                 let target =
                     destination.and_then(|address| workspace.location(address, Some(view)));
-                let symbol = destination
-                    .and_then(|address| workspace.report.functions.get(&address))
-                    .map(|function| function.name.as_str());
+                let symbol = destination.and_then(|address| workspace.function_name(address));
+                let comment = workspace
+                    .comment(address)
+                    .map(|note| annotations::one_line(&note));
                 let space = if target.is_some() { 31.0 } else { 8.0 };
                 let code = Rect::from_min_max(
                     rect.left_top() + vec2(asm_x + 12.0, 0.0),
@@ -301,7 +312,8 @@ fn assembly_table(
                     Language::Assembly {
                         flow: insn.flow,
                         mode: workspace.mode,
-                        target: symbol,
+                        target: symbol.as_deref(),
+                        comment: comment.as_deref(),
                     },
                 );
                 if row.clicked() {
@@ -318,6 +330,10 @@ fn assembly_table(
                     )
                 });
                 row.context_menu(|ui| {
+                    if ui.button("Edit Comment…").clicked() {
+                        action = Some(AssemblyAction::Comment(address));
+                        ui.close_menu();
+                    }
                     if ui.button("Show References").clicked() {
                         action = Some(AssemblyAction::References(address));
                         ui.close_menu();
@@ -349,9 +365,9 @@ fn assembly_table(
                         ui.painter().rect_filled(link.shrink(2.0), 4, HOVER);
                     }
                     Icon::Right.paint(ui.painter(), link.center(), 12.0, ACCENT);
-                    let tooltip = workspace.report.functions.get(&target.address).map_or_else(
+                    let tooltip = workspace.function_name(target.address).map_or_else(
                         || format!("Follow {:#x}", target.address),
-                        |function| format!("Follow {}", function.name),
+                        |name| format!("Follow {name}"),
                     );
                     click.widget_info(|| {
                         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &tooltip)
@@ -412,10 +428,8 @@ fn inspector(
             ui.add_space(4.0);
             ui.label(muted("Target").size(12.0));
             let label = workspace
-                .report
-                .functions
-                .get(&address)
-                .map_or_else(|| format!("{address:#x}"), |function| function.name.clone());
+                .function_name(address)
+                .map_or_else(|| format!("{address:#x}"), |name| name.into_owned());
             if let Some(location) = workspace.location(address, Some(view)) {
                 if ui
                     .link(label)
@@ -448,6 +462,8 @@ fn inspector(
 
 pub struct CListing {
     code: DecompiledFunction,
+    projected: Vec<String>,
+    revision: Option<u64>,
     columns: usize,
     decode_gaps: usize,
 }
@@ -628,18 +644,23 @@ impl CListing {
             .len();
         Self {
             code,
+            projected: Vec::new(),
+            revision: None,
             columns,
             decode_gaps,
         }
     }
 
     pub fn show(
-        &self,
+        &mut self,
         ui: &mut Ui,
+        workspace: &Workspace,
+        variables_panel: egui::Id,
         location: Location,
         reveal: Option<u64>,
         gap_sources: &[Location],
     ) -> Option<CodeAction> {
+        self.refresh(workspace, location.function);
         let code = &self.code;
         let mut toolbar_action = None;
         let show_variables = ui.available_width() >= 875.0
@@ -674,13 +695,18 @@ impl CListing {
                 ui.label(mono("goto", DIM).size(12.0)).on_hover_text("Some branches use explicit labels.");
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                toolbar_action = editor_actions(ui, location, gap_sources, "Copy C Pseudocode", || code.to_string());
+                toolbar_action = editor_actions(ui, location, gap_sources, "Copy C Pseudocode", || {
+                    if self.projected.is_empty() { code.to_string() } else { format!("{}\n", self.projected.join("\n")) }
+                });
+                if (!code.parameters.is_empty() || !code.locals.is_empty()) && ui.button("Rename Variable…").clicked() {
+                    toolbar_action = Some(CodeAction::EditBindings(Box::new(EditDialog::bindings(location.function, code, workspace))));
+                }
             });
         });
         ui.add_space(5.0);
         if show_variables {
             let maximum = (ui.available_width() * 0.36).max(240.0);
-            SidePanel::right("pseudocode-variables")
+            SidePanel::right(variables_panel)
                 .default_width(247.0)
                 .width_range(180.0..=maximum)
                 .resizable(true)
@@ -691,17 +717,59 @@ impl CListing {
                         .id_salt(("recovered-variables", location.function))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            bindings(ui, "Arguments", &code.parameters);
+                            let annotations = workspace.annotations.read().unwrap();
+                            bindings(
+                                ui,
+                                "Arguments",
+                                &code.parameters,
+                                &annotations.data,
+                                location.function,
+                                BindingKind::Argument,
+                            );
                             if !code.parameters.is_empty() && !code.locals.is_empty() {
                                 ui.add_space(5.0);
                                 ui.separator();
                             }
-                            bindings(ui, "Local Variables", &code.locals);
+                            bindings(
+                                ui,
+                                "Local Variables",
+                                &code.locals,
+                                &annotations.data,
+                                location.function,
+                                BindingKind::Local,
+                            );
                         });
                 });
             ui.add_space(2.0);
         }
         self.editor(ui, location, reveal).or(toolbar_action)
+    }
+
+    fn refresh(&mut self, workspace: &Workspace, entry: u64) {
+        let state = workspace.annotations.read().unwrap();
+        if self.revision == Some(state.revision) {
+            return;
+        }
+        self.revision = Some(state.revision);
+        let annotations = &state.data;
+        self.projected = if annotations.functions.is_empty()
+            && annotations.comments.is_empty()
+            && !annotations.bindings.contains_key(&entry)
+        {
+            Vec::new()
+        } else {
+            annotations::projected_c(&self.code, workspace, entry, annotations)
+        };
+        self.columns = if self.projected.is_empty() {
+            self.code
+                .lines
+                .iter()
+                .map(|line| line.text.chars().count())
+                .max()
+        } else {
+            self.projected.iter().map(|line| line.chars().count()).max()
+        }
+        .unwrap_or(0);
     }
 
     fn editor(&self, ui: &mut Ui, location: Location, reveal: Option<u64>) -> Option<CodeAction> {
@@ -780,10 +848,20 @@ impl CListing {
                     } else if recovery_header {
                         views::cell(ui, content, 0.0, content.width(), &line.text, AMBER, true);
                     } else {
-                        syntax::paint(ui, content, &line.text, Language::C);
+                        let text = self
+                            .projected
+                            .get(index)
+                            .map_or(line.text.as_str(), String::as_str);
+                        syntax::paint(ui, content, text, Language::C);
                     }
                     if let Some(address) = line.address {
                         let address = if active { location.address } else { address };
+                        response.context_menu(|ui| {
+                            if ui.button("Edit Comment…").clicked() {
+                                jump = Some(CodeAction::Comment(address));
+                                ui.close_menu();
+                            }
+                        });
                         if instruction_click(response, address) {
                             jump = Some(CodeAction::Assembly(address));
                         }
@@ -923,7 +1001,14 @@ fn gap_marker(ui: &mut Ui, row: Rect, index: usize, source: Option<u64>, gap: De
         .clicked()
 }
 
-fn bindings(ui: &mut Ui, title: &str, variables: &[Variable]) {
+fn bindings(
+    ui: &mut Ui,
+    title: &str,
+    variables: &[Variable],
+    annotations: &annotations::Annotations,
+    entry: u64,
+    kind: BindingKind,
+) {
     if variables.is_empty() {
         return;
     }
@@ -931,7 +1016,13 @@ fn bindings(ui: &mut Ui, title: &str, variables: &[Variable]) {
     ui.add_space(3.0);
     for variable in variables {
         let ty = variable.type_name();
-        let mut detail = format!("{}\n{ty}\n{}", variable.name, variable.location);
+        let target = Target::Binding(entry, BindingKey::new(kind, variable));
+        let rename = annotations.value(&target);
+        let name = rename.unwrap_or(&variable.name);
+        let mut detail = format!("{name}\n{ty}\n{}", variable.location);
+        if rename.is_some() {
+            let _ = write!(detail, "\nUser name · Original: {}", variable.name);
+        }
         if let Some(source) = variable
             .source_name
             .as_deref()
@@ -941,8 +1032,11 @@ fn bindings(ui: &mut Ui, title: &str, variables: &[Variable]) {
         }
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.add(Label::new(mono(&variable.name, TEXT).size(13.0)).truncate())
-                .on_hover_text(&detail);
+            ui.add(
+                Label::new(mono(name, if rename.is_some() { ACCENT } else { TEXT }).size(13.0))
+                    .truncate(),
+            )
+            .on_hover_text(&detail);
             ui.add(Label::new(mono(ty, BLUE).size(12.0)).truncate())
                 .on_hover_text(&detail);
         });

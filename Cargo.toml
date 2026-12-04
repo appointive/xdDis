@@ -12,13 +12,14 @@ path = "src/gui/main.rs"
 required-features = ["gui"]
 
 [features]
-gui = ["dep:eframe", "dep:rfd", "dep:raw-window-handle"]
+gui = ["dep:eframe", "dep:rfd", "dep:raw-window-handle", "dep:blake3", "dep:tempfile"]
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = { version = "0.6", optional = true }
 
 [dependencies]
 anyhow = "1.0"
+blake3 = { version = "1.8.9", optional = true }
 clap = { version = "4.5", features = ["derive"] }
 crc32fast = "1.5"
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"], optional = true }
@@ -28,6 +29,7 @@ pdb = "0.8"
 rfd = { version = "0.15.4", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tempfile = { version = "3.27.0", optional = true }
 wasmi = "0.46.0"
 
 [build-dependencies]

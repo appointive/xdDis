@@ -1,4 +1,4 @@
-use super::{theme::*, views};
+use super::{session::EditorPanels, theme::*, views};
 use eframe::egui::{
     self, Align, Color32, Context, CursorIcon, Layout, Rect, Response, Sense, SidePanel, Stroke,
     StrokeKind, TopBottomPanel, Ui, ViewportCommand, pos2, vec2,
@@ -183,12 +183,13 @@ pub fn file_name(path: &std::path::Path) -> String {
 
 pub fn split<L, R>(
     ui: &mut Ui,
+    panels: EditorPanels,
     disassembly: impl FnOnce(&mut Ui) -> L,
     pseudocode: impl FnOnce(&mut Ui) -> R,
 ) -> (L, R) {
     let width = ui.available_width();
     let left = if width >= 620.0 {
-        SidePanel::left("split-disassembly")
+        SidePanel::left(panels.split)
             .resizable(true)
             .default_width(width * 0.50)
             .width_range(276.0..=(width - 300.0))
@@ -197,7 +198,7 @@ pub fn split<L, R>(
             .inner
     } else {
         let height = ui.available_height();
-        TopBottomPanel::top("stacked-disassembly")
+        TopBottomPanel::top(panels.stacked)
             .resizable(true)
             .default_height(height * 0.48)
             .height_range(115.0..=(height - 135.0).max(115.0))

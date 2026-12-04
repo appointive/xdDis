@@ -6,6 +6,7 @@ use eframe::egui::{
     self, Align, Align2, Color32, FontId, Layout, Painter, Pos2, Rect, Sense, Shape, Stroke,
     StrokeKind, Ui, Vec2, epaint::CubicBezierShape, pos2, vec2,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque, btree_map::Entry};
 use xddis::analysis::EdgeKind;
 
@@ -13,6 +14,30 @@ const NODE_WIDTH: f32 = 292.0;
 const NODE_HEIGHT: f32 = 112.0;
 const COLUMN: f32 = NODE_WIDTH + 52.0;
 const LAYER: f32 = NODE_HEIGHT + 66.0;
+const MIN_ZOOM: f32 = 0.008;
+const MAX_ZOOM: f32 = 2.4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GraphViewport {
+    pub zoom: f32,
+    /// Pan relative to the center of the canvas, in egui points.
+    pub offset: [f32; 2],
+}
+
+impl GraphViewport {
+    pub fn is_valid(self) -> bool {
+        (MIN_ZOOM..=MAX_ZOOM).contains(&self.zoom)
+            && self
+                .offset
+                .into_iter()
+                .all(|coordinate| coordinate.abs() <= 1.0e9)
+    }
+}
+
+pub enum Action {
+    Select { address: u64, open_assembly: bool },
+    AddFavorite(u64),
+}
 
 struct Node {
     address: u64,
@@ -105,13 +130,28 @@ impl Graph {
         }
     }
 
+    pub fn viewport(&self) -> Option<GraphViewport> {
+        (!self.needs_fit && !self.nodes.is_empty()).then_some(GraphViewport {
+            zoom: self.zoom,
+            offset: self.offset.into(),
+        })
+    }
+
+    pub fn restore_viewport(&mut self, viewport: GraphViewport) {
+        if viewport.is_valid() {
+            self.zoom = viewport.zoom;
+            self.offset = viewport.offset.into();
+            self.needs_fit = false;
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
         workspace: &Workspace,
         root: u64,
         selected_block: Option<u64>,
-    ) -> Option<(u64, bool)> {
+    ) -> Option<Action> {
         if self.nodes.is_empty() {
             centered_text(
                 ui,
@@ -160,7 +200,7 @@ impl Graph {
         if self.needs_fit {
             self.zoom = ((canvas.width() - 40.0) / self.bounds.width())
                 .min((canvas.height() - 40.0) / self.bounds.height())
-                .clamp(0.008, 1.12);
+                .clamp(MIN_ZOOM, 1.12);
             self.offset = -(self.bounds.center().to_vec2() * self.zoom);
             self.needs_fit = false;
         }
@@ -221,7 +261,7 @@ impl Graph {
             );
             let tooltip = if node.internal {
                 format!(
-                    "Block {:#x}\nDouble-click to show disassembly",
+                    "Block {:#x}\nDouble-click to show disassembly\nRight-click for favorites",
                     node.address
                 )
             } else {
@@ -231,7 +271,18 @@ impl Graph {
                 .on_hover_text(tooltip)
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
             if node_response.clicked() {
-                event = Some((node.address, repeated_click(&node_response)));
+                event = Some(Action::Select {
+                    address: node.address,
+                    open_assembly: repeated_click(&node_response),
+                });
+            }
+            if node.internal {
+                node_response.context_menu(|ui| {
+                    if ui.button("Add Block Favorite…").clicked() {
+                        event = Some(Action::AddFavorite(node.address));
+                        ui.close_menu();
+                    }
+                });
             }
         }
         if let Some(rect) = minimap {
@@ -285,7 +336,7 @@ impl Graph {
     }
 
     fn zoom_at(&mut self, factor: f32, anchor: Vec2) {
-        let new_zoom = (self.zoom * factor).clamp(0.008, 2.4);
+        let new_zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         self.offset = anchor - (anchor - self.offset) * (new_zoom / self.zoom);
         self.zoom = new_zoom;
     }
@@ -468,11 +519,8 @@ fn draw_node(
             );
         }
     } else {
-        let label = workspace
-            .report
-            .functions
-            .get(&node.address)
-            .map_or("Outside Function", |function| function.name.as_str());
+        let name = workspace.function_name(node.address);
+        let label = name.as_deref().unwrap_or("Outside Function");
         painter.text(pos(12.0, 29.0), Align2::LEFT_TOP, label, mono(12.0), MUTED);
     }
 }

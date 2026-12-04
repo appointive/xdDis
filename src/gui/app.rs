@@ -1,27 +1,37 @@
 use super::{
+    annotation_dialog::{self, EditDialog},
+    annotations::Target,
     explorer::Explorer,
-    graph::Graph,
+    favorites::{self, Favorite},
+    graph::{self, Graph, GraphViewport},
     listing::{self, AssemblyAction, AssemblySettings, CListing, CodeAction, IrListing},
     load::{Load, ViewLoad, ViewStatus},
     model::{FunctionView, Location, Workspace},
     palette::{self, Action, Outcome, Palette},
     plugin_panel::{self, PluginPanel},
     search_panel::SearchPanel,
+    session::{self, EditorLayout, EditorPanels, SavedTab, Session},
     theme::*,
     views::{self, Direction, Scope},
     workbench::{self, file_name},
 };
 use eframe::egui::{
-    self, Align, CentralPanel, Context, FontId, Key, Label, Layout, Modifiers, Rect, RichText,
-    Sense, SidePanel, TopBottomPanel, Ui, UiBuilder, pos2, vec2,
+    self, Align, CentralPanel, Context, FontId, Id, Key, Label, Layout, Modifiers, Rect, RichText,
+    ScrollArea, Sense, SidePanel, TopBottomPanel, Ui, UiBuilder, pos2, vec2,
 };
-use std::{path::PathBuf, sync::Arc};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use xddis::{
     decompile::{Abi, decompile_with_debug, lift_ir},
     image::{Format, Mode},
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum Pane {
     #[default]
     Assembly,
@@ -57,6 +67,13 @@ impl Pane {
 struct PendingLoad {
     task: Load,
     resume: Option<(Location, Pane)>,
+    session: Option<Session>,
+}
+
+enum WorkspaceDialog {
+    Open,
+    Save,
+    Locate,
 }
 
 struct GapVisit {
@@ -64,18 +81,35 @@ struct GapVisit {
     target: Location,
 }
 
-#[derive(Default, PartialEq, Eq)]
-enum Sidebar {
+#[derive(Clone, Copy)]
+struct FunctionTab {
+    location: Location,
+    pane: Pane,
+    scope: Scope,
+    direction: Direction,
+    reveal_instruction: Option<u64>,
+    reveal_pseudocode: Option<u64>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Sidebar {
     Hidden,
     #[default]
     Explorer,
     Search,
+    Favorites,
 }
 
 #[derive(Default)]
 pub struct App {
     workspace: Option<Arc<Workspace>>,
     loading: Option<PendingLoad>,
+    workspace_dialog: Option<WorkspaceDialog>,
+    locate_session: Option<Session>,
+    annotation_editor: Option<EditDialog>,
+    favorite_editor: Option<favorites::Editor>,
+    favorites: Vec<Favorite>,
     choose_symbols: bool,
     choose_plugin: bool,
     error: Option<String>,
@@ -90,6 +124,9 @@ pub struct App {
     gap_visit: Option<GapVisit>,
     function: Option<Arc<FunctionView>>,
     location: Option<Location>,
+    function_tabs: Vec<FunctionTab>,
+    reveal_tab: bool,
+    workspace_revision: u64,
     back: Vec<Location>,
     forward: Vec<Location>,
     pane: Pane,
@@ -97,6 +134,7 @@ pub struct App {
     pseudocode: ViewLoad<CListing>,
     ir_listing: ViewLoad<IrListing>,
     graph: ViewLoad<Graph>,
+    graph_views: BTreeMap<u64, GraphViewport>,
     scope: Scope,
     direction: Direction,
 }
@@ -112,7 +150,23 @@ impl App {
     }
 
     fn load(&mut self, path: PathBuf, context: &Context) {
-        self.load_image(path, None, None, context);
+        if self.loading.is_some() {
+            return;
+        }
+        self.locate_session = None;
+        if session::is_workspace(&path) {
+            match Session::read(&path) {
+                Ok(session) if matches!(session.binary.try_exists(), Ok(false)) => {
+                    self.error = None;
+                    self.locate_session = Some(session);
+                    self.workspace_dialog = Some(WorkspaceDialog::Locate);
+                }
+                Ok(session) => self.restore_session(session.binary.clone(), session, context),
+                Err(error) => self.error = Some(format!("{} · {error:#}", path.display())),
+            }
+        } else {
+            self.load_image(path, None, None, context);
+        }
     }
 
     fn load_image(
@@ -129,13 +183,158 @@ impl App {
         let resume = symbols
             .as_ref()
             .and(self.location.map(|location| (location, self.pane)));
-        match Load::start(path, symbols, mode, context) {
-            Ok(task) => self.loading = Some(PendingLoad { task, resume }),
+        match Load::start(path, symbols, mode, None, context) {
+            Ok(task) => {
+                self.loading = Some(PendingLoad {
+                    task,
+                    resume,
+                    session: None,
+                })
+            }
             Err(error) => self.error = Some(error.to_string()),
         }
     }
 
-    fn poll_load(&mut self) {
+    fn restore_session(&mut self, binary: PathBuf, session: Session, context: &Context) {
+        let symbols = session
+            .symbols
+            .clone()
+            .filter(|path| !matches!(path.try_exists(), Ok(false)));
+        self.error = None;
+        match Load::start(
+            binary,
+            symbols,
+            Some(session.mode),
+            Some(session.fingerprint),
+            context,
+        ) {
+            Ok(task) => {
+                self.loading = Some(PendingLoad {
+                    task,
+                    resume: None,
+                    session: Some(session),
+                })
+            }
+            Err(error) => {
+                self.locate_session = Some(session);
+                self.error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn save_session(&mut self, path: &Path, context: &Context) {
+        self.remember_function_tab();
+        let Some(workspace) = &self.workspace else {
+            return;
+        };
+        let mut session = Session::new(workspace);
+        session.active = self.location.map(|location| location.function);
+        session.sidebar = self.sidebar;
+        session.annotations = workspace.annotations.read().unwrap().data.clone();
+        session.favorites = self.favorites.clone();
+        session.graph_views = self.graph_views.clone();
+        session.favorites_width = session::panel_width(context, Id::new(favorites::PANEL));
+        session.explorer_width = session::panel_width(context, Id::new(session::EXPLORER_PANEL));
+        session.search_width = session::panel_width(context, Id::new(session::SEARCH_PANEL));
+        session.tabs = self
+            .function_tabs
+            .iter()
+            .map(|tab| SavedTab {
+                location: tab.location,
+                pane: tab.pane,
+                scope: tab.scope,
+                direction: tab.direction,
+                panels: EditorLayout::capture(
+                    context,
+                    EditorPanels::new(self.workspace_revision, tab.location.function),
+                ),
+            })
+            .collect();
+        self.error = session
+            .write(path)
+            .err()
+            .map(|error| format!("{} · {error:#}", path.display()));
+    }
+
+    fn apply_session(&mut self, session: Session, context: &Context, initial: Option<u64>) {
+        let workspace = self.workspace.as_ref().unwrap();
+        workspace
+            .annotations
+            .write()
+            .unwrap()
+            .restore(session.annotations);
+        self.sidebar = session.sidebar;
+        self.favorites = session
+            .favorites
+            .into_iter()
+            .filter(|favorite| favorite.is_valid(workspace))
+            .collect();
+        self.graph_views = session
+            .graph_views
+            .into_iter()
+            .filter(|(function, viewport)| {
+                workspace.report.functions.contains_key(function) && viewport.is_valid()
+            })
+            .collect();
+        session::restore_width(context, Id::new(favorites::PANEL), session.favorites_width);
+        session::restore_width(
+            context,
+            Id::new(session::EXPLORER_PANEL),
+            session.explorer_width,
+        );
+        session::restore_width(
+            context,
+            Id::new(session::SEARCH_PANEL),
+            session.search_width,
+        );
+        let mut seen = BTreeSet::new();
+        for tab in session.tabs {
+            let mut location = tab.location;
+            if !workspace.report.functions.contains_key(&location.function)
+                || !seen.insert(location.function)
+            {
+                continue;
+            }
+            if !workspace
+                .report
+                .instructions
+                .contains_key(&location.address)
+            {
+                location.address = location.function;
+            }
+            tab.panels.restore(
+                context,
+                EditorPanels::new(self.workspace_revision, location.function),
+            );
+            self.function_tabs.push(FunctionTab {
+                location,
+                pane: tab.pane,
+                scope: tab.scope,
+                direction: tab.direction,
+                reveal_instruction: Some(location.address),
+                reveal_pseudocode: Some(location.address),
+            });
+        }
+        let active = session
+            .active
+            .and_then(|entry| {
+                self.function_tabs
+                    .iter()
+                    .find(|tab| tab.location.function == entry)
+            })
+            .or_else(|| self.function_tabs.first())
+            .map(|tab| tab.location);
+        if let Some(location) = active {
+            self.switch_function(location);
+        } else if let Some(entry) = initial.filter(|_| session.active.is_some()) {
+            self.set_location(Location {
+                function: entry,
+                address: entry,
+            });
+        }
+    }
+
+    fn poll_load(&mut self, context: &Context) {
         let Some(result) = self.loading.as_ref().and_then(|load| load.task.poll()) else {
             return;
         };
@@ -149,10 +348,52 @@ impl App {
                 self.explorer.reset(&workspace);
                 self.search = SearchPanel::default();
                 self.plugins.clear_workspace();
+                self.annotation_editor = None;
+                self.favorite_editor = None;
+                let previous = self.workspace.as_ref().filter(|previous| {
+                    load.session.is_none()
+                        && workspace.symbol_path.is_some()
+                        && previous.fingerprint == workspace.fingerprint
+                        && previous.mode == workspace.mode
+                });
+                if let Some(previous) = previous {
+                    std::mem::swap(
+                        &mut *previous.annotations.write().unwrap(),
+                        &mut *workspace.annotations.write().unwrap(),
+                    );
+                } else {
+                    self.favorites.clear();
+                    self.graph_views.clear();
+                }
                 if self.sidebar == Sidebar::Search {
                     self.search.focus();
                 }
                 self.workspace = Some(Arc::new(workspace));
+                self.locate_session = None;
+                if resume.is_some() {
+                    self.remember_function_tab();
+                    let workspace = self.workspace.as_ref().unwrap();
+                    self.function_tabs.retain_mut(|tab| {
+                        if !workspace
+                            .report
+                            .functions
+                            .contains_key(&tab.location.function)
+                        {
+                            return false;
+                        }
+                        if !workspace
+                            .report
+                            .instructions
+                            .contains_key(&tab.location.address)
+                        {
+                            tab.location.address = tab.location.function;
+                        }
+                        true
+                    });
+                } else {
+                    self.function_tabs.clear();
+                    self.workspace_revision += 1;
+                }
                 self.function = None;
                 self.location = None;
                 self.graph.clear();
@@ -164,7 +405,10 @@ impl App {
                 self.direction = Direction::Outgoing;
                 self.back.clear();
                 self.forward.clear();
-                if let Some((location, _)) = resume {
+                if let Some(session) = load.session {
+                    self.show_plugins = false;
+                    self.apply_session(session, context, initial);
+                } else if let Some((location, _)) = resume {
                     let address = if self
                         .workspace
                         .as_ref()
@@ -188,7 +432,10 @@ impl App {
                     });
                 }
             }
-            Err(error) => self.error = Some(format!("{} · {error:#}", load.task.name)),
+            Err(error) => {
+                self.locate_session = load.session;
+                self.error = Some(format!("{} · {error:#}", load.task.name));
+            }
         }
     }
 
@@ -205,6 +452,51 @@ impl App {
         self.search.focus();
     }
 
+    fn toggle_favorites(&mut self) {
+        self.sidebar = if self.sidebar == Sidebar::Favorites {
+            Sidebar::Hidden
+        } else {
+            Sidebar::Favorites
+        };
+    }
+
+    fn add_function_favorite(&mut self, entry: u64) {
+        if let Some(name) = self
+            .workspace
+            .as_ref()
+            .and_then(|workspace| workspace.function_name(entry))
+        {
+            self.favorite_editor = Some(favorites::Editor::add(
+                favorites::Target::Function { entry },
+                name.into_owned(),
+            ));
+        }
+    }
+
+    fn open_favorite(&mut self, target: favorites::Target) {
+        self.show_plugins = false;
+        match target {
+            favorites::Target::Function { entry } => {
+                self.navigate(
+                    Location {
+                        function: entry,
+                        address: entry,
+                    },
+                    false,
+                );
+            }
+            favorites::Target::Block {
+                function,
+                address,
+                viewport,
+            } => {
+                self.graph_views.insert(function, viewport);
+                self.navigate(Location { function, address }, false);
+                self.select_pane(Pane::Graph);
+            }
+        }
+    }
+
     fn select_pane(&mut self, pane: Pane) {
         if self.pane != pane {
             self.reveal_instruction = self.location.map(|location| location.address);
@@ -215,14 +507,135 @@ impl App {
     }
 
     fn set_location(&mut self, location: Location) {
-        if let Some(workspace) = &self.workspace {
-            if self.function.as_ref().map(|view| view.entry) != Some(location.function) {
-                self.function = Some(Arc::new(FunctionView::new(workspace, location.function)));
-                self.explorer.reveal();
-            }
+        if self.switch_function(location) {
             self.location = Some(location);
             self.reveal_instruction = Some(location.address);
             self.reveal_pseudocode = Some(location.address);
+        }
+    }
+
+    fn remember_function_tab(&mut self) {
+        let Some(location) = self.location else {
+            return;
+        };
+        let Some(tab) = self
+            .function_tabs
+            .iter_mut()
+            .find(|tab| tab.location.function == location.function)
+        else {
+            return;
+        };
+        *tab = FunctionTab {
+            location,
+            pane: self.pane,
+            scope: self.scope,
+            direction: self.direction,
+            reveal_instruction: self.reveal_instruction,
+            reveal_pseudocode: self.reveal_pseudocode,
+        };
+    }
+
+    fn switch_function(&mut self, location: Location) -> bool {
+        let Some(workspace) = &self.workspace else {
+            return false;
+        };
+        if self
+            .function
+            .as_ref()
+            .is_some_and(|view| view.entry == location.function)
+        {
+            return true;
+        }
+        let view = Arc::new(FunctionView::new(workspace, location.function));
+        self.remember_function_tab();
+        let tab = self
+            .function_tabs
+            .iter()
+            .find(|tab| tab.location.function == location.function)
+            .copied()
+            .unwrap_or_else(|| {
+                let tab = FunctionTab {
+                    location,
+                    pane: self.pane,
+                    scope: Scope::Function,
+                    direction: Direction::Outgoing,
+                    reveal_instruction: Some(location.address),
+                    reveal_pseudocode: Some(location.address),
+                };
+                self.function_tabs.push(tab);
+                tab
+            });
+        self.function = Some(view);
+        self.location = Some(tab.location);
+        self.pane = tab.pane;
+        self.scope = tab.scope;
+        self.direction = tab.direction;
+        self.reveal_instruction = tab.reveal_instruction;
+        self.reveal_pseudocode = tab.reveal_pseudocode;
+        self.reveal_tab = true;
+        self.explorer.reveal();
+        true
+    }
+
+    fn open_function(&mut self, address: u64) {
+        if self
+            .location
+            .is_some_and(|location| location.function == address)
+        {
+            return;
+        }
+        if let Some(current) = self.location {
+            self.back.push(current);
+        }
+        self.forward.clear();
+        self.show_plugins = false;
+        self.switch_function(Location {
+            function: address,
+            address,
+        });
+    }
+
+    fn close_function_tab(&mut self, index: usize) {
+        if self.location.map(|location| location.function)
+            == Some(self.function_tabs[index].location.function)
+        {
+            let neighbor = index
+                .checked_sub(1)
+                .or_else(|| (self.function_tabs.len() > 1).then_some(1));
+            if let Some(neighbor) = neighbor {
+                self.switch_function(self.function_tabs[neighbor].location);
+            } else {
+                self.function = None;
+                self.location = None;
+                self.reveal_instruction = None;
+                self.reveal_pseudocode = None;
+                self.pane = Pane::Assembly;
+            }
+        }
+        self.function_tabs.remove(index);
+    }
+
+    fn function_tab_shortcuts(&mut self, context: &Context) {
+        let Some(index) = self.location.and_then(|location| {
+            self.function_tabs
+                .iter()
+                .position(|tab| tab.location.function == location.function)
+        }) else {
+            return;
+        };
+        let (close, previous, next) = context.input_mut(|input| {
+            (
+                input.consume_key(Modifiers::COMMAND, Key::W),
+                input.consume_key(Modifiers::CTRL.plus(Modifiers::SHIFT), Key::Tab),
+                input.consume_key(Modifiers::CTRL, Key::Tab),
+            )
+        });
+        if close {
+            self.close_function_tab(index);
+        } else if previous || next {
+            let count = self.function_tabs.len();
+            let step = if previous { count - 1 } else { 1 };
+            self.open_function(self.function_tabs[(index + step) % count].location.function);
         }
     }
 
@@ -272,7 +685,52 @@ impl App {
                 }
             }
             CodeAction::ReturnToGap(source) => self.navigate(source, false),
+            CodeAction::Comment(address) => self.edit_comment(address),
+            CodeAction::EditBindings(editor) => self.annotation_editor = Some(*editor),
         }
+    }
+
+    fn edit_comment(&mut self, address: u64) {
+        if let Some(workspace) = &self.workspace {
+            self.annotation_editor = Some(EditDialog::single(
+                Target::Comment(address),
+                String::new(),
+                workspace,
+            ));
+        }
+    }
+
+    fn annotation_menu(&mut self, ui: &mut Ui) {
+        let (Some(workspace), Some(location)) = (&self.workspace, self.location) else {
+            return;
+        };
+        ui.menu_button("Annotations", |ui| {
+            if ui.button("Rename Function…").clicked() {
+                self.annotation_editor = Some(EditDialog::single(
+                    Target::Function(location.function),
+                    workspace.report.functions[&location.function].name.clone(),
+                    workspace,
+                ));
+                ui.close_menu();
+            }
+            if ui.button("Edit Comment…").clicked() {
+                self.annotation_editor = Some(EditDialog::single(
+                    Target::Comment(location.address),
+                    String::new(),
+                    workspace,
+                ));
+                ui.close_menu();
+            }
+            let can_undo = workspace.annotations.read().unwrap().can_undo();
+            if ui
+                .add_enabled(can_undo, egui::Button::new("Undo Annotation Edit"))
+                .clicked()
+            {
+                workspace.annotations.write().unwrap().undo();
+                self.explorer.refresh_filter(workspace);
+                ui.close_menu();
+            }
+        });
     }
 
     fn gap_return_targets<'a>(
@@ -349,6 +807,25 @@ impl App {
                                 open = true;
                                 ui.close_menu();
                             }
+                            let idle = self.loading.is_none();
+                            for (label, dialog, enabled) in [
+                                ("Open Workspace…", WorkspaceDialog::Open, idle),
+                                (
+                                    "Save Workspace…",
+                                    WorkspaceDialog::Save,
+                                    idle && self.workspace.is_some(),
+                                ),
+                                (
+                                    "Locate Workspace Binary…",
+                                    WorkspaceDialog::Locate,
+                                    idle && self.locate_session.is_some(),
+                                ),
+                            ] {
+                                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                                    self.workspace_dialog = Some(dialog);
+                                    ui.close_menu();
+                                }
+                            }
                             if ui
                                 .add_enabled(
                                     self.loading.is_none() && self.workspace.is_some(),
@@ -399,6 +876,10 @@ impl App {
                             }
                             if ui.button("Search Binary…").clicked() {
                                 self.show_search();
+                                ui.close_menu();
+                            }
+                            if ui.button("Toggle Favorites").clicked() {
+                                self.toggle_favorites();
                                 ui.close_menu();
                             }
                             if ui.button("Plugins").clicked() {
@@ -503,6 +984,16 @@ impl App {
                     } else {
                         self.show_search();
                     }
+                }
+                if workbench::activity(
+                    ui,
+                    Icon::Bookmark,
+                    "Toggle Favorites",
+                    self.sidebar == Sidebar::Favorites,
+                )
+                .clicked()
+                {
+                    self.toggle_favorites();
                 }
                 ui.add_space(8.0);
                 ui.add_enabled_ui(self.location.is_some(), |ui| {
@@ -639,14 +1130,96 @@ impl App {
                 }
             };
         }
-        if self.function.is_none() || self.location.is_none() {
-            centered_text(
-                ui,
-                "No functions available",
-                "Analysis found no functions in this binary.",
-            );
+        if !self.function_tabs.is_empty() {
+            self.function_tab_bar(ui);
+        }
+        if self.location.is_none() {
+            if self
+                .workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.report.functions.is_empty())
+            {
+                centered_text(
+                    ui,
+                    "No functions available",
+                    "Analysis found no functions in this binary.",
+                );
+            } else {
+                centered_text(
+                    ui,
+                    "No function open",
+                    "Select a function in the Explorer or use Go to Function.",
+                );
+            }
             return false;
         }
+        ui.push_id(self.workspace_revision, |ui| self.function_workspace(ui))
+            .inner
+    }
+
+    fn function_tab_bar(&mut self, ui: &mut Ui) {
+        let workspace = self.workspace.as_ref().unwrap();
+        let selected = self.location.map(|location| location.function);
+        let reveal = std::mem::take(&mut self.reveal_tab);
+        let mut open = None;
+        let mut close = None;
+        let mut favorite = None;
+        ScrollArea::horizontal()
+            .id_salt(("function-tabs", self.workspace_revision))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for (index, tab) in self.function_tabs.iter().enumerate() {
+                        let address = tab.location.function;
+                        let name = workspace.function_name(address).unwrap();
+                        let active = selected == Some(address);
+                        ui.push_id(address, |ui| {
+                            let text = RichText::new(name.as_ref()).color(if active {
+                                TEXT
+                            } else {
+                                MUTED
+                            });
+                            let width = ui
+                                .painter()
+                                .layout_no_wrap(name.to_string(), FontId::proportional(14.0), TEXT)
+                                .size()
+                                .x;
+                            let response = ui
+                                .add_sized(
+                                    vec2((width + 20.0).clamp(64.0, 192.0), 25.0),
+                                    egui::Button::new(text).selected(active).truncate(),
+                                )
+                                .on_hover_text(format!("{name}\n{address:#x}"));
+                            if response.clicked() {
+                                open = Some(address);
+                            }
+                            response.context_menu(|ui| {
+                                if ui.button("Add Function Favorite…").clicked() {
+                                    favorite = Some(address);
+                                    ui.close_menu();
+                                }
+                            });
+                            let close_button = icon_button(ui, Icon::Close, "Close Function Tab");
+                            if close_button.clicked() || response.middle_clicked() {
+                                close = Some(index);
+                            }
+                            if active && reveal {
+                                close_button.scroll_to_me(Some(Align::Center));
+                            }
+                        });
+                    }
+                });
+            });
+        if let Some(index) = close {
+            self.close_function_tab(index);
+        } else if let Some(address) = favorite {
+            self.add_function_favorite(address);
+        } else if let Some(address) = open {
+            self.open_function(address);
+        }
+    }
+
+    fn function_workspace(&mut self, ui: &mut Ui) -> bool {
         panel(SIDEBAR, 0, 0).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 1.0;
@@ -655,6 +1228,7 @@ impl App {
                         self.select_pane(pane);
                     }
                 }
+                self.annotation_menu(ui);
             });
         });
         let (workspace, view, location) = (
@@ -662,7 +1236,9 @@ impl App {
             self.function.as_ref().unwrap(),
             self.location.unwrap(),
         );
-        let function = &workspace.report.functions[&view.entry];
+        let editor_panels = EditorPanels::new(self.workspace_revision, location.function);
+        let original = &workspace.report.functions[&view.entry].name;
+        let name = workspace.function_name(view.entry).unwrap();
         ui.separator();
         ui.horizontal(|ui| {
             let title_width = (ui.available_width() - 152.0).max(190.0);
@@ -677,8 +1253,13 @@ impl App {
                     ui.label(muted("›"));
                     let (symbol, _) = ui.allocate_exact_size(vec2(12.0, 23.0), Sense::hover());
                     Icon::Symbol.paint(ui.painter(), symbol.center(), 11.0, ACCENT);
-                    ui.add(Label::new(RichText::new(&function.name).size(14.0)).truncate())
-                        .on_hover_text(&function.name);
+                    let tooltip = if name.as_ref() == original {
+                        name.to_string()
+                    } else {
+                        format!("{name}\nUser name · Original: {original}")
+                    };
+                    ui.add(Label::new(RichText::new(name.as_ref()).size(14.0)).truncate())
+                        .on_hover_text(tooltip);
                 },
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -742,6 +1323,8 @@ impl App {
                         ViewStatus::Ready(code) => {
                             return code.show(
                                 ui,
+                                workspace,
+                                editor_panels.variables,
                                 location,
                                 self.reveal_pseudocode.take(),
                                 gap_sources,
@@ -762,6 +1345,7 @@ impl App {
                 let (action, jump) = if split {
                     workbench::split(
                         ui,
+                        editor_panels,
                         |ui| {
                             listing::compact_assembly(
                                 ui,
@@ -834,15 +1418,36 @@ impl App {
                         });
                 match state {
                     ViewStatus::Ready(graph) => {
-                        let target = graph
-                            .show(ui, workspace, view.entry, selected_block)
-                            .and_then(|(address, reveal)| {
-                                workspace
-                                    .location(address, Some(view))
-                                    .map(|target| (target, reveal))
-                            });
-                        if let Some((target, reveal)) = target {
-                            self.navigate(target, reveal);
+                        if let Some(&viewport) = self.graph_views.get(&view.entry) {
+                            graph.restore_viewport(viewport);
+                        }
+                        let action = graph.show(ui, workspace, view.entry, selected_block);
+                        let viewport = graph.viewport();
+                        if let Some(viewport) = viewport {
+                            self.graph_views.insert(view.entry, viewport);
+                        }
+                        match action {
+                            Some(graph::Action::Select {
+                                address,
+                                open_assembly,
+                            }) => {
+                                if let Some(target) = workspace.location(address, Some(view)) {
+                                    self.navigate(target, open_assembly);
+                                }
+                            }
+                            Some(graph::Action::AddFavorite(address)) => {
+                                if let Some(viewport) = viewport {
+                                    self.favorite_editor = Some(favorites::Editor::add(
+                                        favorites::Target::Block {
+                                            function: view.entry,
+                                            address,
+                                            viewport,
+                                        },
+                                        format!("Block {address:#x}"),
+                                    ));
+                                }
+                            }
+                            None => {}
                         }
                     }
                     ViewStatus::Waiting => loading_view(ui, "Laying out control-flow graph…"),
@@ -880,6 +1485,7 @@ impl App {
                 self.reveal_pseudocode = Some(address);
             }
             Some(AssemblyAction::Follow(target)) => self.navigate(target, true),
+            Some(AssemblyAction::Comment(address)) => self.edit_comment(address),
             Some(AssemblyAction::References(address)) => {
                 self.location = Some(Location {
                     address,
@@ -896,7 +1502,7 @@ impl App {
 
 impl App {
     fn render(&mut self, context: &Context) -> bool {
-        self.poll_load();
+        self.poll_load(context);
         if context
             .input_mut(|input| input.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::X))
         {
@@ -914,12 +1520,16 @@ impl App {
                     input.consume_key(Modifiers::COMMAND, Key::P),
                 )
             });
-        if command_palette || go_to_function {
+        let editing = self.annotation_editor.is_some() || self.favorite_editor.is_some();
+        if !editing && (command_palette || go_to_function) {
             self.palette = Some(Palette::new(if command_palette {
                 palette::Mode::Commands
             } else {
                 palette::Mode::Functions
             }));
+        }
+        if !editing && self.palette.is_none() && !self.show_plugins {
+            self.function_tab_shortcuts(context);
         }
         if binary_search {
             self.show_search();
@@ -967,13 +1577,7 @@ impl App {
                     self.workspace.as_deref(),
                     self.location.map(|location| location.function),
                 ) {
-                    self.navigate(
-                        Location {
-                            function: address,
-                            address,
-                        },
-                        false,
-                    );
+                    self.open_function(address);
                 }
             }
             Sidebar::Search => {
@@ -984,13 +1588,61 @@ impl App {
                     self.navigate(location, true);
                 }
             }
+            Sidebar::Favorites => {
+                let active = self.location.map(|location| location.function);
+                match favorites::show(context, &self.favorites, active) {
+                    Some(favorites::Action::AddFunction) => {
+                        if let Some(entry) = active {
+                            self.add_function_favorite(entry);
+                        }
+                    }
+                    Some(favorites::Action::Open(target)) => self.open_favorite(target),
+                    Some(favorites::Action::Rename(index)) => {
+                        self.favorite_editor = Some(favorites::Editor::rename(
+                            index,
+                            self.favorites[index].clone(),
+                        ));
+                    }
+                    Some(favorites::Action::Remove(index)) => {
+                        self.favorites.remove(index);
+                    }
+                    None => {}
+                }
+            }
         }
         let clicked = CentralPanel::default()
             .frame(panel(BACKGROUND, 9, 0))
             .show(context, |ui| self.workspace(ui))
             .inner;
         open |= clicked;
-        if let Some(palette) = &mut self.palette {
+        if let (Some(editor), Some(workspace)) = (&mut self.annotation_editor, &self.workspace) {
+            match editor.show(context, workspace) {
+                annotation_dialog::Result::Pending => {}
+                annotation_dialog::Result::Cancel => self.annotation_editor = None,
+                annotation_dialog::Result::Save(target, value) => {
+                    let rename_function = matches!(target, Target::Function(_));
+                    let changed = workspace.annotations.write().unwrap().edit(target, value);
+                    if changed && rename_function {
+                        self.explorer.refresh_filter(workspace);
+                    }
+                    self.annotation_editor = None;
+                }
+            }
+        } else if let Some(editor) = &mut self.favorite_editor {
+            match editor.show(context) {
+                favorites::EditOutcome::Pending => {}
+                favorites::EditOutcome::Cancel => self.favorite_editor = None,
+                favorites::EditOutcome::Save(index, favorite) => {
+                    if let Some(index) = index {
+                        self.favorites[index] = favorite;
+                    } else {
+                        self.favorites.push(favorite);
+                    }
+                    self.sidebar = Sidebar::Favorites;
+                    self.favorite_editor = None;
+                }
+            }
+        } else if let Some(palette) = &mut self.palette {
             match palette.show(
                 context,
                 self.workspace.as_deref(),
@@ -1004,7 +1656,11 @@ impl App {
                     match action {
                         Action::Go(location) => {
                             self.show_plugins = false;
-                            self.navigate(location, location.address != location.function)
+                            if location.address == location.function {
+                                self.open_function(location.function);
+                            } else {
+                                self.navigate(location, true);
+                            }
                         }
                         Action::Open => open = true,
                         Action::Symbols => self.choose_symbols = true,
@@ -1025,7 +1681,42 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, context: &Context, frame: &mut eframe::Frame) {
         let open = self.render(context);
-        if std::mem::take(&mut self.choose_plugin) {
+        if let Some(dialog) = self.workspace_dialog.take() {
+            let picker = rfd::FileDialog::new().set_parent(frame);
+            match dialog {
+                WorkspaceDialog::Open => {
+                    if let Some(path) = picker
+                        .set_title("Open an xdDis Workspace")
+                        .add_filter("xdDis workspace", &[session::EXTENSION])
+                        .pick_file()
+                    {
+                        self.load(path, context);
+                    }
+                }
+                WorkspaceDialog::Save => {
+                    if let Some(workspace) = &self.workspace {
+                        let name = format!("{}.{}", file_name(&workspace.path), session::EXTENSION);
+                        if let Some(path) = picker
+                            .set_title("Save xdDis Workspace")
+                            .add_filter("xdDis workspace", &[session::EXTENSION])
+                            .set_file_name(name)
+                            .save_file()
+                        {
+                            self.save_session(&path, context);
+                        }
+                    }
+                }
+                WorkspaceDialog::Locate => {
+                    if let Some(session) = self.locate_session.as_ref() {
+                        let title = format!("Locate {}", file_name(&session.binary));
+                        if let Some(path) = picker.set_title(title).pick_file() {
+                            let session = self.locate_session.take().unwrap();
+                            self.restore_session(path, session, context);
+                        }
+                    }
+                }
+            }
+        } else if std::mem::take(&mut self.choose_plugin) {
             if let Some(path) = rfd::FileDialog::new()
                 .set_title("Install an xdDis Plugin")
                 .add_filter("WebAssembly plugins", &["wasm", "wat"])

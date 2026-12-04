@@ -5,18 +5,21 @@ use super::{
 use eframe::egui::{
     self, Color32, FontId, Rect, Response, ScrollArea, Sense, Stroke, Ui, pos2, vec2,
 };
+use serde::{Deserialize, Serialize};
 use xddis::analysis::{Reference, ReferenceKind};
 
 const ROW_HEIGHT: f32 = 29.0;
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Scope {
     #[default]
     Function,
     Instruction,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Direction {
     Incoming,
     #[default]

@@ -238,12 +238,12 @@ fn functions(
         .and_then(|address| workspace.location(address, current));
     let mut results = Vec::new();
     if let Some(location) = direct {
-        let name = &workspace.report.functions[&location.function].name;
+        let name = workspace.function_name(location.function).unwrap();
         results.push(Choice {
             action: Action::Go(location),
             icon: Icon::Symbol,
             label: if location.address == location.function {
-                name.clone()
+                name.into_owned()
             } else {
                 format!("Instruction in {name}")
             },
@@ -260,7 +260,7 @@ fn functions(
                 address,
             }),
             icon: Icon::Symbol,
-            label: workspace.report.functions[&address].name.clone(),
+            label: workspace.function_name(address).unwrap().into_owned(),
             detail: format!("{address:#018x}"),
         });
     }

@@ -30,7 +30,7 @@ For a CLI-only build, run `cargo build --release --locked --bin xddis`. You can 
 ## Desktop workflow
 
 1. Choose **File → Open Binary** or drop a binary into the window. Analysis runs in the background.
-2. Select a function in **Explorer**. Use **Go to Function** (`Ctrl+P`) to jump by name or address.
+2. Select a function in **Explorer** or use **Go to Function** (`Ctrl+P`). Switch between open function tabs to restore the previous view, selection, and scroll position.
 3. Inspect the same function in **Disassembly**, **IR**, **Graph**, or **Cross-References**. For x86 and x86-64, **C Pseudocode** shows reconstructed code and **Split View** keeps the disassembly and pseudocode in sync.
 
 ![xdDis showing a recovered switch statement and its argument types in the C Pseudocode view](docs/images/xddis-desktop.png)
@@ -48,7 +48,13 @@ For a CLI-only build, run `cargo build --release --locked --bin xddis`. You can 
 | Load symbols from another directory | Use **File → Load Symbols** and choose the matching debug file. |
 | Inspect a different universal Mach-O slice | Use **File → Architecture**. |
 
-Use `Ctrl+O` to open a file, `Ctrl+F` to focus the Explorer filter, `Ctrl+Shift+P` for the command palette, and `Alt+Left` / `Alt+Right` for navigation history.
+Use `Ctrl+O` to open a file, `Ctrl+F` to focus the Explorer filter, `Ctrl+Shift+P` for the command palette, and `Alt+Left` / `Alt+Right` for navigation history. Use `Ctrl+Tab` and `Ctrl+Shift+Tab` to switch function tabs, and `Ctrl+W` to close the active tab.
+
+Choose **File → Save Workspace…** to save a `.xddis` session. Use **File → Open Workspace…** or drop the file into xdDis after restarting. The session restores the tab order, selected instructions, views, and panel sizes. xdDis analyzes the original binary again and checks its content hash. If the file has moved, select its new location when prompted.
+
+Use **Annotations → Rename Function…** or **Edit Comment…** for the selected address. In **C Pseudocode**, use **Rename Variable…** to choose an argument or local. You can also right-click an instruction or a navigable C line to edit its comment. Save the workspace again to keep your edits. Use **Undo Annotation Edit** during the session or restore an original name from the rename dialog.
+
+Right-click a function tab or a graph block to add a named favorite. Open the **Favorites** sidebar from the bookmark icon to jump to a favorite, rename it, or remove it. Block favorites reopen the saved zoom and pan. A saved workspace also restores the latest graph viewport for each function you visited.
 
 <details>
 <summary>Debug symbols and search coverage</summary>

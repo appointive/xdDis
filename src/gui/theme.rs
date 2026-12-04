@@ -121,6 +121,7 @@ pub enum Icon {
     ChevronDown,
     Commands,
     Folder,
+    Bookmark,
     Search,
     Code,
     Braces,
@@ -316,6 +317,14 @@ impl Icon {
                 line(&[(-0.30, 0.30), (0.30, -0.30)]);
             }
             Self::Check => line(&[(-0.38, 0.02), (-0.10, 0.29), (0.38, -0.32)]),
+            Self::Bookmark => line(&[
+                (-0.30, 0.38),
+                (-0.30, -0.38),
+                (0.30, -0.38),
+                (0.30, 0.38),
+                (0.0, 0.13),
+                (-0.30, 0.38),
+            ]),
         }
     }
 }

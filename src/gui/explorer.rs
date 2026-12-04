@@ -18,7 +18,7 @@ impl Explorer {
         self.refresh_filter(workspace);
     }
 
-    fn refresh_filter(&mut self, workspace: &Workspace) {
+    pub fn refresh_filter(&mut self, workspace: &Workspace) {
         self.filtered = workspace.filtered_functions(&self.filter);
         self.reveal();
     }
@@ -39,7 +39,7 @@ impl Explorer {
         active: Option<u64>,
     ) -> Option<u64> {
         let mut selection = None;
-        SidePanel::left("functions")
+        SidePanel::left(super::session::EXPLORER_PANEL)
             .resizable(true)
             .default_width(240.0)
             .width_range(198.0..=396.0)
@@ -141,7 +141,7 @@ impl Explorer {
                 area.show_rows(ui, HEIGHT, self.filtered.len(), |ui, visible| {
                     for index in visible {
                         let address = self.filtered[index];
-                        let function = &workspace.report.functions[&address];
+                        let name = workspace.function_name(address).unwrap();
                         let (rect, response) = ui.allocate_exact_size(
                             vec2(ui.available_width(), HEIGHT),
                             Sense::click(),
@@ -176,11 +176,11 @@ impl Explorer {
                             rect,
                             37.0,
                             rect.width() - 46.0,
-                            &function.name,
+                            &name,
                             if highlighted { TEXT } else { MUTED },
                             false,
                         );
-                        let description = format!("{}\n{address:#018x}", function.name);
+                        let description = format!("{name}\n{address:#018x}");
                         response.widget_info(|| {
                             egui::WidgetInfo::labeled(
                                 egui::WidgetType::SelectableLabel,

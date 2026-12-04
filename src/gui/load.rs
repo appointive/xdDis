@@ -133,6 +133,7 @@ impl Load {
         path: PathBuf,
         symbols: Option<PathBuf>,
         mode: Option<Mode>,
+        expected: Option<[u8; 32]>,
         context: &Context,
     ) -> Result<Self> {
         let name = file_name(&path);
@@ -141,7 +142,7 @@ impl Load {
         std::thread::Builder::new()
             .name("xddis-analyzer".into())
             .spawn(move || {
-                let result = Workspace::load(path, symbols, mode);
+                let result = Workspace::load(path, symbols, mode, expected);
                 let _ = sender.send(result);
                 context.request_repaint();
             })

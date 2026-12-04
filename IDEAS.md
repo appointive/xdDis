@@ -4,8 +4,8 @@ xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. 
 
 ## Next release
 
-- [ ] **Save and reopen an analysis workspace.** Restore the selected function, open tabs, bookmarks, and panel layout. Identify the binary by content hash and let the user locate it again if it moved.
-- [ ] **Rename and annotate.** Let users rename functions, arguments, and locals and attach comments to instructions or pseudocode. Keep edits local to the workspace, support undo, and show whether a name came from symbols, inference, or a user edit.
+- [x] **Save and reopen an analysis workspace.** Restore the selected function, open tabs, and panel layout. Identify the binary by content hash and let the user locate it again if it moved.
+- [x] **Rename and annotate.** Rename functions, arguments, and locals and attach address-based comments from disassembly or pseudocode. Save edits in the workspace, undo them during the session, and inspect original names.
 - [x] **Search binary contents.** Search strings, imports, exports, and instruction text in a dedicated sidebar. Open matching code locations or follow incoming references from addressed results.
 - [x] **Keep the desktop responsive during binary search.** Run each scan in the background, show progress in the sidebar, and publish results only for the current request.
 - [x] **Prepare C pseudocode in the background.** Keep Split View usable during decompilation and display results for the selected function.
@@ -14,9 +14,10 @@ xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. 
 - [ ] **Measure desktop responsiveness on large functions.** Add repeatable fixtures and measure initial rendering, function navigation, and the time to revisit a cached graph.
 - [x] **Synchronize split editors.** Show the disassembly and pseudocode side by side with a shared instruction selection.
 - [x] **Navigate and highlight recovered code.** In the IR and C editors, follow a decode gap to the resumed block and use Back to gap to return to its origin. Use a distinct gutter and background for recovered code.
-- [ ] **Keep several functions open.** Give each function a tab with its own address, layout, and scroll position.
+- [x] **Keep several functions open.** Give each function a tab with its own address, active view, editor layout, and scroll position. Switch and close tabs from the keyboard or tab bar.
+- [ ] **Pin function tabs.** Keep frequently used functions visible at the start of the tab bar and offer a command to close unpinned tabs.
 - [x] **Add a graph minimap.** Show the viewport and let users click or drag to move across control-flow graphs.
-- [ ] **Save named graph views.** Save a function's zoom, pan, and selected block as a named bookmark that can be reopened from the workspace.
+- [x] **Save named function and graph favorites.** Favorite a function or a graph block. A block favorite captures its zoom and pan. The workspace also restores the latest graph viewport for each visited function.
 - [ ] **Make partial analysis actionable.** Show progress and the reason analysis stopped. Let users cancel or raise the instruction limit and continue from the current workspace.
 
 ## Analysis and decompilation

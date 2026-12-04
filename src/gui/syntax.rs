@@ -8,6 +8,7 @@ pub enum Language<'a> {
         flow: Flow,
         mode: Mode,
         target: Option<&'a str>,
+        comment: Option<&'a str>,
     },
     C,
     Ir,
@@ -22,7 +23,9 @@ pub fn paint(ui: &Ui, rect: Rect, text: &str, language: Language<'_>) {
         let rest = &text[offset..];
         let ch = rest.chars().next().unwrap();
         let word = ch.is_ascii_alphanumeric() || ch == '_';
-        let size = if rest.starts_with("/*") && matches!(language, Language::C) {
+        let size = if rest.starts_with("//") && matches!(language, Language::C) {
+            rest.len()
+        } else if rest.starts_with("/*") && matches!(language, Language::C) {
             rest.find("*/").map_or(rest.len(), |end| end + 2)
         } else if ch == '"' && matches!(language, Language::C) {
             string_size(rest)
@@ -77,19 +80,20 @@ pub fn paint(ui: &Ui, rect: Rect, text: &str, language: Language<'_>) {
         offset += size;
     }
     if let Language::Assembly {
-        target: Some(target),
-        ..
+        target, comment, ..
     } = language
     {
-        job.append(
-            &format!("  ; {target}"),
-            0.0,
-            TextFormat {
-                font_id: FontId::monospace(14.0),
-                color: DIM,
-                ..Default::default()
-            },
-        );
+        for value in target.into_iter().chain(comment) {
+            job.append(
+                &format!("  ; {value}"),
+                0.0,
+                TextFormat {
+                    font_id: FontId::monospace(14.0),
+                    color: DIM,
+                    ..Default::default()
+                },
+            );
+        }
     }
     let galley = painter.layout_job(job);
     painter.galley(
@@ -111,7 +115,7 @@ fn string_size(text: &str) -> usize {
 }
 
 fn c_color(token: &str) -> Color32 {
-    if token.starts_with("/*") {
+    if token.starts_with("/*") || token.starts_with("//") {
         DIM
     } else if token.starts_with('"')
         || token.starts_with(|ch: char| ch.is_ascii_digit())

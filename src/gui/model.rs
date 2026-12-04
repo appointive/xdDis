@@ -1,19 +1,28 @@
+use super::annotations::AnnotationState;
 use anyhow::{Context, Result};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::PathBuf,
+    sync::RwLock,
+};
 use xddis::analysis::{self, Analysis, DecodeIssue, Options, Reference};
 use xddis::debug::DebugSymbols;
 use xddis::image::{Format, Image, Mode};
 use xddis::search::SearchIndex;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Location {
     pub function: u64,
     pub address: u64,
 }
 
 pub struct Workspace {
+    pub annotations: RwLock<AnnotationState>,
     pub path: PathBuf,
+    pub fingerprint: [u8; 32],
+    pub symbol_path: Option<PathBuf>,
     pub format: Format,
     pub mode: Mode,
     pub universal_modes: Vec<Mode>,
@@ -28,8 +37,20 @@ pub struct Workspace {
 }
 
 impl Workspace {
-    pub fn load(path: PathBuf, explicit: Option<PathBuf>, mode: Option<Mode>) -> Result<Self> {
+    pub fn load(
+        path: PathBuf,
+        explicit: Option<PathBuf>,
+        mode: Option<Mode>,
+        expected: Option<[u8; 32]>,
+    ) -> Result<Self> {
+        let path = std::path::absolute(path).context("Could not resolve the binary path")?;
         let bytes = std::fs::read(&path).context("Could not read the file")?;
+        let fingerprint = *blake3::hash(&bytes).as_bytes();
+        anyhow::ensure!(
+            expected.is_none_or(|expected| expected == fingerprint),
+            "The binary differs from the one saved in this workspace."
+        );
+        let explicit = explicit.map(std::path::absolute).transpose()?;
         let mut image = Image::parse_as(&bytes, mode).context("Could not load the binary")?;
         let universal_modes = Image::universal_modes(&bytes)?;
         let symbols =
@@ -44,7 +65,10 @@ impl Workspace {
         if let Some(symbols) = &symbols {
             symbols.apply(&mut image);
         }
-        Self::analyze_image(path, image, symbols, universal_modes)
+        let mut workspace = Self::analyze_image(path, image, symbols, universal_modes)?;
+        workspace.fingerprint = fingerprint;
+        workspace.symbol_path = explicit;
+        Ok(workspace)
     }
 
     #[cfg(test)]
@@ -77,7 +101,10 @@ impl Workspace {
             (reference.source, reference.target, reference.kind)
         });
         Ok(Self {
+            annotations: RwLock::default(),
             path,
+            fingerprint: [0; 32],
+            symbol_path: None,
             format: image.format,
             mode: image.mode,
             universal_modes,
@@ -96,11 +123,46 @@ impl Workspace {
         self.matching_functions(filter, usize::MAX)
     }
 
+    pub fn function_name(&self, address: u64) -> Option<Cow<'_, str>> {
+        if let Some(name) = self
+            .annotations
+            .read()
+            .unwrap()
+            .data
+            .functions
+            .get(&address)
+        {
+            return Some(Cow::Owned(name.clone()));
+        }
+        self.report
+            .functions
+            .get(&address)
+            .map(|function| Cow::Borrowed(function.name.as_str()))
+    }
+
+    pub fn comment(&self, address: u64) -> Option<String> {
+        self.annotations
+            .read()
+            .unwrap()
+            .data
+            .comments
+            .get(&address)
+            .cloned()
+    }
+
     pub fn matching_functions(&self, filter: &str, limit: usize) -> Vec<u64> {
         let filter = filter.trim().to_lowercase();
+        let annotations = self.annotations.read().unwrap();
         self.function_search
             .iter()
-            .filter(|(_, searchable)| searchable.contains(&filter))
+            .filter(|(address, searchable)| {
+                searchable.contains(&filter)
+                    || annotations
+                        .data
+                        .functions
+                        .get(address)
+                        .is_some_and(|name| name.to_ascii_lowercase().contains(&filter))
+            })
             .take(limit)
             .map(|(address, _)| *address)
             .collect()

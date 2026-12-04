@@ -94,7 +94,7 @@ impl SearchPanel {
         workspace: Option<&Arc<Workspace>>,
         current: Option<&FunctionView>,
     ) -> Option<Location> {
-        SidePanel::left("binary-search")
+        SidePanel::left(super::session::SEARCH_PANEL)
             .resizable(true)
             .default_width(310.0)
             .width_range(270.0..=460.0)
@@ -342,7 +342,9 @@ fn description(workspace: &Workspace, hit: &Hit, destination: Option<Location>) 
     }
     if let Some(location) = destination {
         label.push_str(" · ");
-        label.push_str(&workspace.report.functions[&location.function].name);
+        if let Some(name) = workspace.function_name(location.function) {
+            label.push_str(&name);
+        }
     } else if let Some(library) = &hit.library {
         label.push_str(" · ");
         label.push_str(library);

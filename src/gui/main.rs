@@ -1,7 +1,10 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod annotation_dialog;
+mod annotations;
 mod app;
 mod explorer;
+mod favorites;
 mod graph;
 mod listing;
 mod load;
@@ -9,6 +12,7 @@ mod model;
 mod palette;
 mod plugin_panel;
 mod search_panel;
+mod session;
 mod syntax;
 mod theme;
 mod views;

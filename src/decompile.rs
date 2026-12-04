@@ -19,6 +19,7 @@ use std::ops::Range;
 /// C-like view of the integer machine state and control flow of a function.
 #[derive(Debug)]
 pub struct DecompiledFunction {
+    pub name: String,
     pub lines: Vec<Line>,
     /// Machine addresses represented by another source row after C structuring.
     pub source_aliases: BTreeMap<u64, u64>,
@@ -330,6 +331,7 @@ pub fn decompile_with_debug(
     let recovered_lines = (recovery_start + 1).min(recovery_end)..recovery_end;
     text.line(None, "}");
     Some(DecompiledFunction {
+        name,
         lines: text.lines,
         source_aliases,
         recovered_lines,
@@ -565,6 +567,14 @@ impl Writer {
 }
 
 fn identifier(name: &str, address: u64) -> String {
+    if is_c_identifier(name) {
+        name.to_owned()
+    } else {
+        format!("sub_{address:x}")
+    }
+}
+
+pub fn is_c_identifier(name: &str) -> bool {
     let mut chars = name.chars();
     let first = chars.next();
     let keyword = matches!(
@@ -606,13 +616,31 @@ fn identifier(name: &str, address: u64) -> String {
             | "true"
             | "false"
             | "bool"
+            | "alignas"
+            | "alignof"
+            | "asm"
+            | "constexpr"
+            | "nullptr"
+            | "static_assert"
+            | "thread_local"
+            | "typeof"
+            | "typeof_unqual"
+            | "_Alignas"
+            | "_Alignof"
+            | "_Atomic"
+            | "_BitInt"
+            | "_Bool"
+            | "_Complex"
+            | "_Decimal32"
+            | "_Decimal64"
+            | "_Decimal128"
+            | "_Generic"
+            | "_Imaginary"
+            | "_Noreturn"
+            | "_Static_assert"
+            | "_Thread_local"
     );
-    if keyword
-        || !first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
-        format!("sub_{address:x}")
-    } else {
-        name.to_owned()
-    }
+    !keyword
+        && first.is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
