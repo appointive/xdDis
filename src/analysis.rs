@@ -1,16 +1,19 @@
-use crate::decode::{
-    Disassembler, Flow, Instruction, MemoryReferences, Syntax, paired_transfer,
-};
+use crate::decode::{Disassembler, Flow, Instruction, MemoryReferences, Syntax, paired_transfer};
 use crate::image::{Image, Mode};
 use anyhow::{Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 
+mod checkpoint_delta;
 mod jump_table;
 mod resync;
 
+pub use checkpoint_delta::CheckpointDelta;
+
 pub const DEFAULT_INSTRUCTION_LIMIT: usize = 250_000;
+const CHECKPOINT_VERSION: u32 = 1;
+const JUMP_TABLE_BATCH_LIMIT: usize = 8;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -27,7 +30,34 @@ impl Default for Options {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Decoding,
+    BuildingBlocks,
+    RecoveringJumpTables,
+    Finalizing,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    pub decoded: usize,
+    pub attempts: usize,
+    pub limit: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Continue,
+    Pause,
+}
+
+/// Capture the current decoder state without stopping the analysis.
+pub type CheckpointSnapshot<'a> = &'a dyn Fn() -> Checkpoint;
+
+type Observer<'a> = dyn FnMut(Progress, Option<CheckpointSnapshot<'_>>) -> Result<Control> + 'a;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FunctionSource {
     Entry,
@@ -39,7 +69,7 @@ pub enum FunctionSource {
     Fallback,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Function {
     pub name: String,
     pub sources: BTreeSet<FunctionSource>,
@@ -110,7 +140,7 @@ pub(crate) struct SwitchNormalization {
     pub(crate) first: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceKind {
     Call,
@@ -128,14 +158,14 @@ impl ReferenceKind {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Reference {
     pub target: u64,
     pub source: u64,
     pub kind: ReferenceKind,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum DecodeIssue {
     InvalidInstruction,
@@ -148,7 +178,7 @@ pub enum DecodeIssue {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoveryMethod {
     EncodedLength,
@@ -188,9 +218,94 @@ pub struct Analysis {
     pub references: Vec<Reference>,
     pub issues: BTreeMap<u64, DecodeIssue>,
     pub instruction_limit_reached: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
+}
+
+/// Decoder work retained when an analysis pauses or reaches its instruction budget.
+/// Presentation data is rebuilt from the retained instructions when resumed.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Checkpoint {
+    version: u32,
+    mode: Mode,
+    syntax: Syntax,
+    attempts: usize,
+    #[serde(default)]
+    paused: bool,
+    functions: BTreeMap<u64, Function>,
+    instructions: BTreeMap<u64, Instruction>,
+    references: Vec<Reference>,
+    issues: BTreeMap<u64, DecodeIssue>,
+    pending: VecDeque<u64>,
+    gaps: VecDeque<u64>,
+    leaders: BTreeSet<u64>,
+    paired_transfers: Vec<(u64, Flow)>,
+    jump_tables: Option<JumpTableScan>,
+}
+
+impl Checkpoint {
+    pub fn attempts(&self) -> usize {
+        self.attempts
+    }
+
+    pub fn instruction_count(&self) -> usize {
+        self.instructions.len()
+    }
+
+    /// Validate the checkpoint's metadata without loading its binary.
+    pub fn validate_metadata(&self, mode: Mode, options: Options) -> Result<()> {
+        ensure!(
+            self.version == CHECKPOINT_VERSION,
+            "Unsupported analysis checkpoint version"
+        );
+        ensure!(
+            self.mode == mode && self.syntax == options.syntax,
+            "The checkpoint architecture or syntax differs from the analysis"
+        );
+        ensure!(
+            options.max_instructions > 0 && self.attempts <= options.max_instructions,
+            "Invalid saved analysis budget"
+        );
+        ensure!(
+            self.attempts >= self.instructions.len()
+                && (!self.pending.is_empty() || !self.gaps.is_empty()),
+            "Invalid analysis checkpoint budget or work queue"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum AnalysisStart<'a> {
+    Fresh,
+    /// Publish the saved snapshot while leaving its decoder queue untouched.
+    Restore(&'a Checkpoint),
+    /// Continue decoding from the saved queue.
+    Resume(&'a Checkpoint),
+}
+
+#[derive(Debug)]
+pub struct InvalidCheckpoint(anyhow::Error);
+
+impl std::fmt::Display for InvalidCheckpoint {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "Invalid analysis checkpoint: {:#}", self.0)
+    }
+}
+
+impl std::error::Error for InvalidCheckpoint {}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct JumpTableScan {
+    case_entries: BTreeSet<u64>,
+    batches_started: usize,
 }
 
 impl Analysis {
+    pub fn is_partial(&self) -> bool {
+        self.paused || self.instruction_limit_reached
+    }
+
     pub fn references_to(&self, address: u64) -> &[Reference] {
         let start = self
             .references
@@ -243,6 +358,74 @@ impl Analysis {
 }
 
 pub fn analyze(image: &Image<'_>, extra_entries: &[u64], options: Options) -> Result<Analysis> {
+    analyze_with_progress(image, extra_entries, options, |_| Ok(()))
+}
+
+/// Analyze executable code, reporting phase changes and decode checkpoints.
+/// Returning an error from the callback stops analysis and returns that error.
+pub fn analyze_with_progress(
+    image: &Image<'_>,
+    extra_entries: &[u64],
+    options: Options,
+    mut progress: impl FnMut(Progress) -> Result<()>,
+) -> Result<Analysis> {
+    let (report, _) = run_analysis(
+        image,
+        extra_entries,
+        options,
+        AnalysisStart::Fresh,
+        false,
+        &mut |state, _| progress(state).map(|()| Control::Continue),
+    )?;
+    Ok(report)
+}
+
+/// Analyze from scratch or continue a budget-limited analysis of the same image.
+pub fn analyze_incremental(
+    image: &Image<'_>,
+    extra_entries: &[u64],
+    options: Options,
+    checkpoint: Option<&Checkpoint>,
+    mut progress: impl FnMut(Progress) -> Result<()>,
+) -> Result<(Analysis, Option<Checkpoint>)> {
+    let start = checkpoint.map_or(AnalysisStart::Fresh, AnalysisStart::Resume);
+    analyze_controlled(image, extra_entries, options, start, |state| {
+        progress(state).map(|()| Control::Continue)
+    })
+}
+
+/// Analyze with a pause request observed at safe decoding boundaries.
+pub fn analyze_controlled(
+    image: &Image<'_>,
+    extra_entries: &[u64],
+    options: Options,
+    start: AnalysisStart<'_>,
+    mut progress: impl FnMut(Progress) -> Result<Control>,
+) -> Result<(Analysis, Option<Checkpoint>)> {
+    analyze_with_checkpoints(image, extra_entries, options, start, |state, _| {
+        progress(state)
+    })
+}
+
+/// Report progress and offer a lazy snapshot at resumable decoding boundaries.
+pub fn analyze_with_checkpoints(
+    image: &Image<'_>,
+    extra_entries: &[u64],
+    options: Options,
+    start: AnalysisStart<'_>,
+    mut progress: impl FnMut(Progress, Option<CheckpointSnapshot<'_>>) -> Result<Control>,
+) -> Result<(Analysis, Option<Checkpoint>)> {
+    run_analysis(image, extra_entries, options, start, true, &mut progress)
+}
+
+fn run_analysis(
+    image: &Image<'_>,
+    extra_entries: &[u64],
+    options: Options,
+    start: AnalysisStart<'_>,
+    keep_checkpoint: bool,
+    progress: &mut Observer<'_>,
+) -> Result<(Analysis, Option<Checkpoint>)> {
     ensure!(
         options.syntax.supported_by(image.mode),
         "AT&T syntax is available for x86 and x86-64"
@@ -268,6 +451,7 @@ pub fn analyze(image: &Image<'_>, extra_entries: &[u64], options: Options) -> Re
         paired_transfers: Vec::new(),
         decoder: Disassembler::new(image.mode, options.syntax),
     };
+    let limit = options.max_instructions;
     for &entry in extra_entries {
         analyzer.add_function(entry, FunctionSource::User);
     }
@@ -290,18 +474,48 @@ pub fn analyze(image: &Image<'_>, extra_entries: &[u64], options: Options) -> Re
             analyzer.add_function(start, FunctionSource::Fallback);
         }
     }
-    analyzer.visit(options.max_instructions);
+    let scan = if let AnalysisStart::Restore(checkpoint) | AnalysisStart::Resume(checkpoint) = start
+    {
+        analyzer
+            .restore(checkpoint, options)
+            .map_err(InvalidCheckpoint)?;
+        checkpoint.jump_tables.clone()
+    } else {
+        None
+    };
+    if let AnalysisStart::Restore(checkpoint) = start {
+        analyzer.report.paused = checkpoint.paused;
+        analyzer.report.instruction_limit_reached = !checkpoint.paused;
+    } else {
+        analyzer.visit(options, scan.as_ref(), progress)?;
+    }
+    let mut saved = if keep_checkpoint && analyzer.report.is_partial() {
+        Some(analyzer.checkpoint(options.syntax, scan.as_ref(), None))
+    } else {
+        None
+    };
+    progress(analyzer.progress(Phase::BuildingBlocks, limit), None)?;
     analyzer.confirm_paired_transfers();
     analyzer.build_blocks();
     if image.mode == Mode::X64 {
-        analyzer.resolve_jump_tables(options.max_instructions);
+        progress(analyzer.progress(Phase::RecoveringJumpTables, limit), None)?;
+        let table_checkpoint = analyzer.resolve_jump_tables(
+            options,
+            scan.unwrap_or_default(),
+            keep_checkpoint,
+            progress,
+        )?;
+        if table_checkpoint.is_some() {
+            saved = table_checkpoint;
+        }
     }
+    progress(analyzer.progress(Phase::Finalizing, limit), None)?;
     if !image.mode.is_x86() {
         add_native_references(image.mode, &mut analyzer.report);
     }
     analyzer.report.references.sort_unstable();
     analyzer.report.references.dedup();
-    Ok(analyzer.report)
+    Ok((analyzer.report, saved))
 }
 
 fn add_native_references(mode: Mode, report: &mut Analysis) {
@@ -337,36 +551,186 @@ struct Analyzer<'image, 'data> {
 }
 
 impl Analyzer<'_, '_> {
-    fn resolve_jump_tables(&mut self, limit: usize) {
-        let mut case_entries = BTreeSet::new();
-        let mut tables = jump_table::find(self.image, &self.report, &case_entries);
+    fn checkpoint(
+        &self,
+        syntax: Syntax,
+        jump_tables: Option<&JumpTableScan>,
+        next: Option<u64>,
+    ) -> Checkpoint {
+        let mut pending = self.pending.clone();
+        if let Some(address) = next {
+            pending.push_front(address);
+        }
+        Checkpoint {
+            version: CHECKPOINT_VERSION,
+            mode: self.image.mode,
+            syntax,
+            attempts: self.attempts,
+            paused: self.report.paused,
+            functions: self.report.functions.clone(),
+            instructions: self.report.instructions.clone(),
+            references: self.report.references.clone(),
+            issues: self.report.issues.clone(),
+            pending,
+            gaps: self.gaps.clone(),
+            leaders: self.leaders.clone(),
+            paired_transfers: self.paired_transfers.clone(),
+            jump_tables: jump_tables.cloned(),
+        }
+    }
+
+    fn restore(&mut self, checkpoint: &Checkpoint, options: Options) -> Result<()> {
+        checkpoint.validate_metadata(self.image.mode, options)?;
+
+        let mut saved_seeds = checkpoint.functions.iter().filter(|(_, function)| {
+            function
+                .sources
+                .iter()
+                .any(|source| *source != FunctionSource::DirectCall)
+        });
+        ensure!(
+            saved_seeds.clone().count() == self.report.functions.len()
+                && saved_seeds.all(|(address, saved)| {
+                    self.report.functions.get(address).is_some_and(|fresh| {
+                        saved.name == fresh.name
+                            && saved
+                                .sources
+                                .iter()
+                                .filter(|&&source| source != FunctionSource::DirectCall)
+                                .eq(fresh.sources.iter())
+                    })
+                }),
+            "The binary's function seeds or debug symbols have changed"
+        );
+
+        let executable = |address| self.image.code_at(address).is_some();
+        let mut previous_end = 0;
+        for (&address, instruction) in &checkpoint.instructions {
+            let end = address
+                .checked_add(instruction.bytes.len() as u64)
+                .ok_or_else(|| anyhow::anyhow!("Saved instruction at {address:#x} overflows"))?;
+            ensure!(
+                address == instruction.address
+                    && address >= previous_end
+                    && !instruction.bytes.is_empty()
+                    && self
+                        .image
+                        .code_at(address)
+                        .is_some_and(|bytes| bytes.starts_with(&instruction.bytes)),
+                "The saved instruction at {address:#x} does not match the binary"
+            );
+            previous_end = end;
+        }
+        ensure!(
+            checkpoint
+                .leaders
+                .iter()
+                .chain(&checkpoint.pending)
+                .copied()
+                .all(executable)
+                && checkpoint
+                    .functions
+                    .keys()
+                    .all(|address| checkpoint.leaders.contains(address))
+                && checkpoint.gaps.iter().all(|address| matches!(
+                    checkpoint.issues.get(address),
+                    Some(DecodeIssue::InvalidInstruction)
+                ))
+                && checkpoint
+                    .issues
+                    .iter()
+                    .all(|(&address, issue)| executable(address)
+                        && match issue {
+                            DecodeIssue::Resynchronized { resume_at, .. } =>
+                                *resume_at > address && executable(*resume_at),
+                            _ => true,
+                        })
+                && checkpoint
+                    .references
+                    .iter()
+                    .all(|reference| checkpoint.instructions.contains_key(&reference.source)),
+            "The saved analysis contains invalid addresses"
+        );
+        ensure!(
+            checkpoint.paired_transfers.iter().all(|(source, flow)| {
+                checkpoint.instructions.contains_key(source)
+                    && matches!(
+                        flow,
+                        Flow::Call { target: Some(_) } | Flow::Jump { target: Some(_) }
+                    )
+            }) && checkpoint.jump_tables.as_ref().is_none_or(|scan| {
+                self.image.mode == Mode::X64
+                    && (1..=JUMP_TABLE_BATCH_LIMIT).contains(&scan.batches_started)
+                    && scan.case_entries.iter().copied().all(executable)
+            }),
+            "The saved analysis contains invalid control-flow state"
+        );
+        self.report.functions.clone_from(&checkpoint.functions);
+        self.report
+            .instructions
+            .clone_from(&checkpoint.instructions);
+        self.report.references.clone_from(&checkpoint.references);
+        self.report.issues.clone_from(&checkpoint.issues);
+        self.pending.clone_from(&checkpoint.pending);
+        self.gaps.clone_from(&checkpoint.gaps);
+        self.leaders.clone_from(&checkpoint.leaders);
+        self.paired_transfers
+            .clone_from(&checkpoint.paired_transfers);
+        self.attempts = checkpoint.attempts;
+        Ok(())
+    }
+
+    fn progress(&self, phase: Phase, limit: usize) -> Progress {
+        Progress {
+            phase,
+            decoded: self.report.instructions.len(),
+            attempts: self.attempts,
+            limit,
+        }
+    }
+
+    fn resolve_jump_tables(
+        &mut self,
+        options: Options,
+        mut scan: JumpTableScan,
+        keep_checkpoint: bool,
+        progress: &mut Observer<'_>,
+    ) -> Result<Option<Checkpoint>> {
+        let limit = options.max_instructions;
+        let mut saved = None;
+        let mut tables = jump_table::find(self.image, &self.report, &scan.case_entries);
         // Recover nested tables in batches. Recheck proof of dispatch bounds after
         // newly discovered blocks can introduce other entries into a dispatch.
-        for _ in 0..8 {
-            if self.report.instruction_limit_reached || tables.is_empty() {
+        while scan.batches_started < JUMP_TABLE_BATCH_LIMIT {
+            if self.report.is_partial() || tables.is_empty() {
                 break;
             }
             for candidate in &tables {
                 for &target in &candidate.table.case_targets {
-                    case_entries.insert(target);
+                    scan.case_entries.insert(target);
                     self.add_branch(target);
                 }
             }
             if self.pending.is_empty() {
                 break;
             }
-            self.visit(limit);
+            scan.batches_started += 1;
+            self.visit(options, Some(&scan), progress)?;
+            if keep_checkpoint && self.report.is_partial() {
+                saved = Some(self.checkpoint(options.syntax, Some(&scan), None));
+            }
+            progress(self.progress(Phase::RecoveringJumpTables, limit), None)?;
             self.build_blocks();
-            tables = jump_table::find(self.image, &self.report, &case_entries);
+            tables = jump_table::find(self.image, &self.report, &scan.case_entries);
         }
-        case_entries.extend(
+        scan.case_entries.extend(
             tables
                 .iter()
                 .flat_map(|candidate| candidate.table.case_targets.iter().copied()),
         );
         for candidate in tables {
-            if case_entries.contains(&candidate.dispatch)
-                || case_entries.contains(&candidate.guard_branch)
+            if scan.case_entries.contains(&candidate.dispatch)
+                || scan.case_entries.contains(&candidate.guard_branch)
             {
                 continue;
             }
@@ -389,6 +753,7 @@ impl Analyzer<'_, '_> {
                 .collect();
             self.report.jump_tables.insert(jump, candidate.table);
         }
+        Ok(saved)
     }
 
     fn add_function(&mut self, address: u64, source: FunctionSource) {
@@ -429,9 +794,44 @@ impl Analyzer<'_, '_> {
         }
     }
 
-    fn visit(&mut self, limit: usize) {
+    fn decoding_control(
+        &self,
+        options: Options,
+        scan: Option<&JumpTableScan>,
+        next: Option<u64>,
+        progress: &mut Observer<'_>,
+    ) -> Result<Control> {
+        let state = self.progress(Phase::Decoding, options.max_instructions);
+        let snapshot = || {
+            let mut checkpoint = self.checkpoint(options.syntax, scan, next);
+            checkpoint.paused = true;
+            checkpoint
+        };
+        let has_work = next.is_some() || !self.pending.is_empty() || !self.gaps.is_empty();
+        let available = has_work && state.attempts < state.limit;
+        progress(
+            state,
+            available.then_some(&snapshot as CheckpointSnapshot<'_>),
+        )
+    }
+
+    fn visit(
+        &mut self,
+        options: Options,
+        scan: Option<&JumpTableScan>,
+        progress: &mut Observer<'_>,
+    ) -> Result<()> {
+        let limit = options.max_instructions;
+        let control = self.decoding_control(options, scan, None, progress)?;
+        if control == Control::Pause
+            && self.attempts < limit
+            && (!self.pending.is_empty() || !self.gaps.is_empty())
+        {
+            self.report.paused = true;
+            return Ok(());
+        }
         let riscv = matches!(self.image.mode, Mode::RiscV32 | Mode::RiscV64);
-        'work: while let Some(mut address) = self.next_address(limit) {
+        'work: while let Some(mut address) = self.next_address(options, scan, progress)? {
             loop {
                 if self.report.instructions.contains_key(&address)
                     || self.report.issues.contains_key(&address)
@@ -457,7 +857,17 @@ impl Analyzer<'_, '_> {
                     break;
                 };
                 if self.attempts == limit {
+                    self.pending.push_front(address);
                     self.report.instruction_limit_reached = true;
+                    break 'work;
+                }
+                if self.attempts > 0
+                    && self.attempts % 512 == 0
+                    && self.decoding_control(options, scan, Some(address), progress)?
+                        == Control::Pause
+                {
+                    self.pending.push_front(address);
+                    self.report.paused = true;
                     break 'work;
                 }
                 self.attempts += 1;
@@ -538,26 +948,40 @@ impl Analyzer<'_, '_> {
                 address = fallthrough;
             }
         }
+        Ok(())
     }
 
-    fn next_address(&mut self, limit: usize) -> Option<u64> {
+    fn next_address(
+        &mut self,
+        options: Options,
+        scan: Option<&JumpTableScan>,
+        progress: &mut Observer<'_>,
+    ) -> Result<Option<u64>> {
         if let Some(address) = self.pending.pop_front() {
-            return Some(address);
+            return Ok(Some(address));
         }
         // Resolve normal branch targets before making any guesses. Otherwise a
         // guessed instruction could occupy bytes belonging to a real target.
-        while self.attempts < limit {
-            let gap = self.gaps.pop_front()?;
+        let mut checked = 0;
+        while self.attempts < options.max_instructions && !self.gaps.is_empty() {
+            if checked % 64 == 63
+                && self.decoding_control(options, scan, None, progress)? == Control::Pause
+            {
+                self.report.paused = true;
+                return Ok(None);
+            }
+            let gap = self.gaps.pop_front().unwrap();
+            checked += 1;
             if let Some((resume_at, method)) = resync::find(self, gap) {
                 self.report
                     .issues
                     .insert(gap, DecodeIssue::Resynchronized { resume_at, method });
                 self.leaders.insert(resume_at);
-                return Some(resume_at);
+                return Ok(Some(resume_at));
             }
         }
         self.report.instruction_limit_reached |= !self.gaps.is_empty();
-        None
+        Ok(None)
     }
 
     fn build_blocks(&mut self) {

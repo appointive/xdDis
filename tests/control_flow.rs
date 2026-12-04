@@ -1,9 +1,128 @@
 use xddis::analysis::{
-    DecodeIssue, Edge, EdgeKind, FunctionSource, Options, RecoveryMethod, Reference, ReferenceKind,
-    analyze,
+    AnalysisStart, Checkpoint, Control, DecodeIssue, Edge, EdgeKind, FunctionSource, Options,
+    Phase, RecoveryMethod, Reference, ReferenceKind, analyze, analyze_controlled,
+    analyze_incremental, analyze_with_progress,
 };
 use xddis::decode::Flow;
 use xddis::image::{Image, Mode};
+
+#[test]
+fn a_manual_pause_restores_the_same_instructions_before_resuming() {
+    let mut bytes = vec![0x90; 1030];
+    bytes.push(0xc3);
+    let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
+    let options = Options::default();
+    let (paused, saved) =
+        analyze_controlled(&image, &[], options, AnalysisStart::Fresh, |progress| {
+            Ok(
+                if progress.phase == Phase::Decoding && progress.attempts == 512 {
+                    Control::Pause
+                } else {
+                    Control::Continue
+                },
+            )
+        })
+        .unwrap();
+    assert!(paused.paused);
+    assert!(!paused.instruction_limit_reached);
+    assert_eq!(paused.instructions.len(), 512);
+
+    let saved: Checkpoint =
+        serde_json::from_slice(&serde_json::to_vec(&saved.unwrap()).unwrap()).unwrap();
+    let (restored, saved) = analyze_controlled(
+        &image,
+        &[],
+        options,
+        AnalysisStart::Restore(&saved),
+        |progress| {
+            assert_eq!(progress.attempts, 512);
+            Ok(Control::Continue)
+        },
+    )
+    .unwrap();
+    assert!(restored.paused);
+    assert_eq!(
+        serde_json::to_value(restored).unwrap(),
+        serde_json::to_value(paused).unwrap()
+    );
+
+    let (completed, next) = analyze_controlled(
+        &image,
+        &[],
+        options,
+        AnalysisStart::Resume(&saved.unwrap()),
+        |progress| {
+            assert!(progress.attempts >= 512);
+            Ok(Control::Continue)
+        },
+    )
+    .unwrap();
+    assert!(next.is_none());
+    assert_eq!(
+        serde_json::to_value(completed).unwrap(),
+        serde_json::to_value(analyze(&image, &[], options).unwrap()).unwrap()
+    );
+}
+
+#[test]
+fn an_incremental_analysis_keeps_undecoded_fallthrough_and_queued_recovery() {
+    let bytes = [0xd9, 0xf0, 0x90, 0xc3];
+    let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
+    let mut checkpoint = None;
+    for budget in 1..=3 {
+        let options = Options {
+            max_instructions: budget,
+            ..Options::default()
+        };
+        let (report, next) =
+            analyze_incremental(&image, &[], options, checkpoint.as_ref(), |progress| {
+                assert!(progress.attempts >= budget - 1);
+                Ok(())
+            })
+            .unwrap();
+        if budget == 3 {
+            let complete = analyze(&image, &[], Options::default()).unwrap();
+            assert_eq!(
+                serde_json::to_value(&report).unwrap(),
+                serde_json::to_value(&complete).unwrap()
+            );
+            assert!(next.is_none());
+        } else {
+            assert!(report.instruction_limit_reached);
+            assert!(next.is_some());
+        }
+        checkpoint = next;
+    }
+}
+
+#[test]
+fn analysis_reports_progress_and_can_stop_with_decoding_still_pending() {
+    let mut bytes = vec![0x90; 2048];
+    bytes.push(0xc3);
+    let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
+    let options = Options::default();
+    let mut observations = Vec::new();
+    let stopped = analyze_with_progress(&image, &[], options, |progress| {
+        observations.push(progress);
+        anyhow::ensure!(progress.attempts < 512, "stopped by caller");
+        Ok(())
+    });
+    assert_eq!(stopped.unwrap_err().to_string(), "stopped by caller");
+    assert_eq!(observations.last().unwrap().attempts, 512);
+
+    observations.clear();
+    let report = analyze_with_progress(&image, &[], options, |progress| {
+        observations.push(progress);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(report.instructions.len(), bytes.len());
+    assert!(matches!(
+        observations.last().unwrap().phase,
+        Phase::Finalizing
+    ));
+    assert_eq!(observations.last().unwrap().decoded, bytes.len());
+}
 
 #[test]
 fn recovers_a_diamond_a_callee_and_a_rip_relative_reference() {

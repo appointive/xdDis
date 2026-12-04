@@ -1,5 +1,5 @@
 use xddis::{
-    analysis::{EdgeKind, FunctionSource, Options, ReferenceKind, analyze},
+    analysis::{EdgeKind, FunctionSource, Options, ReferenceKind, analyze, analyze_incremental},
     decode::{Disassembler, Flow, Syntax},
     decompile::decompile,
     image::{Image, Mode},
@@ -164,4 +164,29 @@ fn riscv_auipc_jalr_discovers_the_callee_and_respects_later_block_entries() {
     );
     assert!(!report.functions.contains_key(&0x1010));
     assert!(report.references_to(0x1010).is_empty());
+
+    // At the lower budget the paired transfer is still tentative. A later
+    // branch can make the JALR a separate entry when decoding resumes.
+    let options = Options {
+        max_instructions: 2,
+        ..Options::default()
+    };
+    let (partial, checkpoint) =
+        analyze_incremental(&image, &[], options, None, |_| Ok(())).unwrap();
+    assert!(matches!(
+        partial.instructions[&0x1004].flow,
+        Flow::Call {
+            target: Some(0x1010)
+        }
+    ));
+    let (resumed, checkpoint) =
+        analyze_incremental(&image, &[], Options::default(), checkpoint.as_ref(), |_| {
+            Ok(())
+        })
+        .unwrap();
+    assert!(checkpoint.is_none());
+    assert_eq!(
+        serde_json::to_value(&resumed).unwrap(),
+        serde_json::to_value(&report).unwrap()
+    );
 }

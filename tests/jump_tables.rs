@@ -1,5 +1,8 @@
 use xddis::{
-    analysis::{EdgeKind, FunctionSource, Options, ReferenceKind, analyze},
+    analysis::{
+        AnalysisStart, Checkpoint, Control, EdgeKind, FunctionSource, Options, ReferenceKind,
+        analyze, analyze_incremental, analyze_with_checkpoints,
+    },
     decode::Flow,
     decompile::{Abi, IrExit, decompile_with_abi, lift_ir},
     image::{Image, Mode},
@@ -28,6 +31,81 @@ fn relative_table() -> Vec<u8> {
         bytes[start..start + 4].copy_from_slice(&offset.to_le_bytes());
     }
     bytes
+}
+
+#[test]
+fn a_live_snapshot_keeps_pending_jump_table_targets() {
+    let bytes = relative_table();
+    let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+    let options = Options::default();
+    let mut snapshot = None;
+    let (complete, _) = analyze_with_checkpoints(
+        &image,
+        &[],
+        options,
+        AnalysisStart::Fresh,
+        |progress, capture| {
+            if progress.attempts > 0 && snapshot.is_none() {
+                snapshot = capture.map(|capture| capture());
+            }
+            Ok(Control::Continue)
+        },
+    )
+    .unwrap();
+    assert!(snapshot.is_some());
+    assert!(!complete.jump_tables.is_empty());
+    let (resumed, next) =
+        analyze_incremental(&image, &[], options, snapshot.as_ref(), |_| Ok(())).unwrap();
+    assert!(next.is_none());
+    assert_eq!(
+        serde_json::to_value(resumed).unwrap(),
+        serde_json::to_value(complete).unwrap()
+    );
+}
+
+#[test]
+fn resumes_a_saved_jump_table_analysis_at_the_original_decode_budget() {
+    let bytes = relative_table();
+    let image = Image::raw(&bytes, Mode::X64, BASE).unwrap();
+    let complete = analyze(&image, &[], Options::default()).unwrap();
+    for budget in [2, 8, 9, 10, 11] {
+        let options = Options {
+            max_instructions: budget,
+            ..Options::default()
+        };
+        let (partial, checkpoint) =
+            analyze_incremental(&image, &[], options, None, |_| Ok(())).unwrap();
+        assert!(partial.instruction_limit_reached, "budget {budget}");
+        let serialized = serde_json::to_vec(&checkpoint.unwrap()).unwrap();
+        let checkpoint: Checkpoint = serde_json::from_slice(&serialized).unwrap();
+        let (reopened, paused) =
+            analyze_incremental(&image, &[], options, Some(&checkpoint), |progress| {
+                assert_eq!(progress.attempts, budget);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&reopened).unwrap(),
+            serde_json::to_value(&partial).unwrap()
+        );
+        let (resumed, next) = analyze_incremental(
+            &image,
+            &[],
+            Options::default(),
+            paused.as_ref(),
+            |progress| {
+                assert!(progress.attempts >= budget);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(next.is_none());
+        assert_eq!(
+            serde_json::to_value(&resumed).unwrap(),
+            serde_json::to_value(&complete).unwrap(),
+            "budget {budget}"
+        );
+    }
 }
 
 #[test]

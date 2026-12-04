@@ -1,5 +1,5 @@
 use crate::image::Mode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use x86::{Mnemonic, OpKind, Register};
 
@@ -9,7 +9,8 @@ mod render;
 pub(crate) mod x86;
 pub(crate) use x86::x86_envelope_length;
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Syntax {
     #[default]
     Intel,
@@ -22,7 +23,7 @@ impl Syntax {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Flow {
     Next,
@@ -47,7 +48,7 @@ impl Flow {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Instruction {
     pub address: u64,
     pub bytes: Vec<u8>,
