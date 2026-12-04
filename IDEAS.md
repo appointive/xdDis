@@ -55,7 +55,8 @@ xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. 
 
 - [x] **Add AArch64 and RISC-V disassembly.** Support native instruction rendering, control-flow graphs, and cross-references on AArch64 and RISC-V 32/64.
 - [x] **Add initial LoongArch64 and eBPF disassembly.** Recognize common integer and memory instructions and classify branches, calls, and returns.
-- [ ] **Deepen LoongArch64 and eBPF coverage.** Add LoongArch64 floating-point and vector instructions and support relocatable eBPF ELF sections and their relocations.
+- [x] **Decode LoongArch64 scalar floating point.** Render arithmetic, comparisons, conversions, mixed-register moves, and floating-point loads and stores. Follow condition-register branches in the control-flow graph.
+- [ ] **Deepen LoongArch64 and eBPF coverage.** Add LoongArch64 vector instructions and support relocatable eBPF ELF sections and their relocations.
 - [ ] **Extend pseudocode to AArch64.** Add an instruction lifter and recover arguments and stack variables using the AArch64 calling conventions on Windows, macOS, and Linux.
 - [ ] **Compare builds side by side.** Match functions by symbols and normalized instructions, highlight changed blocks, and leave ambiguous matches for manual review.
 - [x] **Expose a versioned WebAssembly plugin API.** Let local modules read a selected function, its instructions, blocks, and cross-references and return address-linked findings. Run modules from the desktop catalog or CLI.

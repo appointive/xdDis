@@ -1,5 +1,7 @@
 use super::{Decoded, Flow, bits, signed};
 
+mod float;
+
 pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     let word = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
     let (rd, rj, rk) = (bits(word, 0, 5), bits(word, 5, 5), bits(word, 10, 5));
@@ -37,6 +39,20 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
             return Some(Decoded::new(
                 4,
                 format!("{name} $r{rj}, {target:#x}"),
+                Flow::Conditional { target },
+            ));
+        }
+        0x12 => {
+            let name = match bits(word, 8, 2) {
+                0 => "bceqz",
+                1 => "bcnez",
+                _ => return None,
+            };
+            let condition = bits(word, 5, 3);
+            let target = target(offset16 | bits(word, 0, 5) << 16, 21);
+            return Some(Decoded::new(
+                4,
+                format!("{name} $fcc{condition}, {target:#x}"),
                 Flow::Conditional { target },
             ));
         }
@@ -99,7 +115,7 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
                 0x0d => "pcalau12i",
                 0x0e => "pcaddu12i",
                 0x0f => "pcaddu18i",
-                _ => return None,
+                _ => return float::decode(word),
             };
             return Some(next(format!(
                 "{name} $r{rd}, {}",

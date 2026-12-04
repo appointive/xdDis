@@ -111,7 +111,7 @@ The loader accepts little-endian images. Raw input is available through the CLI 
 - **x86 and x86-64** share typed operands and register effects between decoding, analysis, and lifting. Disassembly also covers `movbe` and `crc32`. The decompiler recovers common branches, loops, guarded x86-64 jump tables, and selected BMI1/BMI2 operations. SIMD support includes selected SSE, AVX, and AVX-512 operations such as mixed-precision conversions, rounding, and per-lane masking.
 - **AArch64** includes scalar bit reversal, byte reversal, bit counts, bitfield operations and aliases, division, multiply-add and multiply-subtract, shifts, and rotations. Vector coverage includes selected SVE, SVE2, SME, and SME2 instructions.
 - **RISC-V** supports 16-bit compressed and 32-bit encodings, including common integer, atomic, floating-point, and system-register instructions. Extension coverage includes Zicond, Zawrs, Zihintpause, and selected Zba, Zbb, Zbc, Zbs, Zbkb, and Zbkx operations.
-- **LoongArch64** has initial scalar integer, memory, and control-flow decoding. It resolves direct PC-relative branches and calls.
+- **LoongArch64** decodes scalar integer and floating-point instructions, including fused arithmetic, conversions, indexed memory operations, and floating-point condition branches. It resolves direct PC-relative branches and calls.
 - **eBPF** has initial coverage for ALU32 and ALU64 operations, memory operands, two-slot immediates, branches, and helper and local calls. Use raw input for instruction streams extracted from relocatable eBPF objects.
 
 <details>
