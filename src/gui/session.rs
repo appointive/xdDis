@@ -11,23 +11,50 @@ use eframe::egui::{Context, Id, Pos2, Rect, containers::panel::PanelState, vec2}
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    io::Write,
+    fs::File,
+    io::BufReader,
     path::{Path, PathBuf},
+    sync::Arc,
 };
-use xddis::image::Mode;
+use xddis::{
+    analysis::{Checkpoint, DEFAULT_INSTRUCTION_LIMIT, Options},
+    image::Mode,
+};
+
+pub(super) mod journal;
 
 pub const EXTENSION: &str = "xddis";
 pub const EXPLORER_PANEL: &str = "functions";
 pub const SEARCH_PANEL: &str = "binary-search";
 const VERSION: u32 = 1;
 
-#[derive(Serialize, Deserialize)]
+fn default_instruction_limit() -> usize {
+    DEFAULT_INSTRUCTION_LIMIT
+}
+
+pub struct SessionPreview {
+    pub binary: PathBuf,
+    pub mode: Mode,
+    pub instruction_limit: usize,
+    pub checkpoint: Option<CheckpointPreview>,
+}
+
+pub struct CheckpointPreview {
+    pub attempts: usize,
+    pub instructions: usize,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Session {
     version: u32,
     pub binary: PathBuf,
     pub fingerprint: [u8; 32],
     pub mode: Mode,
     pub symbols: Option<PathBuf>,
+    #[serde(default = "default_instruction_limit")]
+    pub instruction_limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<Arc<Checkpoint>>,
     pub tabs: Vec<SavedTab>,
     pub active: Option<u64>,
     pub sidebar: Sidebar,
@@ -45,12 +72,32 @@ pub struct Session {
 
 impl Session {
     pub fn new(workspace: &super::model::Workspace) -> Self {
+        let mut session = Self::for_binary(
+            workspace.path.clone(),
+            workspace.fingerprint,
+            workspace.mode,
+            workspace.symbol_path.clone(),
+            workspace.instruction_limit,
+        );
+        session.checkpoint = workspace.checkpoint.clone();
+        session
+    }
+
+    pub fn for_binary(
+        binary: PathBuf,
+        fingerprint: [u8; 32],
+        mode: Mode,
+        symbols: Option<PathBuf>,
+        instruction_limit: usize,
+    ) -> Self {
         Self {
             version: VERSION,
-            binary: workspace.path.clone(),
-            fingerprint: workspace.fingerprint,
-            mode: workspace.mode,
-            symbols: workspace.symbol_path.clone(),
+            binary,
+            fingerprint,
+            mode,
+            symbols,
+            instruction_limit,
+            checkpoint: None,
             tabs: Vec::new(),
             active: None,
             sidebar: Sidebar::default(),
@@ -64,18 +111,68 @@ impl Session {
     }
 
     pub fn read(path: &Path) -> Result<Self> {
+        if journal::is_journal(path)? {
+            return journal::read(path);
+        }
         let contents = std::fs::read(path).context("Could not read the workspace file")?;
         let session: Self =
             serde_json::from_slice(&contents).context("Invalid xdDis workspace file")?;
-        ensure!(
-            session.version == VERSION,
-            "Unsupported workspace version {}.",
-            session.version
-        );
+        session.validate_version()?;
         Ok(session)
     }
 
+    pub fn read_for_inspection(path: &Path) -> Result<Self> {
+        if journal::is_journal(path)? {
+            return journal::read(path);
+        }
+        let file = File::open(path).context("Could not read the saved analysis")?;
+        serde_json::from_reader(BufReader::new(file)).context("Invalid xdDis workspace file")
+    }
+
+    fn validate_version(&self) -> Result<()> {
+        ensure!(
+            self.version == VERSION,
+            "Unsupported workspace version {}.",
+            self.version
+        );
+        Ok(())
+    }
+
+    pub fn validate_recovery(&self) -> Result<()> {
+        self.validate_version()?;
+        self.checkpoint
+            .as_ref()
+            .context("The file has no saved analysis")?
+            .validate_metadata(
+                self.mode,
+                Options {
+                    max_instructions: self.instruction_limit,
+                    ..Options::default()
+                },
+            )
+    }
+
+    pub fn preview(&self) -> SessionPreview {
+        SessionPreview {
+            binary: self.binary.clone(),
+            mode: self.mode,
+            instruction_limit: self.instruction_limit,
+            checkpoint: self
+                .checkpoint
+                .as_ref()
+                .map(|checkpoint| CheckpointPreview {
+                    attempts: checkpoint.attempts(),
+                    instructions: checkpoint.instruction_count(),
+                }),
+        }
+    }
+
     pub fn write(&self, path: &Path) -> Result<()> {
+        let path = self.output_path(path)?;
+        super::settings::write_json(&path, self).context("Could not save the workspace file")
+    }
+
+    fn output_path(&self, path: &Path) -> Result<PathBuf> {
         ensure!(
             is_workspace(path),
             "Choose a file with the .xddis extension."
@@ -85,22 +182,7 @@ impl Session {
             path != self.binary && self.symbols.as_ref() != Some(&path),
             "Choose a workspace file separate from the binary and symbols."
         );
-        let directory = path
-            .parent()
-            .context("The workspace path has no parent directory")?;
-        let mut temporary = tempfile::NamedTempFile::new_in(directory)
-            .context("Could not create a workspace file in this directory")?;
-        serde_json::to_writer_pretty(&mut temporary, self)
-            .context("Could not write the workspace")?;
-        temporary.write_all(b"\n")?;
-        temporary
-            .as_file()
-            .sync_all()
-            .context("Could not flush the workspace to disk")?;
-        temporary
-            .persist(&path)
-            .context("Could not save the workspace file")?;
-        Ok(())
+        Ok(path)
     }
 }
 
@@ -110,8 +192,10 @@ pub fn is_workspace(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SavedTab {
+    #[serde(default)]
+    pub pinned: bool,
     pub location: Location,
     pub pane: Pane,
     pub scope: Scope,
@@ -136,7 +220,7 @@ impl EditorPanels {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct EditorLayout {
     split_width: Option<f32>,
     stacked_height: Option<f32>,

@@ -173,14 +173,5 @@ fn directory() -> Option<PathBuf> {
     if let Some(path) = env::var_os("XDDIS_PLUGIN_DIR").filter(|path| !path.is_empty()) {
         return Some(path.into());
     }
-    #[cfg(windows)]
-    let base = env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
-    #[cfg(target_os = "macos")]
-    let base = PathBuf::from(env::var_os("HOME")?).join("Library/Application Support");
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    let base = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))?;
-    Some(base.join("xdDis").join("plugins"))
+    Some(super::super::settings::data_directory()?.join("plugins"))
 }

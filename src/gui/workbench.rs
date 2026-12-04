@@ -81,10 +81,11 @@ pub fn title_drag(ui: &mut Ui, rect: Rect) {
     }
 }
 
-pub fn window_buttons(ui: &mut Ui, rect: Rect) {
+pub fn window_buttons(ui: &mut Ui, rect: Rect) -> bool {
     if !cfg!(windows) {
-        return;
+        return false;
     }
+    let mut close = false;
     ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(rect)
@@ -120,11 +121,16 @@ pub fn window_buttons(ui: &mut Ui, rect: Rect) {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label)
                 });
                 if response.on_hover_text(label).clicked() {
-                    ui.ctx().send_viewport_cmd(command);
+                    if matches!(command, ViewportCommand::Close) {
+                        close = true;
+                    } else {
+                        ui.ctx().send_viewport_cmd(command);
+                    }
                 }
             }
         },
     );
+    close
 }
 
 pub fn resize(context: &Context) {

@@ -84,6 +84,10 @@ pub struct SearchPanel {
 }
 
 impl SearchPanel {
+    pub fn is_running(&self) -> bool {
+        self.pending.is_some() || self.job.is_some()
+    }
+
     pub fn focus(&mut self) {
         self.focus = true;
     }

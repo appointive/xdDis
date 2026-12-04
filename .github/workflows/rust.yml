@@ -20,3 +20,17 @@ jobs:
       run: cargo build --verbose
     - name: Run tests
       run: cargo test --verbose
+
+  windows-desktop:
+    runs-on: windows-latest
+    env:
+      XDDIS_DISCORD_APP_ID: ${{ vars.XDDIS_DISCORD_APP_ID }}
+    steps:
+    - uses: actions/checkout@v4
+    - name: Build desktop app
+      run: cargo build --release --locked --features gui --bin xddis-gui
+    - name: Upload desktop app with Discord presence
+      uses: actions/upload-artifact@v4
+      with:
+        name: xddis-windows
+        path: target/release/xddis-gui.exe

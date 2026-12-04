@@ -3,6 +3,7 @@
 mod annotation_dialog;
 mod annotations;
 mod app;
+mod discord;
 mod explorer;
 mod favorites;
 mod graph;
@@ -11,8 +12,10 @@ mod load;
 mod model;
 mod palette;
 mod plugin_panel;
+mod recovery;
 mod search_panel;
 mod session;
+mod settings;
 mod syntax;
 mod theme;
 mod views;

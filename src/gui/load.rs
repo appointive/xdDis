@@ -1,15 +1,21 @@
-use super::{model::Workspace, workbench::file_name};
+use super::{
+    model::{LoadCheckpoint, LoadProgress, LoadRequest, Workspace},
+    recovery::{Recovery, RecoveryStatus, RecoveryTarget, SavedRecovery},
+    session::Session,
+    workbench::file_name,
+};
 use anyhow::{Result, anyhow};
 use eframe::egui::Context;
 use std::{
     collections::VecDeque,
-    path::PathBuf,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
+    time::Duration,
 };
-use xddis::image::Mode;
+use xddis::analysis::Control;
 
 const VIEW_CACHE_SIZE: usize = 4;
 type ViewResult<T> = Result<Option<T>, String>;
@@ -126,28 +132,104 @@ impl<T: Send + 'static> ViewLoad<T> {
 pub struct Load {
     pub name: String,
     result: Receiver<Result<Workspace>>,
+    progress: Arc<Mutex<LoadProgress>>,
+    cancelled: Arc<AtomicBool>,
+    pause_requested: Arc<AtomicBool>,
+    can_pause: bool,
+    recovery: Arc<Mutex<RecoveryStatus>>,
 }
 
 impl Load {
     pub fn start(
-        path: PathBuf,
-        symbols: Option<PathBuf>,
-        mode: Option<Mode>,
-        expected: Option<[u8; 32]>,
+        request: LoadRequest,
+        target: Option<RecoveryTarget>,
+        session: Option<Session>,
         context: &Context,
     ) -> Result<Self> {
-        let name = file_name(&path);
+        let name = file_name(&request.path);
         let (sender, result) = mpsc::channel();
         let context = context.clone();
+        let progress = Arc::new(Mutex::new(LoadProgress::ReadingBinary));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let pause_requested = Arc::new(AtomicBool::new(false));
+        let can_pause = !matches!(&request.checkpoint, Some(LoadCheckpoint::Restore(_)));
+        let recovery = Arc::new(Mutex::new(RecoveryStatus::default()));
+        let recorder = target.map(|target| Recovery {
+            target,
+            session,
+            status: Arc::clone(&recovery),
+        });
+        let worker_progress = Arc::clone(&progress);
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_pause = Arc::clone(&pause_requested);
         std::thread::Builder::new()
             .name("xddis-analyzer".into())
             .spawn(move || {
-                let result = Workspace::load(path, symbols, mode, expected);
+                let result = Workspace::load(request, recorder, |update| {
+                    anyhow::ensure!(
+                        !worker_cancelled.load(Ordering::Relaxed),
+                        "Analysis cancelled."
+                    );
+                    let mut state = worker_progress.lock().unwrap();
+                    if *state != update {
+                        *state = update;
+                        context.request_repaint_after(Duration::from_millis(75));
+                    }
+                    Ok(if worker_pause.load(Ordering::Relaxed) {
+                        Control::Pause
+                    } else {
+                        Control::Continue
+                    })
+                });
                 let _ = sender.send(result);
                 context.request_repaint();
             })
             .map_err(|error| anyhow!("Could not start analysis for {name}. {error}"))?;
-        Ok(Self { name, result })
+        Ok(Self {
+            name,
+            result,
+            progress,
+            cancelled,
+            pause_requested,
+            can_pause,
+            recovery,
+        })
+    }
+
+    pub fn progress(&self) -> LoadProgress {
+        *self.progress.lock().unwrap()
+    }
+
+    pub fn recovery_status(&self) -> Result<bool, String> {
+        let recovery = self.recovery.lock().unwrap();
+        match &recovery.error {
+            Some(error) => Err(error.clone()),
+            None => Ok(recovery.saved.is_some()),
+        }
+    }
+
+    pub fn take_recovery(&self) -> Option<SavedRecovery> {
+        self.recovery.lock().unwrap().saved.take()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn can_pause(&self) -> bool {
+        self.can_pause
+    }
+
+    pub fn pause(&self) {
+        self.pause_requested.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_pausing(&self) -> bool {
+        self.pause_requested.load(Ordering::Relaxed)
     }
 
     pub fn poll(&self) -> Option<Result<Workspace>> {
@@ -159,10 +241,16 @@ impl Load {
     }
 }
 
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xddis::image::Image;
+    use xddis::image::{Image, Mode};
 
     #[test]
     fn a_result_from_another_workspace_cannot_replace_the_current_view() {

@@ -2,6 +2,872 @@ use super::*;
 use egui::{Event, FullOutput, PointerButton, Pos2, RawInput, Rect, Shape};
 use xddis::image::Image;
 
+fn save_paused_recovery(store: &RecoveryStore, binary: &Path) -> SavedRecovery {
+    use xddis::analysis::Control;
+
+    let mut code = vec![0x90; 1536];
+    code.push(0xc3);
+    std::fs::write(binary, workspace_elf(&code)).unwrap();
+    let workspace = Workspace::load(
+        LoadRequest {
+            path: binary.to_path_buf(),
+            symbols: None,
+            mode: None,
+            expected: None,
+            instruction_limit: 2048,
+            checkpoint: None,
+        },
+        None,
+        |progress| {
+            Ok(
+                if matches!(progress, LoadProgress::Analyzing(state) if state.attempts == 512) {
+                    Control::Pause
+                } else {
+                    Control::Continue
+                },
+            )
+        },
+    )
+    .unwrap();
+    store.target(None).write(&Session::new(&workspace)).unwrap()
+}
+
+#[test]
+fn a_moved_binary_can_be_located_before_resuming_its_backup() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = RecoveryStore::new(temp.path().join("xdDis"));
+    let original = temp.path().join("original.elf");
+    let moved = temp.path().join("relocated.elf");
+    let wrong = temp.path().join("different.elf");
+    let saved = save_paused_recovery(&store, &original);
+    fs::rename(&original, &moved).unwrap();
+    fs::write(&wrong, workspace_elf(&[0xc3])).unwrap();
+    let context = Context::default();
+    let mut app = App {
+        recovery_store: Some(store.clone()),
+        ..App::default()
+    };
+    read_recovery(&mut app, &context);
+    frame(&mut app, &context, Vec::new());
+    let output = frame(&mut app, &context, Vec::new());
+    assert!(text_center(&output, "Binary moved or missing", 250.0).is_some());
+    assert!(text_center(&output, "Resume Saved Analysis", 250.0).is_none());
+    let locate = text_center(&output, "Locate Binary…", 250.0).unwrap();
+    click(&mut app, &context, locate);
+    let Some(WorkspaceDialog::LocateRecovery(selected)) = app.workspace_dialog.take() else {
+        panic!("Expected a file picker for the selected recovery");
+    };
+    assert_eq!(selected.path(), saved.path());
+    app.relink_saved_analysis(&context, selected.clone(), wrong);
+    finish_load(&mut app, &context);
+    assert!(app.error.as_ref().unwrap().contains("differs"));
+    assert_eq!(Session::read(saved.path()).unwrap().binary, original);
+
+    app.relink_saved_analysis(&context, selected, moved.clone());
+    finish_load(&mut app, &context);
+    assert!(app.workspace.is_none());
+    assert!(app.error.is_none(), "{:?}", app.error);
+    let session = Session::read(saved.path()).unwrap();
+    assert_eq!(session.binary, moved);
+    assert_eq!(session.checkpoint.unwrap().attempts(), 512);
+
+    frame(&mut app, &context, Vec::new());
+    let output = frame(&mut app, &context, Vec::new());
+    assert!(text_center(&output, "relocated.elf", 250.0).is_some());
+    let resume = text_center(&output, "Resume Saved Analysis", 250.0).unwrap();
+    click(&mut app, &context, resume);
+    finish_load(&mut app, &context);
+    assert_eq!(app.workspace.as_ref().unwrap().path, moved);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().report.instructions.len(),
+        1537
+    );
+    assert!(!saved.path().exists());
+}
+
+#[test]
+fn invalid_recoveries_are_reported_without_restarting_analysis() {
+    use std::fs;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = RecoveryStore::new(temp.path().join("xdDis"));
+    let binary = temp.path().join("fixture.elf");
+    let mut saved = save_paused_recovery(&store, &binary);
+    let mut contents = serde_json::to_value(saved.read().unwrap()).unwrap();
+    let incompatible = saved.path().with_file_name("incompatible.xddis");
+    let mut future = contents.clone();
+    future["checkpoint"]["version"] = 999.into();
+    fs::write(&incompatible, serde_json::to_vec(&future).unwrap()).unwrap();
+
+    let instruction = contents["checkpoint"]["instructions"]
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap();
+    instruction["bytes"][0] = 0xcc.into();
+    fs::write(saved.path(), serde_json::to_vec(&contents).unwrap()).unwrap();
+    let context = Context::default();
+    let mut app = App {
+        recovery_store: Some(store),
+        ..App::default()
+    };
+    read_recovery(&mut app, &context);
+    let incompatible = app
+        .recovery_catalog
+        .entries
+        .iter()
+        .find(|entry| entry.saved.path() == incompatible)
+        .unwrap();
+    assert!(matches!(
+        incompatible.issue,
+        Some(RecoveryIssue::InvalidBackup(_))
+    ));
+
+    frame(&mut app, &context, Vec::new());
+    let output = frame(&mut app, &context, Vec::new());
+    let resume = text_center(&output, "Resume Saved Analysis", 250.0).unwrap();
+    click(&mut app, &context, resume);
+    finish_load(&mut app, &context);
+    assert!(app.workspace.is_none());
+    assert!(saved.path().exists());
+    let rejected = app
+        .recovery_catalog
+        .entries
+        .iter()
+        .find(|entry| entry.saved.path() == saved.path())
+        .unwrap();
+    assert!(matches!(
+        rejected.issue,
+        Some(RecoveryIssue::InvalidBackup(_))
+    ));
+}
+
+#[test]
+fn recovery_filters_combine_and_deleting_requires_confirmation() {
+    use std::fs;
+    use xddis::analysis::{AnalysisStart, Control, Options, analyze_controlled};
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = RecoveryStore::new(temp.path().join("xdDis"));
+    let save = |name, mode| {
+        let binary = temp.path().join(name);
+        let code = [0; 4];
+        fs::write(&binary, code).unwrap();
+        let image = Image::raw(&code, mode, 0x1000).unwrap();
+        let options = Options::default();
+        let (_, checkpoint) =
+            analyze_controlled(&image, &[], options, AnalysisStart::Fresh, |_| {
+                Ok(Control::Pause)
+            })
+            .unwrap();
+        let mut session = Session::for_binary(
+            binary,
+            *blake3::hash(&code).as_bytes(),
+            mode,
+            None,
+            options.max_instructions,
+        );
+        session.checkpoint = checkpoint.map(Arc::new);
+        store
+            .target(None)
+            .write(&session)
+            .unwrap()
+            .path()
+            .to_path_buf()
+    };
+    let x64 = save("target-x64.elf", Mode::X64);
+    let arm = save("Target-arm.elf", Mode::Arm64);
+    let other = save("other.elf", Mode::Arm64);
+
+    let context = Context::default();
+    let mut app = App {
+        recovery_store: Some(store.clone()),
+        ..App::default()
+    };
+    read_recovery(&mut app, &context);
+    frame(&mut app, &context, Vec::new());
+    let output = frame(&mut app, &context, Vec::new());
+    let search = text_center(&output, "Search by binary name", 250.0).unwrap();
+    click(&mut app, &context, search);
+    let output = frame(&mut app, &context, vec![Event::Text("TaRGET".into())]);
+    assert!(text_center(&output, "target-x64.elf", 250.0).is_some());
+    assert!(text_center(&output, "Target-arm.elf", 250.0).is_some());
+    assert!(text_center(&output, "other.elf", 250.0).is_none());
+    let filter = text_center(&output, "All architectures", 250.0).unwrap();
+    let output = click(&mut app, &context, filter);
+    let aarch64 = text_center(&output, "AArch64", 250.0).unwrap();
+    let output = click(&mut app, &context, aarch64);
+    assert!(text_center(&output, "target-x64.elf", 250.0).is_none());
+    assert!(text_center(&output, "Target-arm.elf", 250.0).is_some());
+    assert!(text_center(&output, "other.elf", 250.0).is_none());
+
+    let delete = text_center(&output, "Delete Backup…", 250.0).unwrap();
+    let output = click(&mut app, &context, delete);
+    assert!(text_center(&output, "Delete saved analysis?", 250.0).is_some());
+    assert_eq!(app.recovery_deletion.as_ref().unwrap().saved.path(), arm);
+    assert!(arm.exists());
+    let cancel = text_center(&output, "Cancel", 250.0).unwrap();
+    let output = click(&mut app, &context, cancel);
+    assert!(app.recovery_deletion.is_none());
+    assert!(arm.exists());
+
+    let delete = text_center(&output, "Delete Backup…", 250.0).unwrap();
+    let output = click(&mut app, &context, delete);
+    let confirm = text_center(&output, "Delete Backup", 250.0).unwrap();
+    let output = click(&mut app, &context, confirm);
+    assert!(!arm.exists());
+    assert!(x64.exists());
+    assert!(other.exists());
+    assert_eq!(
+        fs::read(temp.path().join("Target-arm.elf")).unwrap(),
+        [0; 4]
+    );
+    assert_eq!(store.list().entries.len(), 2);
+    assert!(text_center(&output, "No saved analyses match your filters.", 250.0).is_some());
+    let clear = text_center(&output, "Clear Filters", 250.0).unwrap();
+    let output = click(&mut app, &context, clear);
+    assert!(text_center(&output, "target-x64.elf", 250.0).is_some());
+    assert!(text_center(&output, "other.elf", 250.0).is_some());
+}
+
+#[test]
+fn startup_lists_several_recoveries_and_resumes_only_the_selected_analysis() {
+    use std::{
+        fs,
+        time::{Duration, UNIX_EPOCH},
+    };
+    use xddis::analysis::Control;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("xdDis");
+    let store = RecoveryStore::new(root.clone());
+    let older_binary = temp.path().join("older.elf");
+    let newer_binary = temp.path().join("newer.elf");
+    let mut code = vec![0x90; 1536];
+    code.push(0xc3);
+    let save = |path: &Path, attempts, saved_at| {
+        fs::write(path, workspace_elf(&code)).unwrap();
+        let workspace = Workspace::load(
+            LoadRequest {
+                path: path.to_path_buf(),
+                symbols: None,
+                mode: None,
+                expected: None,
+                instruction_limit: 2048,
+                checkpoint: None,
+            },
+            None,
+            |progress| {
+                Ok(if matches!(progress, LoadProgress::Analyzing(state) if state.attempts == attempts) {
+                    Control::Pause
+                } else {
+                    Control::Continue
+                })
+            },
+        )
+        .unwrap();
+        let saved = store.target(None).write(&Session::new(&workspace)).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(saved.path())
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(saved_at))
+            .unwrap();
+        saved.path().to_path_buf()
+    };
+    let older = save(&older_binary, 512, 1_700_000_000);
+    let newer = save(&newer_binary, 1024, 1_700_000_060);
+    let legacy = root.join("paused-analysis.xddis");
+    fs::rename(older, &legacy).unwrap();
+    fs::write(newer.with_file_name("damaged.xddis"), b"{").unwrap();
+
+    let context = Context::default();
+    let mut app = App {
+        recovery_store: Some(store.clone()),
+        ..App::default()
+    };
+    read_recovery(&mut app, &context);
+    let entries: Vec<_> = app
+        .recovery_catalog
+        .entries
+        .iter()
+        .filter_map(|entry| entry.preview.as_ref())
+        .collect();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].binary, newer_binary);
+    assert_eq!(entries[0].checkpoint.as_ref().unwrap().instructions, 1024);
+    assert_eq!(entries[1].binary, older_binary);
+    assert_eq!(entries[1].checkpoint.as_ref().unwrap().instructions, 512);
+    assert_eq!(app.recovery_catalog.entries.len(), 3);
+    frame(&mut app, &context, Vec::new());
+    let output = frame(&mut app, &context, Vec::new());
+    let older_title = text_center(&output, "older.elf", 250.0).unwrap();
+    let newer_title = text_center(&output, "newer.elf", 250.0).unwrap();
+    assert!(newer_title.y < older_title.y);
+    assert!(text_center(&output, "x86-64 · Saved 2023-11-14 22:13:20 UTC", 250.0).is_some());
+    assert!(text_center(&output, "Invalid backup", 250.0).is_some());
+    let button = output
+        .shapes
+        .iter()
+        .find_map(|clipped| {
+            let Shape::Text(shape) = &clipped.shape else {
+                return None;
+            };
+            let center = shape.pos + shape.galley.size() / 2.0;
+            (shape.galley.text() == "Resume Saved Analysis"
+                && center.y > older_title.y
+                && clipped.clip_rect.contains(center))
+            .then_some(center)
+        })
+        .unwrap();
+    click(&mut app, &context, button);
+    finish_load(&mut app, &context);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert_eq!(app.workspace.as_ref().unwrap().path, older_binary);
+    assert_eq!(
+        app.workspace.as_ref().unwrap().report.instructions.len(),
+        code.len()
+    );
+    assert!(!legacy.exists());
+    let catalog = store.list();
+    let remaining = catalog
+        .entries
+        .iter()
+        .find(|entry| entry.preview.is_some())
+        .unwrap();
+    assert_eq!(remaining.saved.path(), newer);
+    assert_eq!(
+        remaining
+            .preview
+            .as_ref()
+            .unwrap()
+            .checkpoint
+            .as_ref()
+            .unwrap()
+            .instructions,
+        1024
+    );
+}
+
+#[test]
+fn an_interrupted_analysis_can_resume_from_the_last_periodic_save() {
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("interrupted.elf");
+    let store = RecoveryStore::new(temp.path().join("xdDis"));
+    let mut code = vec![0x90; 1536];
+    code.push(0xc3);
+    std::fs::write(&binary, workspace_elf(&code)).unwrap();
+    let limit = 2048;
+    let request = LoadRequest {
+        path: binary,
+        symbols: None,
+        mode: None,
+        expected: None,
+        instruction_limit: limit,
+        checkpoint: None,
+    };
+    let recovery = crate::recovery::Recovery {
+        target: store.target(None),
+        session: None,
+        status: Default::default(),
+    };
+    let interrupted = Workspace::load(request, Some(recovery), |progress| {
+        if matches!(progress, LoadProgress::Analyzing(state) if state.attempts >= 1024) {
+            anyhow::bail!("Simulated interruption");
+        }
+        Ok(xddis::analysis::Control::Continue)
+    });
+    assert!(
+        matches!(interrupted, Err(error) if format!("{error:#}").contains("Simulated interruption"))
+    );
+
+    let saved = store.list().entries[0].saved.path().to_path_buf();
+    let context = Context::default();
+    let mut saved_view = App::default();
+    saved_view.load(saved.clone(), &context);
+    finish_load(&mut saved_view, &context);
+    let workspace = saved_view.workspace.as_ref().unwrap();
+    assert!(workspace.report.paused);
+    assert_eq!(workspace.report.instructions.len(), 512);
+
+    let context = Context::default();
+    let mut relaunched = App {
+        recovery_store: Some(store),
+        ..App::default()
+    };
+    read_recovery(&mut relaunched, &context);
+    let output = frame(&mut relaunched, &context, Vec::new());
+    assert!(text_center(&output, "interrupted.elf", 250.0).is_some());
+    assert!(
+        text_center(
+            &output,
+            "512 instructions decoded · 512 / 2048 decode attempts",
+            250.0,
+        )
+        .is_some()
+    );
+    let resume = text_center(&output, "Resume Saved Analysis", 250.0).unwrap();
+    click(&mut relaunched, &context, resume);
+    finish_load(&mut relaunched, &context);
+    assert!(relaunched.error.is_none(), "{:?}", relaunched.error);
+    let workspace = relaunched.workspace.as_ref().unwrap();
+    assert!(!workspace.report.is_partial());
+    assert_eq!(workspace.instruction_limit, limit);
+    assert_eq!(workspace.report.instructions.len(), code.len());
+    assert_eq!(relaunched.location.unwrap().function, 0x1000);
+    assert!(!saved.exists());
+}
+
+#[test]
+fn closing_while_decoding_saves_the_current_queue_before_the_window_exits() {
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("closing.elf");
+    let store = RecoveryStore::new(temp.path().join("xdDis"));
+    let mut code = vec![0x90; 3072];
+    code.push(0xc3);
+    std::fs::write(&binary, workspace_elf(&code)).unwrap();
+    let limit = 2048;
+    let request = || LoadRequest {
+        path: binary.clone(),
+        symbols: None,
+        mode: None,
+        expected: None,
+        instruction_limit: limit,
+        checkpoint: None,
+    };
+    let initial = Workspace::load(request(), None, |progress| {
+        use xddis::analysis::Control;
+        Ok(
+            if matches!(progress, LoadProgress::Analyzing(state) if state.attempts == 1024) {
+                Control::Pause
+            } else {
+                Control::Continue
+            },
+        )
+    })
+    .unwrap();
+    let context = Context::default();
+    let task = Load::start(
+        LoadRequest {
+            checkpoint: initial.checkpoint.clone().map(LoadCheckpoint::Resume),
+            ..request()
+        },
+        Some(store.target(None)),
+        None,
+        &context,
+    )
+    .unwrap();
+    let mut app = App {
+        recovery_store: Some(store.clone()),
+        loading: Some(PendingLoad {
+            task,
+            resume: None,
+            session: None,
+            reanalyze: false,
+        }),
+        ..App::default()
+    };
+    let mut input = RawInput::default();
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .events
+        .push(egui::ViewportEvent::Close);
+    let output = context.run(input, |context| {
+        app.render(context);
+    });
+    assert!(
+        output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let output = frame(&mut app, &context, Vec::new());
+        if output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close)
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "close save timed out");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let saved = store.list().entries[0].saved.path().to_path_buf();
+    let checkpoint = Session::read(&saved).unwrap().checkpoint.unwrap();
+    let workspace = app.workspace.as_ref().unwrap();
+    assert!(checkpoint.attempts() >= 1024);
+    assert_eq!(
+        checkpoint.attempts(),
+        workspace.checkpoint.as_ref().unwrap().attempts()
+    );
+    assert_eq!(
+        checkpoint.instruction_count(),
+        workspace.report.instructions.len()
+    );
+
+    let context = Context::default();
+    let mut relaunched = App {
+        recovery_store: Some(store),
+        ..App::default()
+    };
+    read_recovery(&mut relaunched, &context);
+    frame(&mut relaunched, &context, Vec::new());
+    let output = frame(&mut relaunched, &context, Vec::new());
+    let resume = text_center(&output, "Resume with Higher Limit", 250.0).unwrap();
+    click(&mut relaunched, &context, resume);
+    finish_load(&mut relaunched, &context);
+    assert!(relaunched.error.is_none(), "{:?}", relaunched.error);
+    let workspace = relaunched.workspace.as_ref().unwrap();
+    assert_eq!(workspace.instruction_limit, limit * 2);
+    assert_eq!(workspace.report.instructions.len(), code.len());
+    assert!(!saved.exists());
+}
+
+#[test]
+fn a_paused_workspace_can_be_saved_reopened_and_resumed_with_the_same_limit() {
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("paused.elf");
+    let saved = temp.path().join("paused.xddis");
+    let store = RecoveryStore::new(temp.path().join("xdDis"));
+    let mut bytes = vec![0x90; 16_384];
+    bytes.push(0xc3);
+    std::fs::write(&binary, workspace_elf(&bytes)).unwrap();
+    let context = Context::default();
+    let mut original = App {
+        recovery_store: Some(store.clone()),
+        ..App::default()
+    };
+    original.load(binary, &context);
+    original.loading.as_ref().unwrap().task.pause();
+    finish_load(&mut original, &context);
+    let workspace = original.workspace.as_ref().unwrap();
+    assert!(workspace.report.paused);
+    let decoded = workspace.report.instructions.len();
+    let limit = workspace.instruction_limit;
+    assert!(original.error.is_none(), "{:?}", original.error);
+    let auto_saved = store.list().entries[0].saved.path().to_path_buf();
+    assert!(Session::read(&auto_saved).unwrap().checkpoint.is_some());
+    original.save_session(&saved, &context);
+    assert!(original.error.is_none(), "{:?}", original.error);
+    drop(original);
+
+    let context = Context::default();
+    let mut reopened = App::default();
+    reopened.load(saved, &context);
+    finish_load(&mut reopened, &context);
+    let workspace = reopened.workspace.as_ref().unwrap();
+    assert!(workspace.report.paused);
+    assert_eq!(workspace.report.instructions.len(), decoded);
+    assert_eq!(workspace.instruction_limit, limit);
+
+    let output = frame(&mut reopened, &context, Vec::new());
+    let resume = text_center(&output, "Resume Analysis", 300.0).unwrap();
+    click(&mut reopened, &context, resume);
+    finish_load(&mut reopened, &context);
+    let workspace = reopened.workspace.as_ref().unwrap();
+    assert!(!workspace.report.is_partial());
+    assert_eq!(workspace.report.instructions.len(), bytes.len());
+    assert_eq!(workspace.instruction_limit, limit);
+    assert!(auto_saved.exists());
+
+    let context = Context::default();
+    let mut relaunched = App {
+        recovery_store: Some(store),
+        ..App::default()
+    };
+    read_recovery(&mut relaunched, &context);
+    frame(&mut relaunched, &context, Vec::new());
+    let output = frame(&mut relaunched, &context, Vec::new());
+    let resume = text_center(&output, "Resume Saved Analysis", 250.0).unwrap();
+    click(&mut relaunched, &context, resume);
+    finish_load(&mut relaunched, &context);
+    assert!(relaunched.error.is_none(), "{:?}", relaunched.error);
+    let resumed = relaunched.workspace.as_ref().unwrap();
+    assert!(!resumed.report.is_partial());
+    assert_eq!(resumed.report.instructions.len(), bytes.len());
+    assert_eq!(resumed.instruction_limit, limit);
+    assert!(!auto_saved.exists());
+}
+
+#[test]
+fn increasing_the_analysis_budget_keeps_the_workspace_and_can_be_cancelled() {
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("limited.elf");
+    let saved = temp.path().join("limited.xddis");
+    std::fs::write(&binary, workspace_elf(&[0xe8, 1, 0, 0, 0, 0xc3, 0xc3])).unwrap();
+    let context = Context::default();
+    let task = Load::start(
+        LoadRequest {
+            path: binary,
+            symbols: None,
+            mode: None,
+            expected: None,
+            instruction_limit: 2,
+            checkpoint: None,
+        },
+        None,
+        None,
+        &context,
+    )
+    .unwrap();
+    let mut app = App {
+        loading: Some(PendingLoad {
+            task,
+            resume: None,
+            session: None,
+            reanalyze: false,
+        }),
+        ..App::default()
+    };
+    finish_load(&mut app, &context);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    let limited = Arc::clone(app.workspace.as_ref().unwrap());
+    assert!(limited.report.instruction_limit_reached);
+    app.toggle_tab_pin(0);
+    app.open_function(0x1006);
+    app.select_pane(Pane::Ir);
+    limited
+        .annotations
+        .write()
+        .unwrap()
+        .edit(Target::Function(0x1000), Some("entry_renamed".into()));
+
+    app.resume_analysis(4, &context);
+    app.loading.as_ref().unwrap().task.cancel();
+    finish_load(&mut app, &context);
+    assert!(Arc::ptr_eq(app.workspace.as_ref().unwrap(), &limited));
+    assert!(app.error.is_none());
+
+    app.save_session(&saved, &context);
+    assert!(Session::read(&saved).unwrap().checkpoint.is_some());
+    let context = Context::default();
+    let mut app = App::default();
+    app.load(saved.clone(), &context);
+    finish_load(&mut app, &context);
+    let reopened = app.workspace.as_ref().unwrap();
+    assert!(reopened.checkpoint.is_some());
+    assert!(
+        reopened
+            .warnings
+            .iter()
+            .all(|warning| !warning.contains("checkpoint"))
+    );
+
+    let output = frame(&mut app, &context, Vec::new());
+    let increase = text_center(&output, "Increase Limit", 300.0).unwrap();
+    click(&mut app, &context, increase);
+    finish_load(&mut app, &context);
+    assert!(app.error.is_none(), "{:?}", app.error);
+    let expanded = app.workspace.as_ref().unwrap();
+    assert_eq!(expanded.instruction_limit, 4);
+    assert!(!expanded.report.instruction_limit_reached);
+    assert!(expanded.report.instructions.contains_key(&0x1006));
+    assert_eq!(
+        expanded.function_name(0x1000).as_deref(),
+        Some("entry_renamed")
+    );
+    assert!(app.function_tabs[0].pinned);
+    assert_eq!(app.location.unwrap().function, 0x1006);
+    assert!(matches!(app.pane, Pane::Ir));
+    app.save_session(&saved, &context);
+
+    let context = Context::default();
+    let mut reopened = App::default();
+    reopened.load(saved, &context);
+    finish_load(&mut reopened, &context);
+    let workspace = reopened.workspace.as_ref().unwrap();
+    assert_eq!(workspace.instruction_limit, 4);
+    assert!(!workspace.report.instruction_limit_reached);
+}
+
+#[test]
+fn dragging_tabs_respects_the_pin_boundary_and_restores_both_orders() {
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("tab-order.elf");
+    let saved = temp.path().join("tab-order.xddis");
+    std::fs::write(
+        &binary,
+        workspace_elf(&[
+            0xe8, 11, 0, 0, 0, 0xe8, 8, 0, 0, 0, 0xe8, 5, 0, 0, 0, 0xc3, 0x90, 0xc3, 0x90, 0xc3,
+            0x90, 0xc3,
+        ]),
+    )
+    .unwrap();
+    let context = Context::default();
+    let mut app = App::default();
+    app.load(binary, &context);
+    finish_load(&mut app, &context);
+    for entry in [0x1010, 0x1012, 0x1014] {
+        app.open_function(entry);
+    }
+    app.toggle_tab_pin(0);
+    app.toggle_tab_pin(1);
+    let order = |app: &App| {
+        app.function_tabs
+            .iter()
+            .map(|tab| tab.location.function)
+            .collect::<Vec<_>>()
+    };
+    frame(&mut app, &context, Vec::new());
+    let output = frame(&mut app, &context, Vec::new());
+
+    let regular = text_center(&output, "sub_1012", 300.0).unwrap();
+    let last = function_tab_card(&output, "sub_1014");
+    let output = drag_tab(
+        &mut app,
+        &context,
+        regular,
+        last.right_center() - vec2(5.0, 0.0),
+    );
+    assert_eq!(order(&app), [0x1000, 0x1010, 0x1014, 0x1012]);
+
+    let pinned = text_center(&output, "sub_1010", 300.0).unwrap();
+    let first = function_tab_card(&output, "entry");
+    let output = drag_tab(
+        &mut app,
+        &context,
+        pinned,
+        first.left_center() + vec2(5.0, 0.0),
+    );
+    assert_eq!(order(&app), [0x1010, 0x1000, 0x1014, 0x1012]);
+
+    let regular = text_center(&output, "sub_1012", 300.0).unwrap();
+    let pinned = text_center(&output, "sub_1010", 300.0).unwrap();
+    drag_tab(&mut app, &context, regular, pinned);
+    assert_eq!(order(&app), [0x1010, 0x1000, 0x1014, 0x1012]);
+    assert_eq!(app.location.unwrap().function, 0x1014);
+    app.save_session(&saved, &context);
+
+    let context = Context::default();
+    let mut reopened = App::default();
+    reopened.load(saved, &context);
+    finish_load(&mut reopened, &context);
+    assert!(reopened.error.is_none(), "{:?}", reopened.error);
+    assert_eq!(order(&reopened), order(&app));
+    assert_eq!(
+        reopened
+            .function_tabs
+            .iter()
+            .map(|tab| tab.pinned)
+            .collect::<Vec<_>>(),
+        [true, true, false, false],
+    );
+    assert_eq!(reopened.location, app.location);
+}
+
+fn function_tab_card(output: &FullOutput, name: &str) -> Rect {
+    let label = text_center(output, name, 300.0).unwrap();
+    output
+        .shapes
+        .iter()
+        .find_map(|clipped| match &clipped.shape {
+            Shape::Rect(shape)
+                if [SURFACE, SELECTED, HOVER].contains(&shape.fill)
+                    && shape.rect.contains(label) =>
+            {
+                Some(shape.rect)
+            }
+            _ => None,
+        })
+        .expect("function tab card")
+}
+
+fn drag_tab(app: &mut App, context: &Context, from: Pos2, to: Pos2) -> FullOutput {
+    let pointer = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(app, context, vec![Event::PointerMoved(from)]);
+    frame(app, context, vec![pointer(from, true)]);
+    frame(app, context, vec![Event::PointerMoved(from.lerp(to, 0.5))]);
+    frame(app, context, vec![Event::PointerMoved(to)]);
+    frame(app, context, vec![pointer(to, false)]);
+    frame(app, context, Vec::new())
+}
+
+#[test]
+fn closing_an_inactive_function_tab_uses_its_own_trailing_hit_area() {
+    let image = Image::raw(&[0xe8, 1, 0, 0, 0, 0xc3, 0xc3], Mode::X64, 0x1000).unwrap();
+    let mut app = App {
+        workspace: Some(
+            Workspace::from_image("tabs.bin".into(), image)
+                .unwrap()
+                .into(),
+        ),
+        ..App::default()
+    };
+    app.explorer.reset(app.workspace.as_ref().unwrap());
+    app.open_function(0x1000);
+    app.open_function(0x1006);
+    let context = Context::default();
+    frame(&mut app, &context, Vec::new());
+    let output = frame(&mut app, &context, Vec::new());
+    let card = function_tab_card(&output, "entry");
+    let close = pos2(card.right() - 14.5, card.center().y);
+    click(&mut app, &context, close);
+    assert_eq!(app.function_tabs.len(), 1);
+    assert_eq!(app.function_tabs[0].location.function, 0x1006);
+    assert_eq!(app.location.unwrap().function, 0x1006);
+}
+
+#[test]
+fn pinned_tabs_stay_on_the_left_and_survive_bulk_close_and_workspace_restore() {
+    let temp = tempfile::tempdir().unwrap();
+    let binary = temp.path().join("pins.elf");
+    let saved = temp.path().join("pins.xddis");
+    let bytes = [
+        0xe8, 7, 0, 0, 0, 0xe8, 4, 0, 0, 0, 0xc3, 0xcc, 0x90, 0xc3, 0x31, 0xc0, 0xc3,
+    ];
+    std::fs::write(&binary, workspace_elf(&bytes)).unwrap();
+    let context = Context::default();
+    let mut app = App::default();
+    app.load(binary, &context);
+    finish_load(&mut app, &context);
+    app.open_function(0x100c);
+    app.select_pane(Pane::Ir);
+    app.open_function(0x100e);
+    let first = frame(&mut app, &context, Vec::new());
+    let pinned = text_center(&first, "sub_100c", 300.0).unwrap();
+    let menu = mouse_click(&mut app, &context, pinned, PointerButton::Secondary);
+    let pin = text_center(&menu, "Pin Tab", 300.0).unwrap();
+    let output = click(&mut app, &context, pin);
+    assert!(app.function_tabs[0].pinned);
+    let pinned = text_center(&output, "sub_100c", 300.0).unwrap();
+    let regular = text_center(&output, "entry", 300.0).unwrap();
+    assert!(pinned.x < regular.x);
+    assert_eq!(app.location.unwrap().function, 0x100e);
+    app.save_session(&saved, &context);
+
+    let context = Context::default();
+    let mut reopened = App::default();
+    reopened.load(saved, &context);
+    finish_load(&mut reopened, &context);
+    assert!(reopened.error.is_none(), "{:?}", reopened.error);
+    assert_eq!(reopened.function_tabs.len(), 3);
+    assert!(reopened.function_tabs[0].pinned);
+    assert_eq!(reopened.function_tabs[0].location.function, 0x100c);
+    assert_eq!(reopened.location.unwrap().function, 0x100e);
+    let output = frame(&mut reopened, &context, Vec::new());
+    let regular = text_center(&output, "entry", 300.0).unwrap();
+    let output = mouse_click(&mut reopened, &context, regular, PointerButton::Secondary);
+    let close = text_center(&output, "Close Unpinned Tabs", 300.0).unwrap();
+    click(&mut reopened, &context, close);
+    assert_eq!(reopened.function_tabs.len(), 1);
+    assert_eq!(reopened.location.unwrap().function, 0x100c);
+    assert!(matches!(reopened.pane, Pane::Ir));
+    reopened.toggle_tab_pin(0);
+    reopened.close_unpinned_tabs();
+    assert!(reopened.function_tabs.is_empty());
+    assert!(reopened.location.is_none());
+}
+
 #[test]
 fn named_favorites_and_graph_viewport_survive_reopening_the_workspace() {
     let temp = tempfile::tempdir().unwrap();
@@ -237,8 +1103,17 @@ fn workspace_reopens_tabs_and_panels_in_a_fresh_app_and_relinks_moved_binary() {
     assert!(app.error.is_none(), "{:?}", app.error);
     let mut legacy: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    for field in ["annotations", "favorites", "favorites_width", "graph_views"] {
+    for field in [
+        "annotations",
+        "favorites",
+        "favorites_width",
+        "graph_views",
+        "instruction_limit",
+    ] {
         legacy.as_object_mut().unwrap().remove(field);
+    }
+    for tab in legacy["tabs"].as_array_mut().unwrap() {
+        tab.as_object_mut().unwrap().remove("pinned");
     }
     std::fs::write(&saved, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
@@ -292,41 +1167,58 @@ fn workspace_reopens_tabs_and_panels_in_a_fresh_app_and_relinks_moved_binary() {
 
 fn finish_load(app: &mut App, context: &Context) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while app.loading.is_some() {
+    while app.loading.is_some() || app.recovery_open.is_some() || app.recovery_relink.is_some() {
+        app.poll_recovery(context);
         app.poll_load(context);
         assert!(std::time::Instant::now() < deadline, "analysis timed out");
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
+fn read_recovery(app: &mut App, context: &Context) {
+    app.list_saved_analyses(context);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while app.recovery_read.is_some() {
+        app.poll_recovery(context);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "reading recovery timed out"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(!app.recovery_catalog.entries.is_empty(), "{:?}", app.error);
+}
+
 fn workspace_elf(code: &[u8]) -> Vec<u8> {
     use object::elf::*;
     // A linked ELF64 with one executable section and a section name table.
-    let mut bytes = vec![0; 0x140];
+    let names = b"\0.text\0.shstrtab\0";
+    let names_start = 0x40 + code.len();
+    let section_table = (names_start + names.len()).next_multiple_of(8);
+    let mut bytes = vec![0; section_table + 3 * 64];
     bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
     bytes[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
     bytes[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
     bytes[20..24].copy_from_slice(&1u32.to_le_bytes());
     bytes[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
-    bytes[40..48].copy_from_slice(&0x80u64.to_le_bytes());
+    bytes[40..48].copy_from_slice(&(section_table as u64).to_le_bytes());
     bytes[52..54].copy_from_slice(&64u16.to_le_bytes());
     bytes[58..60].copy_from_slice(&64u16.to_le_bytes());
     bytes[60..62].copy_from_slice(&3u16.to_le_bytes());
     bytes[62..64].copy_from_slice(&2u16.to_le_bytes());
     bytes[0x40..0x40 + code.len()].copy_from_slice(code);
-    let names = b"\0.text\0.shstrtab\0";
-    bytes[0x60..0x60 + names.len()].copy_from_slice(names);
-    let text = &mut bytes[0xc0..0x100];
+    bytes[names_start..names_start + names.len()].copy_from_slice(names);
+    let text = &mut bytes[section_table + 64..section_table + 128];
     text[0..4].copy_from_slice(&1u32.to_le_bytes());
     text[4..8].copy_from_slice(&SHT_PROGBITS.to_le_bytes());
     text[8..16].copy_from_slice(&u64::from(SHF_ALLOC | SHF_EXECINSTR).to_le_bytes());
     text[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
     text[24..32].copy_from_slice(&0x40u64.to_le_bytes());
     text[32..40].copy_from_slice(&(code.len() as u64).to_le_bytes());
-    let strings = &mut bytes[0x100..];
+    let strings = &mut bytes[section_table + 128..];
     strings[0..4].copy_from_slice(&7u32.to_le_bytes());
     strings[4..8].copy_from_slice(&SHT_STRTAB.to_le_bytes());
-    strings[24..32].copy_from_slice(&0x60u64.to_le_bytes());
+    strings[24..32].copy_from_slice(&(names_start as u64).to_le_bytes());
     strings[32..40].copy_from_slice(&(names.len() as u64).to_le_bytes());
     bytes
 }

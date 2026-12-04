@@ -1,23 +1,33 @@
 use super::{
     annotation_dialog::{self, EditDialog},
     annotations::Target,
+    discord::{BinaryContext, Discord, Presence},
     explorer::Explorer,
     favorites::{self, Favorite},
     graph::{self, Graph, GraphViewport},
     listing::{self, AssemblyAction, AssemblySettings, CListing, CodeAction, IrListing},
     load::{Load, ViewLoad, ViewStatus},
-    model::{FunctionView, Location, Workspace},
+    model::{
+        BinaryMismatch, FunctionView, LoadCheckpoint, LoadProgress, LoadRequest, Location,
+        Workspace,
+    },
     palette::{self, Action, Outcome, Palette},
     plugin_panel::{self, PluginPanel},
+    recovery::{
+        RecoveryCatalog, RecoveryEntry, RecoveryIssue, RecoveryJob, RecoveryStore, RecoveryTarget,
+        SavedRecovery,
+    },
     search_panel::SearchPanel,
     session::{self, EditorLayout, EditorPanels, SavedTab, Session},
     theme::*,
     views::{self, Direction, Scope},
     workbench::{self, file_name},
 };
+use anyhow::Context as _;
 use eframe::egui::{
-    self, Align, CentralPanel, Context, FontId, Id, Key, Label, Layout, Modifiers, Rect, RichText,
-    ScrollArea, Sense, SidePanel, TopBottomPanel, Ui, UiBuilder, pos2, vec2,
+    self, Align, CentralPanel, ComboBox, Context, FontId, Id, Key, Label, Layout, Modal, Modifiers,
+    Rect, RichText, ScrollArea, Sense, SidePanel, TextEdit, TopBottomPanel, Ui, UiBuilder,
+    ViewportCommand, pos2, vec2,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,6 +36,7 @@ use std::{
     sync::Arc,
 };
 use xddis::{
+    analysis::{DEFAULT_INSTRUCTION_LIMIT, Phase},
     decompile::{Abi, decompile_with_debug, lift_ir},
     image::{Format, Mode},
 };
@@ -67,13 +78,56 @@ impl Pane {
 struct PendingLoad {
     task: Load,
     resume: Option<(Location, Pane)>,
-    session: Option<Session>,
+    session: Option<SessionOpen>,
+    reanalyze: bool,
+}
+
+struct SessionOpen {
+    session: Session,
+    recovery: Option<SavedRecovery>,
+}
+
+struct RecoveryDeletion {
+    saved: SavedRecovery,
+    display_path: PathBuf,
+    mode: Option<Mode>,
+}
+
+enum RecoveryAction {
+    Resume(SavedRecovery, usize),
+    Locate(SavedRecovery),
+    Delete(RecoveryDeletion),
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum CloseState {
+    #[default]
+    Idle,
+    Waiting,
+    SaveFailed,
+    Ready,
 }
 
 enum WorkspaceDialog {
     Open,
     Save,
     Locate,
+    LocateRecovery(SavedRecovery),
+}
+
+enum TabAction {
+    Open(u64),
+    Close(usize),
+    TogglePin(usize),
+    CloseUnpinned,
+    Favorite(u64),
+    Reorder { address: u64, slot: usize },
+}
+
+#[derive(Clone, Copy)]
+struct TabDrag {
+    address: u64,
+    pinned: bool,
 }
 
 struct GapVisit {
@@ -83,6 +137,7 @@ struct GapVisit {
 
 #[derive(Clone, Copy)]
 struct FunctionTab {
+    pinned: bool,
     location: Location,
     pane: Pane,
     scope: Scope,
@@ -106,9 +161,21 @@ pub struct App {
     workspace: Option<Arc<Workspace>>,
     loading: Option<PendingLoad>,
     workspace_dialog: Option<WorkspaceDialog>,
-    locate_session: Option<Session>,
+    locate_session: Option<SessionOpen>,
+    recovery_store: Option<RecoveryStore>,
+    recovery_read: Option<RecoveryJob<RecoveryCatalog>>,
+    recovery_catalog: RecoveryCatalog,
+    recovery_open: Option<RecoveryJob<SessionOpen>>,
+    recovery_relink: Option<RecoveryJob<RecoveryEntry>>,
+    recovery_query: String,
+    recovery_mode: Option<Mode>,
+    recovery_deletion: Option<RecoveryDeletion>,
+    workspace_recovery: Option<SavedRecovery>,
+    close_state: CloseState,
+    close_save: Option<RecoveryJob<SavedRecovery>>,
     annotation_editor: Option<EditDialog>,
     favorite_editor: Option<favorites::Editor>,
+    discord: Discord,
     favorites: Vec<Favorite>,
     choose_symbols: bool,
     choose_plugin: bool,
@@ -142,31 +209,142 @@ pub struct App {
 impl App {
     pub fn new(creation: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
         install(creation);
-        let mut app = Self::default();
+        let mut app = Self {
+            discord: Discord::start(&creation.egui_ctx),
+            recovery_store: super::settings::data_directory().map(RecoveryStore::new),
+            ..Self::default()
+        };
         if let Some(path) = initial_file {
             app.load(path, &creation.egui_ctx);
+        } else {
+            app.list_saved_analyses(&creation.egui_ctx);
         }
         app
     }
 
     fn load(&mut self, path: PathBuf, context: &Context) {
-        if self.loading.is_some() {
+        if self.loading.is_some()
+            || self.recovery_open.is_some()
+            || self.recovery_relink.is_some()
+            || self.recovery_deletion.is_some()
+        {
             return;
         }
         self.locate_session = None;
         if session::is_workspace(&path) {
-            match Session::read(&path) {
-                Ok(session) if matches!(session.binary.try_exists(), Ok(false)) => {
-                    self.error = None;
-                    self.locate_session = Some(session);
-                    self.workspace_dialog = Some(WorkspaceDialog::Locate);
-                }
-                Ok(session) => self.restore_session(session.binary.clone(), session, context),
-                Err(error) => self.error = Some(format!("{} · {error:#}", path.display())),
-            }
+            self.open_session_file(&path, context);
         } else {
             self.load_image(path, None, None, context);
         }
+    }
+
+    fn open_session_file(&mut self, path: &Path, context: &Context) {
+        match Session::read(path) {
+            Ok(session) => self.open_session(
+                SessionOpen {
+                    session,
+                    recovery: None,
+                },
+                context,
+            ),
+            Err(error) => self.error = Some(format!("{} · {error:#}", path.display())),
+        }
+    }
+
+    fn open_session(&mut self, request: SessionOpen, context: &Context) {
+        let binary = request.session.binary.clone();
+        if let Some(saved) = &request.recovery {
+            if let Some(issue) = RecoveryIssue::check_binary(&binary) {
+                self.recovery_catalog.set_issue(saved, issue);
+                return;
+            }
+            self.restore_session(binary, request, context);
+            return;
+        }
+        if matches!(binary.try_exists(), Ok(false)) {
+            self.error = None;
+            self.locate_session = Some(request);
+            self.workspace_dialog = Some(WorkspaceDialog::Locate);
+        } else {
+            self.restore_session(binary, request, context);
+        }
+    }
+
+    fn list_saved_analyses(&mut self, context: &Context) {
+        let Some(store) = self.recovery_store.clone() else {
+            return;
+        };
+        match RecoveryJob::start(context, move || Ok(store.list())) {
+            Ok(job) => self.recovery_read = Some(job),
+            Err(error) => self.error = Some(format!("Could not list saved analyses. {error:#}")),
+        }
+    }
+
+    fn poll_recovery(&mut self, context: &Context) {
+        if let Some(result) = self.recovery_read.as_ref().and_then(RecoveryJob::poll) {
+            self.recovery_read = None;
+            match result {
+                Ok(catalog) => self.recovery_catalog = catalog,
+                Err(error) => {
+                    self.error = Some(format!("Could not list saved analyses. {error:#}"))
+                }
+            }
+        }
+        if let Some(result) = self.recovery_open.as_ref().and_then(RecoveryJob::poll) {
+            self.recovery_open = None;
+            match result {
+                Ok(request) => self.open_session(request, context),
+                Err(error) => {
+                    self.error = Some(format!("Could not open the saved analysis. {error:#}"));
+                    self.list_saved_analyses(context);
+                }
+            }
+        }
+        if let Some(result) = self.recovery_relink.as_ref().and_then(RecoveryJob::poll) {
+            self.recovery_relink = None;
+            match result {
+                Ok(entry) => self.recovery_catalog.replace(entry),
+                Err(error) => self.error = Some(format!("Could not locate the binary. {error:#}")),
+            }
+        }
+    }
+
+    fn relink_saved_analysis(&mut self, context: &Context, saved: SavedRecovery, binary: PathBuf) {
+        let Some(store) = self.recovery_store.clone() else {
+            return;
+        };
+        match RecoveryJob::start(context, move || store.relink(&saved, &binary)) {
+            Ok(job) => {
+                self.error = None;
+                self.recovery_relink = Some(job);
+            }
+            Err(error) => self.error = Some(format!("Could not locate the binary. {error:#}")),
+        }
+    }
+
+    fn resume_saved_analysis(&mut self, context: &Context, mut saved: SavedRecovery, limit: usize) {
+        match RecoveryJob::start(context, move || {
+            let mut session = saved.read()?;
+            session.instruction_limit = limit;
+            Ok(SessionOpen {
+                session,
+                recovery: Some(saved),
+            })
+        }) {
+            Ok(job) => {
+                self.error = None;
+                self.recovery_open = Some(job);
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not open the saved analysis. {error:#}"))
+            }
+        }
+    }
+
+    fn recovery_target(&self, saved: Option<&SavedRecovery>) -> Option<RecoveryTarget> {
+        self.recovery_store
+            .as_ref()
+            .map(|store| store.target(saved))
     }
 
     fn load_image(
@@ -176,57 +354,132 @@ impl App {
         mode: Option<Mode>,
         context: &Context,
     ) {
-        if self.loading.is_some() {
+        if self.loading.is_some() || self.recovery_open.is_some() || self.recovery_relink.is_some()
+        {
             return;
         }
         self.error = None;
         let resume = symbols
             .as_ref()
             .and(self.location.map(|location| (location, self.pane)));
-        match Load::start(path, symbols, mode, None, context) {
+        let limit = if symbols.is_some() {
+            self.workspace
+                .as_ref()
+                .map_or(DEFAULT_INSTRUCTION_LIMIT, |workspace| {
+                    workspace.instruction_limit
+                })
+        } else {
+            DEFAULT_INSTRUCTION_LIMIT
+        };
+        let session = symbols
+            .is_some()
+            .then(|| self.session_snapshot(context))
+            .flatten();
+        match Load::start(
+            LoadRequest {
+                path,
+                symbols,
+                mode,
+                expected: None,
+                instruction_limit: limit,
+                checkpoint: None,
+            },
+            self.recovery_target(None),
+            session,
+            context,
+        ) {
             Ok(task) => {
                 self.loading = Some(PendingLoad {
                     task,
                     resume,
                     session: None,
+                    reanalyze: false,
                 })
             }
             Err(error) => self.error = Some(error.to_string()),
         }
     }
 
-    fn restore_session(&mut self, binary: PathBuf, session: Session, context: &Context) {
+    fn restore_session(&mut self, binary: PathBuf, request: SessionOpen, context: &Context) {
+        let session = &request.session;
         let symbols = session
             .symbols
             .clone()
             .filter(|path| !matches!(path.try_exists(), Ok(false)));
         self.error = None;
         match Load::start(
-            binary,
-            symbols,
-            Some(session.mode),
-            Some(session.fingerprint),
+            LoadRequest {
+                path: binary,
+                symbols,
+                mode: Some(session.mode),
+                expected: Some(session.fingerprint),
+                instruction_limit: session.instruction_limit,
+                checkpoint: session.checkpoint.clone().map(|checkpoint| {
+                    if request.recovery.is_some() {
+                        LoadCheckpoint::Recover(checkpoint)
+                    } else {
+                        LoadCheckpoint::Restore(checkpoint)
+                    }
+                }),
+            },
+            self.recovery_target(request.recovery.as_ref()),
+            Some(session.clone()),
             context,
         ) {
             Ok(task) => {
                 self.loading = Some(PendingLoad {
                     task,
                     resume: None,
-                    session: Some(session),
+                    session: Some(request),
+                    reanalyze: false,
                 })
             }
             Err(error) => {
-                self.locate_session = Some(session);
+                self.locate_session = Some(request);
                 self.error = Some(error.to_string());
             }
         }
     }
 
-    fn save_session(&mut self, path: &Path, context: &Context) {
-        self.remember_function_tab();
-        let Some(workspace) = &self.workspace else {
+    fn resume_analysis(&mut self, limit: usize, context: &Context) {
+        let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .filter(|workspace| self.loading.is_none() && workspace.report.is_partial())
+        else {
             return;
         };
+        self.error = None;
+        let request = LoadRequest {
+            path: workspace.path.clone(),
+            symbols: workspace.symbol_path.clone(),
+            mode: Some(workspace.mode),
+            expected: Some(workspace.fingerprint),
+            instruction_limit: limit,
+            checkpoint: workspace.checkpoint.clone().map(LoadCheckpoint::Resume),
+        };
+        let session = self.session_snapshot(context);
+        match Load::start(
+            request,
+            self.recovery_target(self.workspace_recovery.as_ref()),
+            session,
+            context,
+        ) {
+            Ok(task) => {
+                self.loading = Some(PendingLoad {
+                    task,
+                    resume: None,
+                    session: None,
+                    reanalyze: true,
+                })
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn session_snapshot(&mut self, context: &Context) -> Option<Session> {
+        self.remember_function_tab();
+        let workspace = self.workspace.as_ref()?;
         let mut session = Session::new(workspace);
         session.active = self.location.map(|location| location.function);
         session.sidebar = self.sidebar;
@@ -240,6 +493,7 @@ impl App {
             .function_tabs
             .iter()
             .map(|tab| SavedTab {
+                pinned: tab.pinned,
                 location: tab.location,
                 pane: tab.pane,
                 scope: tab.scope,
@@ -250,10 +504,96 @@ impl App {
                 ),
             })
             .collect();
-        self.error = session
-            .write(path)
-            .err()
-            .map(|error| format!("{} · {error:#}", path.display()));
+        Some(session)
+    }
+
+    fn save_session(&mut self, path: &Path, context: &Context) {
+        if let Some(session) = self.session_snapshot(context) {
+            self.error = session
+                .write(path)
+                .err()
+                .map(|error| format!("{} · {error:#}", path.display()));
+        }
+    }
+
+    fn autosave_analysis(&mut self, context: &Context) -> anyhow::Result<()> {
+        let mut target = self
+            .recovery_target(self.workspace_recovery.as_ref())
+            .context("No xdDis data directory is available")?;
+        let session = self
+            .session_snapshot(context)
+            .context("No workspace is available to save")?;
+        self.workspace_recovery = Some(target.write(&session)?);
+        Ok(())
+    }
+
+    fn request_close(&mut self, context: &Context) -> bool {
+        match self.close_state {
+            CloseState::Waiting => true,
+            CloseState::SaveFailed => {
+                self.save_before_close(context);
+                true
+            }
+            CloseState::Ready => false,
+            CloseState::Idle => {
+                let Some(load) = self
+                    .loading
+                    .as_ref()
+                    .filter(|load| load.task.can_pause() && !load.task.is_cancelled())
+                else {
+                    return false;
+                };
+                load.task.pause();
+                self.close_state = CloseState::Waiting;
+                true
+            }
+        }
+    }
+
+    fn save_before_close(&mut self, context: &Context) {
+        let job = (|| {
+            let mut target = self
+                .recovery_target(self.workspace_recovery.as_ref())
+                .context("No xdDis data directory is available")?;
+            let session = self
+                .session_snapshot(context)
+                .context("No workspace is available to save")?;
+            RecoveryJob::start(context, move || target.write(&session))
+        })();
+        match job {
+            Ok(job) => {
+                self.close_state = CloseState::Waiting;
+                self.error = None;
+                self.close_save = Some(job);
+            }
+            Err(error) => self.close_save_failed(error),
+        }
+    }
+
+    fn close_save_failed(&mut self, error: anyhow::Error) {
+        self.close_state = CloseState::SaveFailed;
+        self.error = Some(format!("Could not save the analysis. {error:#}"));
+    }
+
+    fn finish_close(&mut self, context: &Context) {
+        self.close_state = CloseState::Ready;
+        context.send_viewport_cmd(ViewportCommand::Close);
+    }
+
+    fn poll_close_save(&mut self, context: &Context) {
+        if let Some(result) = self.close_save.as_ref().and_then(RecoveryJob::poll) {
+            self.close_save = None;
+            match result {
+                Ok(saved) => self.workspace_recovery = Some(saved),
+                Err(error) => self.close_save_failed(error),
+            }
+        }
+        if self.close_state == CloseState::Waiting
+            && self.loading.is_none()
+            && self.close_save.is_none()
+        {
+            self.finish_close(context);
+        }
     }
 
     fn apply_session(&mut self, session: Session, context: &Context, initial: Option<u64>) {
@@ -307,6 +647,7 @@ impl App {
                 EditorPanels::new(self.workspace_revision, location.function),
             );
             self.function_tabs.push(FunctionTab {
+                pinned: tab.pinned,
                 location,
                 pane: tab.pane,
                 scope: tab.scope,
@@ -315,6 +656,7 @@ impl App {
                 reveal_pseudocode: Some(location.address),
             });
         }
+        self.function_tabs.sort_by_key(|tab| !tab.pinned);
         let active = session
             .active
             .and_then(|entry| {
@@ -339,10 +681,34 @@ impl App {
             return;
         };
         let load = self.loading.take().unwrap();
+        let checkpoint = load.task.take_recovery();
+        if load.task.is_cancelled() {
+            if load
+                .session
+                .as_ref()
+                .is_some_and(|request| request.recovery.is_some())
+            {
+                if self.workspace.is_none() {
+                    self.list_saved_analyses(context);
+                }
+            } else if let Some(checkpoint) = checkpoint {
+                if load.reanalyze && self.workspace_recovery.is_some() {
+                    self.workspace_recovery = Some(checkpoint);
+                } else if let Err(error) = checkpoint.clear() {
+                    self.error = Some(format!("Could not clear the cancelled analysis. {error}"));
+                }
+            }
+            return;
+        }
         match result {
             Ok(workspace) => {
                 let initial = workspace.initial_function();
-                let resume = load.resume.filter(|(location, _)| {
+                let requested = if load.reanalyze {
+                    self.location.map(|location| (location, self.pane))
+                } else {
+                    load.resume
+                };
+                let resume = requested.filter(|(location, _)| {
                     workspace.report.functions.contains_key(&location.function)
                 });
                 self.explorer.reset(&workspace);
@@ -352,7 +718,7 @@ impl App {
                 self.favorite_editor = None;
                 let previous = self.workspace.as_ref().filter(|previous| {
                     load.session.is_none()
-                        && workspace.symbol_path.is_some()
+                        && (load.reanalyze || workspace.symbol_path.is_some())
                         && previous.fingerprint == workspace.fingerprint
                         && previous.mode == workspace.mode
                 });
@@ -370,7 +736,7 @@ impl App {
                 }
                 self.workspace = Some(Arc::new(workspace));
                 self.locate_session = None;
-                if resume.is_some() {
+                if resume.is_some() || load.reanalyze {
                     self.remember_function_tab();
                     let workspace = self.workspace.as_ref().unwrap();
                     self.function_tabs.retain_mut(|tab| {
@@ -403,11 +769,31 @@ impl App {
                 self.pane = resume.map_or(Pane::Assembly, |(_, pane)| pane);
                 self.scope = Scope::Function;
                 self.direction = Direction::Outgoing;
-                self.back.clear();
-                self.forward.clear();
-                if let Some(session) = load.session {
+                if load.reanalyze {
+                    let workspace = self.workspace.as_ref().unwrap();
+                    let valid = |location: &Location| {
+                        workspace.report.functions.contains_key(&location.function)
+                            && (location.address == location.function
+                                || workspace
+                                    .report
+                                    .instructions
+                                    .contains_key(&location.address))
+                    };
+                    self.back.retain(valid);
+                    self.forward.retain(valid);
+                } else {
+                    self.back.clear();
+                    self.forward.clear();
+                }
+                let mut recovery = if load.reanalyze {
+                    self.workspace_recovery.take()
+                } else {
+                    None
+                };
+                if let Some(request) = load.session {
+                    recovery = request.recovery;
                     self.show_plugins = false;
-                    self.apply_session(session, context, initial);
+                    self.apply_session(request.session, context, initial);
                 } else if let Some((location, _)) = resume {
                     let address = if self
                         .workspace
@@ -425,15 +811,62 @@ impl App {
                         address,
                         ..location
                     });
-                } else if let Some(address) = initial {
+                } else if let Some(address) =
+                    initial.filter(|_| !load.reanalyze || requested.is_some())
+                {
                     self.set_location(Location {
                         function: address,
                         address,
                     });
                 }
+                self.recovery_read = None;
+                self.recovery_catalog = RecoveryCatalog::default();
+                self.workspace_recovery = checkpoint.or(recovery);
+                let workspace = self.workspace.as_ref().unwrap();
+                if self.close_state == CloseState::Waiting && workspace.checkpoint.is_some() {
+                    self.save_before_close(context);
+                } else if workspace.checkpoint.is_some() {
+                    if load.task.can_pause()
+                        && (self.recovery_store.is_some() || load.task.is_pausing())
+                    {
+                        if let Err(error) = self.autosave_analysis(context) {
+                            self.error = Some(format!("Could not save the analysis. {error:#}"));
+                        }
+                    }
+                } else if let Some(recovery) = self.workspace_recovery.take() {
+                    if let Err(error) = recovery.clear() {
+                        self.error = Some(format!(
+                            "Could not clear the analysis recovery file. {error}"
+                        ));
+                    }
+                }
             }
             Err(error) => {
-                self.locate_session = load.session;
+                if self.close_state == CloseState::Waiting {
+                    self.close_state = CloseState::Idle;
+                }
+                if self.workspace.is_none() && checkpoint.is_some() {
+                    self.list_saved_analyses(context);
+                }
+                if load.reanalyze && checkpoint.is_some() {
+                    self.workspace_recovery = checkpoint;
+                }
+                if let Some(request) = load.session {
+                    if let Some(saved) = &request.recovery {
+                        let issue = if error.is::<BinaryMismatch>() {
+                            Some(RecoveryIssue::ChangedBinary)
+                        } else if error.is::<xddis::analysis::InvalidCheckpoint>() {
+                            Some(RecoveryIssue::InvalidBackup(format!("{error:#}")))
+                        } else {
+                            RecoveryIssue::check_binary(&request.session.binary)
+                        };
+                        if let Some(issue) = issue {
+                            self.recovery_catalog.set_issue(saved, issue);
+                        }
+                    } else {
+                        self.locate_session = Some(request);
+                    }
+                }
                 self.error = Some(format!("{} · {error:#}", load.task.name));
             }
         }
@@ -526,6 +959,7 @@ impl App {
             return;
         };
         *tab = FunctionTab {
+            pinned: tab.pinned,
             location,
             pane: self.pane,
             scope: self.scope,
@@ -555,6 +989,7 @@ impl App {
             .copied()
             .unwrap_or_else(|| {
                 let tab = FunctionTab {
+                    pinned: false,
                     location,
                     pane: self.pane,
                     scope: Scope::Function,
@@ -605,14 +1040,66 @@ impl App {
             if let Some(neighbor) = neighbor {
                 self.switch_function(self.function_tabs[neighbor].location);
             } else {
-                self.function = None;
-                self.location = None;
-                self.reveal_instruction = None;
-                self.reveal_pseudocode = None;
-                self.pane = Pane::Assembly;
+                self.clear_active_function();
             }
         }
         self.function_tabs.remove(index);
+    }
+
+    fn clear_active_function(&mut self) {
+        self.function = None;
+        self.location = None;
+        self.reveal_instruction = None;
+        self.reveal_pseudocode = None;
+        self.pane = Pane::Assembly;
+    }
+
+    fn toggle_tab_pin(&mut self, index: usize) {
+        let mut tab = self.function_tabs.remove(index);
+        tab.pinned = !tab.pinned;
+        let boundary = self.function_tabs.partition_point(|tab| tab.pinned);
+        self.function_tabs.insert(boundary, tab);
+        self.reveal_tab = true;
+    }
+
+    fn reorder_function_tab(&mut self, address: u64, slot: usize) {
+        let Some(index) = self
+            .function_tabs
+            .iter()
+            .position(|tab| tab.location.function == address)
+        else {
+            return;
+        };
+        let boundary = self.function_tabs.partition_point(|tab| tab.pinned);
+        let allowed = if self.function_tabs[index].pinned {
+            0..=boundary
+        } else {
+            boundary..=self.function_tabs.len()
+        };
+        if allowed.contains(&slot) {
+            let destination = slot - usize::from(index < slot);
+            if destination != index {
+                let tab = self.function_tabs.remove(index);
+                self.function_tabs.insert(destination, tab);
+            }
+        }
+    }
+
+    fn close_unpinned_tabs(&mut self) {
+        let active = self.location.map(|location| location.function);
+        self.function_tabs.retain(|tab| tab.pinned);
+        if self
+            .function_tabs
+            .iter()
+            .any(|tab| Some(tab.location.function) == active)
+        {
+            return;
+        }
+        if let Some(tab) = self.function_tabs.last() {
+            self.switch_function(tab.location);
+        } else {
+            self.clear_active_function();
+        }
     }
 
     fn function_tab_shortcuts(&mut self, context: &Context) {
@@ -797,17 +1284,16 @@ impl App {
                         ui.label(RichText::new("xdDis").size(15.0).strong());
                         ui.add_space(8.0);
                         ui.menu_button("File", |ui| {
+                            let idle = self.loading.is_none()
+                                && self.recovery_open.is_none()
+                                && self.recovery_relink.is_none();
                             if ui
-                                .add_enabled(
-                                    self.loading.is_none(),
-                                    egui::Button::new("Open Binary…"),
-                                )
+                                .add_enabled(idle, egui::Button::new("Open Binary…"))
                                 .clicked()
                             {
                                 open = true;
                                 ui.close_menu();
                             }
-                            let idle = self.loading.is_none();
                             for (label, dialog, enabled) in [
                                 ("Open Workspace…", WorkspaceDialog::Open, idle),
                                 (
@@ -882,11 +1368,25 @@ impl App {
                                 self.toggle_favorites();
                                 ui.close_menu();
                             }
+                            if ui.button("Discord Rich Presence…").clicked() {
+                                self.discord.open_settings();
+                                ui.close_menu();
+                            }
                             if ui.button("Plugins").clicked() {
                                 self.show_plugins = true;
                                 ui.close_menu();
                             }
                             ui.separator();
+                            if ui
+                                .add_enabled(
+                                    self.function_tabs.iter().any(|tab| !tab.pinned),
+                                    egui::Button::new("Close Unpinned Tabs"),
+                                )
+                                .clicked()
+                            {
+                                self.close_unpinned_tabs();
+                                ui.close_menu();
+                            }
                             for pane in Pane::ALL {
                                 if ui
                                     .add_enabled(
@@ -945,7 +1445,9 @@ impl App {
                 );
                 let controls =
                     Rect::from_min_max(pos2(bar.right() - controls_width, bar.top()), bar.max);
-                workbench::window_buttons(ui, controls);
+                if workbench::window_buttons(ui, controls) && !self.request_close(context) {
+                    context.send_viewport_cmd(ViewportCommand::Close);
+                }
             });
         if let Some((path, mode)) = change_architecture {
             self.load_image(path, None, Some(mode), context);
@@ -1036,7 +1538,103 @@ impl App {
         open
     }
 
-    fn status(&self, context: &Context) {
+    fn analysis_progress(&self, context: &Context) {
+        let Some(load) = &self.loading else {
+            return;
+        };
+        TopBottomPanel::top("analysis-progress")
+            .frame(panel(HEADER, 12, 4))
+            .show(context, |ui| {
+                let cancelled = load.task.is_cancelled();
+                let pausing = load.task.is_pausing();
+                let progress = load.task.progress();
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    if cancelled {
+                        ui.label(muted("Cancelling analysis…"));
+                    } else if pausing {
+                        ui.label(muted("Pausing analysis…"));
+                    } else {
+                        match progress {
+                            LoadProgress::ReadingBinary => {
+                                ui.label(muted("Reading binary…"));
+                            }
+                            LoadProgress::LoadingSymbols => {
+                                ui.label(muted("Loading symbols…"));
+                            }
+                            LoadProgress::Indexing => {
+                                ui.label(muted("Indexing the workspace…"));
+                            }
+                            LoadProgress::Analyzing(progress) => {
+                                let phase = match progress.phase {
+                                    Phase::Decoding => "Decoding instructions",
+                                    Phase::BuildingBlocks => "Building basic blocks",
+                                    Phase::RecoveringJumpTables => "Resolving jump tables",
+                                    Phase::Finalizing => "Finalizing references",
+                                };
+                                ui.label(muted(format!("{phase} · {} decoded", progress.decoded)));
+                                if progress.phase == Phase::Decoding {
+                                    ui.add(
+                                        egui::ProgressBar::new(
+                                            progress.attempts as f32 / progress.limit as f32,
+                                        )
+                                        .desired_width(130.0)
+                                        .text(format!(
+                                            "{} / {}",
+                                            progress.attempts, progress.limit
+                                        )),
+                                    )
+                                    .on_hover_text(
+                                        "Decode attempts used out of the analysis budget.",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    match load.task.recovery_status() {
+                        Ok(true) => {
+                            ui.label(muted("Recovery point saved")).on_hover_text(
+                                "Resume Saved Analysis restores this point after reopening xdDis.",
+                            );
+                        }
+                        Err(error) => {
+                            ui.label(RichText::new("Recovery save failed").color(AMBER))
+                                .on_hover_text(error);
+                        }
+                        Ok(false) => {}
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!cancelled, egui::Button::new("Cancel Analysis"))
+                            .clicked()
+                        {
+                            load.task.cancel();
+                        }
+                        let can_pause = load.task.can_pause()
+                            && !cancelled
+                            && !pausing
+                            && !matches!(
+                                progress,
+                                LoadProgress::Indexing
+                                    | LoadProgress::Analyzing(xddis::analysis::Progress {
+                                        phase: Phase::Finalizing,
+                                        ..
+                                    })
+                            );
+                        if load.task.can_pause()
+                            && ui
+                                .add_enabled(can_pause, egui::Button::new("Pause Analysis"))
+                                .clicked()
+                        {
+                            load.task.pause();
+                        }
+                    });
+                });
+            });
+    }
+
+    fn status(&mut self, context: &Context) {
+        let mut resume_limit = None;
         TopBottomPanel::bottom("status")
             .frame(panel(HEADER, 12, 3))
             .show(context, |ui| {
@@ -1055,12 +1653,7 @@ impl App {
                             .size(12.0),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let format = match workspace.format {
-                                Format::Pe => "PE",
-                                Format::Elf => "ELF",
-                                Format::MachO => "Mach-O",
-                                Format::Raw => "Raw",
-                            };
+                            let format = format_label(workspace.format);
                             let mode = workspace.mode.label();
                             ui.label(mono(format!("{format}  /  {mode}"), MUTED).size(12.0));
                             ui.separator();
@@ -1068,9 +1661,23 @@ impl App {
                                 ui.label(mono(symbols.format.to_string(), ACCENT).size(12.0))
                                     .on_hover_text(symbols.path.display().to_string());
                             }
-                            if report.instruction_limit_reached {
+                            if report.paused {
+                                ui.label(RichText::new("Analysis paused").color(AMBER).size(12.0))
+                                    .on_hover_text("Save the workspace to keep this point for the next launch.");
+                                if ui.add_enabled(self.loading.is_none(), egui::Button::new("Resume Analysis").small()).clicked() {
+                                    resume_limit = Some(workspace.instruction_limit);
+                                }
+                            } else if report.instruction_limit_reached {
                                 ui.label(RichText::new("Partial analysis").color(AMBER).size(12.0))
-                                    .on_hover_text("The analysis reached its instruction limit.");
+                                    .on_hover_text(format!("Analysis used its budget of {} decode attempts.", workspace.instruction_limit));
+                                if let Some(next) = workspace.instruction_limit.checked_mul(2) {
+                                    if ui.add_enabled(self.loading.is_none(), egui::Button::new("Increase Limit").small())
+                                        .on_hover_text(format!("Continue analysis with a budget of {next} decode attempts."))
+                                        .clicked()
+                                    {
+                                        resume_limit = Some(next);
+                                    }
+                                }
                             }
                             if !workspace.warnings.is_empty() {
                                 ui.label(
@@ -1103,6 +1710,9 @@ impl App {
                     }
                 });
             });
+        if let Some(limit) = resume_limit {
+            self.resume_analysis(limit, context);
+        }
     }
 
     fn workspace(&mut self, ui: &mut Ui) -> bool {
@@ -1121,7 +1731,15 @@ impl App {
             return false;
         }
         if self.workspace.is_none() {
-            return match workbench::welcome(ui, self.loading.is_some()) {
+            if self.loading.is_none() {
+                self.saved_analyses(ui);
+            }
+            return match workbench::welcome(
+                ui,
+                self.loading.is_some()
+                    || self.recovery_open.is_some()
+                    || self.recovery_relink.is_some(),
+            ) {
                 workbench::WelcomeAction::None => false,
                 workbench::WelcomeAction::Open => true,
                 workbench::WelcomeAction::Plugins => {
@@ -1157,65 +1775,361 @@ impl App {
             .inner
     }
 
-    fn function_tab_bar(&mut self, ui: &mut Ui) {
-        let workspace = self.workspace.as_ref().unwrap();
-        let selected = self.location.map(|location| location.function);
-        let reveal = std::mem::take(&mut self.reveal_tab);
-        let mut open = None;
-        let mut close = None;
-        let mut favorite = None;
-        ScrollArea::horizontal()
-            .id_salt(("function-tabs", self.workspace_revision))
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for (index, tab) in self.function_tabs.iter().enumerate() {
-                        let address = tab.location.function;
-                        let name = workspace.function_name(address).unwrap();
-                        let active = selected == Some(address);
-                        ui.push_id(address, |ui| {
-                            let text = RichText::new(name.as_ref()).color(if active {
-                                TEXT
-                            } else {
-                                MUTED
-                            });
-                            let width = ui
-                                .painter()
-                                .layout_no_wrap(name.to_string(), FontId::proportional(14.0), TEXT)
-                                .size()
-                                .x;
-                            let response = ui
-                                .add_sized(
-                                    vec2((width + 20.0).clamp(64.0, 192.0), 25.0),
-                                    egui::Button::new(text).selected(active).truncate(),
-                                )
-                                .on_hover_text(format!("{name}\n{address:#x}"));
-                            if response.clicked() {
-                                open = Some(address);
-                            }
-                            response.context_menu(|ui| {
-                                if ui.button("Add Function Favorite…").clicked() {
-                                    favorite = Some(address);
-                                    ui.close_menu();
-                                }
-                            });
-                            let close_button = icon_button(ui, Icon::Close, "Close Function Tab");
-                            if close_button.clicked() || response.middle_clicked() {
-                                close = Some(index);
-                            }
-                            if active && reveal {
-                                close_button.scroll_to_me(Some(Align::Center));
-                            }
-                        });
-                    }
+    fn saved_analyses(&mut self, ui: &mut Ui) {
+        let opening = self.recovery_open.is_some();
+        let relinking = self.recovery_relink.is_some();
+        let busy = self.recovery_read.is_some() || opening || relinking;
+        if busy {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(muted(if relinking {
+                    "Checking selected binary…"
+                } else if opening {
+                    "Opening saved analysis…"
+                } else {
+                    "Reading saved analyses…"
+                }));
+            });
+        }
+        let catalog = &self.recovery_catalog;
+        if catalog.entries.is_empty() && catalog.errors.is_empty() {
+            return;
+        }
+        let mut action = None;
+        let mut dismiss = false;
+        ui.add_space(12.0);
+        let list_height = (ui.available_height() * 0.55).clamp(110.0, 360.0);
+        panel(SURFACE, 12, 8).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Saved analyses").strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    dismiss = ui
+                        .add_enabled(!opening && !relinking, egui::Button::new("Not Now"))
+                        .clicked();
                 });
             });
-        if let Some(index) = close {
-            self.close_function_tab(index);
-        } else if let Some(address) = favorite {
-            self.add_function_favorite(address);
-        } else if let Some(address) = open {
-            self.open_function(address);
+            if !catalog.errors.is_empty() {
+                ui.label(RichText::new("Some recovery files could not be read").color(AMBER))
+                    .on_hover_text(catalog.errors.join("\n"));
+            }
+            if catalog.entries.is_empty() {
+                return;
+            }
+            let architectures: BTreeMap<_, _> = catalog
+                .entries
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .preview
+                        .as_ref()
+                        .map(|preview| (preview.mode.label(), preview.mode))
+                })
+                .collect();
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.recovery_query)
+                        .hint_text("Search by binary name")
+                        .desired_width(225.0),
+                );
+                ComboBox::from_id_salt("saved-analysis-architecture")
+                    .width(150.0)
+                    .selected_text(self.recovery_mode.map_or("All architectures", Mode::label))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.recovery_mode, None, "All architectures");
+                        for (label, mode) in architectures {
+                            ui.selectable_value(&mut self.recovery_mode, Some(mode), label);
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        !self.recovery_query.is_empty() || self.recovery_mode.is_some(),
+                        egui::Button::new("Clear Filters"),
+                    )
+                    .clicked()
+                {
+                    self.recovery_query.clear();
+                    self.recovery_mode = None;
+                }
+            });
+            let query = self.recovery_query.trim().to_lowercase();
+            let mut matching = catalog
+                .entries
+                .iter()
+                .filter(|entry| {
+                    self.recovery_mode.is_none_or(|mode| {
+                        entry
+                            .preview
+                            .as_ref()
+                            .is_some_and(|preview| preview.mode == mode)
+                    }) && (query.is_empty()
+                        || file_name(entry.display_path())
+                            .to_lowercase()
+                            .contains(&query))
+                })
+                .peekable();
+            if matching.peek().is_none() {
+                ui.label(muted("No saved analyses match your filters."));
+                return;
+            }
+            ScrollArea::vertical()
+                .id_salt("saved-analyses")
+                .max_height(list_height)
+                .show(ui, |ui| {
+                    for entry in matching {
+                        ui.separator();
+                        let row = ui.push_id(entry.saved.path(), |ui| {
+                            Self::saved_analysis_row(ui, entry, busy)
+                        });
+                        if row.inner.is_some() {
+                            action = row.inner;
+                        }
+                    }
+                });
+        });
+        match action {
+            Some(RecoveryAction::Resume(saved, limit)) => {
+                self.resume_saved_analysis(ui.ctx(), saved, limit)
+            }
+            Some(RecoveryAction::Locate(saved)) => {
+                self.workspace_dialog = Some(WorkspaceDialog::LocateRecovery(saved))
+            }
+            Some(RecoveryAction::Delete(deletion)) => self.recovery_deletion = Some(deletion),
+            None if dismiss => {
+                self.recovery_read = None;
+                self.recovery_catalog = RecoveryCatalog::default();
+            }
+            None => {}
+        }
+    }
+
+    fn saved_analysis_row(
+        ui: &mut Ui,
+        entry: &RecoveryEntry,
+        busy: bool,
+    ) -> Option<RecoveryAction> {
+        let path = entry.display_path();
+        let mode = entry.preview.as_ref().map(|preview| preview.mode);
+        ui.add(Label::new(RichText::new(file_name(path)).strong()).truncate())
+            .on_hover_text(path.display().to_string());
+        ui.label(muted(recovery_date(&entry.saved, mode)));
+        if let Some(issue) = &entry.issue {
+            let (label, detail) = issue.message();
+            let color = if issue.can_locate() { AMBER } else { REJECT };
+            ui.label(RichText::new(label).color(color))
+                .on_hover_text(detail);
+        }
+        let progress = entry
+            .preview
+            .as_ref()
+            .and_then(|preview| {
+                preview.checkpoint.as_ref().map(|checkpoint| {
+                    (
+                        checkpoint.attempts,
+                        checkpoint.instructions,
+                        preview.instruction_limit,
+                    )
+                })
+            })
+            .filter(|_| entry.issue.as_ref().is_none_or(RecoveryIssue::can_locate));
+        if let Some((attempts, decoded, limit)) = progress {
+            ui.label(muted(format!(
+                "{decoded} instructions decoded · {attempts} / {limit} decode attempts"
+            )));
+            ui.add(
+                egui::ProgressBar::new(attempts as f32 / limit as f32)
+                    .desired_width(250.0)
+                    .show_percentage(),
+            )
+            .on_hover_text("Saved progress against the decode budget.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            if let Some(issue) = &entry.issue {
+                if issue.can_locate()
+                    && ui
+                        .add_enabled(!busy, egui::Button::new("Locate Binary…"))
+                        .clicked()
+                {
+                    return Some(RecoveryAction::Locate(entry.saved.clone()));
+                }
+            } else if let Some((attempts, _, limit)) = progress {
+                if ui
+                    .add_enabled_ui(!busy && attempts < limit, |ui| {
+                        button(ui, "Resume Saved Analysis", Icon::Play, true).clicked()
+                    })
+                    .inner
+                {
+                    return Some(RecoveryAction::Resume(entry.saved.clone(), limit));
+                }
+                if let Some(higher) = limit.checked_mul(2).filter(|higher| *higher > attempts) {
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Resume with Higher Limit"))
+                        .clicked()
+                    {
+                        return Some(RecoveryAction::Resume(entry.saved.clone(), higher));
+                    }
+                }
+            }
+            ui.add_enabled(!busy, egui::Button::new("Delete Backup…"))
+                .clicked()
+                .then(|| {
+                    RecoveryAction::Delete(RecoveryDeletion {
+                        saved: entry.saved.clone(),
+                        display_path: path.to_path_buf(),
+                        mode,
+                    })
+                })
+        })
+        .inner
+    }
+
+    fn recovery_deletion_dialog(&mut self, context: &Context) {
+        let Some(deletion) = &self.recovery_deletion else {
+            return;
+        };
+        let result = Modal::new(Id::new("delete-recovery")).show(context, |ui| {
+            ui.set_width(360.0);
+            ui.heading("Delete saved analysis?");
+            ui.add(
+                Label::new(RichText::new(file_name(&deletion.display_path)).strong()).truncate(),
+            )
+            .on_hover_text(deletion.display_path.display().to_string());
+            ui.label(muted(recovery_date(&deletion.saved, deletion.mode)));
+            ui.label("This permanently removes the selected recovery point.");
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let delete = ui
+                    .button(RichText::new("Delete Backup").color(REJECT))
+                    .clicked();
+                let cancel = ui.button("Cancel").clicked();
+                (delete, cancel)
+            })
+            .inner
+        });
+        if result.inner.0 {
+            let saved = self.recovery_deletion.take().unwrap().saved;
+            let path = saved.path().to_path_buf();
+            match saved.delete() {
+                Ok(()) => {
+                    self.error = None;
+                    self.recovery_catalog
+                        .entries
+                        .retain(|entry| entry.saved.path() != path);
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not delete the saved analysis. {error:#}"));
+                    self.list_saved_analyses(context);
+                }
+            }
+        } else if result.inner.1 || result.should_close() {
+            self.recovery_deletion = None;
+        }
+    }
+
+    fn function_tab_bar(&mut self, ui: &mut Ui) {
+        let selected = self.location.map(|location| location.function);
+        let reveal = std::mem::take(&mut self.reveal_tab);
+        let boundary = self.function_tabs.partition_point(|tab| tab.pinned);
+        let count = self.function_tabs.len();
+        let mut action = None;
+        ui.horizontal(|ui| {
+            if boundary > 0 {
+                let width = if boundary < count {
+                    ui.available_width() * 0.5
+                } else {
+                    ui.available_width()
+                };
+                ScrollArea::horizontal()
+                    .id_salt(("pinned-function-tabs", self.workspace_revision))
+                    .drag_to_scroll(false)
+                    .max_width(width)
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                        self.tab_group(ui, 0..boundary, selected, reveal, &mut action)
+                    });
+                if boundary < count {
+                    ui.separator();
+                }
+            }
+            if boundary < count {
+                ScrollArea::horizontal()
+                    .id_salt(("function-tabs", self.workspace_revision))
+                    .drag_to_scroll(false)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        self.tab_group(ui, boundary..count, selected, reveal, &mut action)
+                    });
+            }
+        });
+        match action {
+            Some(TabAction::Open(address)) => self.open_function(address),
+            Some(TabAction::Close(index)) => self.close_function_tab(index),
+            Some(TabAction::TogglePin(index)) => self.toggle_tab_pin(index),
+            Some(TabAction::CloseUnpinned) => self.close_unpinned_tabs(),
+            Some(TabAction::Favorite(address)) => self.add_function_favorite(address),
+            Some(TabAction::Reorder { address, slot }) => self.reorder_function_tab(address, slot),
+            None => {}
+        }
+    }
+
+    fn tab_group(
+        &self,
+        ui: &mut Ui,
+        indices: std::ops::Range<usize>,
+        selected: Option<u64>,
+        reveal: bool,
+        action: &mut Option<TabAction>,
+    ) {
+        let workspace = self.workspace.as_ref().unwrap();
+        let has_unpinned = self.function_tabs.last().is_some_and(|tab| !tab.pinned);
+        let row = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let mut cards = Vec::with_capacity(indices.len());
+            for index in indices.clone() {
+                let tab = &self.function_tabs[index];
+                let address = tab.location.function;
+                let name = workspace.function_name(address).unwrap();
+                let active = selected == Some(address);
+                ui.push_id(address, |ui| {
+                    let (response, close, card) =
+                        function_tab(ui, &name, address, tab.pinned, active, reveal);
+                    cards.push(card);
+                    if response.clicked() {
+                        *action = Some(TabAction::Open(address));
+                    }
+                    response.context_menu(|ui| {
+                        if ui
+                            .button(if tab.pinned { "Unpin Tab" } else { "Pin Tab" })
+                            .clicked()
+                        {
+                            *action = Some(TabAction::TogglePin(index));
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(has_unpinned, egui::Button::new("Close Unpinned Tabs"))
+                            .clicked()
+                        {
+                            *action = Some(TabAction::CloseUnpinned);
+                            ui.close_menu();
+                        }
+                        if ui.button("Close Tab").clicked() {
+                            *action = Some(TabAction::Close(index));
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui.button("Add Function Favorite…").clicked() {
+                            *action = Some(TabAction::Favorite(address));
+                            ui.close_menu();
+                        }
+                    });
+                    if close || response.middle_clicked() {
+                        *action = Some(TabAction::Close(index));
+                    }
+                });
+            }
+            cards
+        });
+        if let Some(first) = self.function_tabs.get(indices.start) {
+            tab_drop_target(ui, &row.inner, indices.start, first.pinned, action);
         }
     }
 
@@ -1502,9 +2416,21 @@ impl App {
 
 impl App {
     fn render(&mut self, context: &Context) -> bool {
+        if context.input(|input| input.viewport().close_requested()) && self.request_close(context)
+        {
+            context.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
         self.poll_load(context);
-        if context
-            .input_mut(|input| input.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::X))
+        self.poll_close_save(context);
+        self.poll_recovery(context);
+        if self.close_state != CloseState::Idle {
+            self.closing_view(context);
+            return false;
+        }
+        if self.recovery_deletion.is_none()
+            && context.input_mut(|input| {
+                input.consume_key(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::X)
+            })
         {
             self.show_plugins = !self.show_plugins;
         }
@@ -1520,7 +2446,10 @@ impl App {
                     input.consume_key(Modifiers::COMMAND, Key::P),
                 )
             });
-        let editing = self.annotation_editor.is_some() || self.favorite_editor.is_some();
+        let editing = self.annotation_editor.is_some()
+            || self.favorite_editor.is_some()
+            || self.recovery_deletion.is_some()
+            || self.discord.editing();
         if !editing && (command_palette || go_to_function) {
             self.palette = Some(Palette::new(if command_palette {
                 palette::Mode::Commands
@@ -1531,14 +2460,16 @@ impl App {
         if !editing && self.palette.is_none() && !self.show_plugins {
             self.function_tab_shortcuts(context);
         }
-        if binary_search {
-            self.show_search();
-        } else if filter {
-            self.sidebar = Sidebar::Explorer;
-            self.explorer.focus_filter();
-        }
-        if previous || next {
-            self.history(previous);
+        if self.recovery_deletion.is_none() {
+            if binary_search {
+                self.show_search();
+            } else if filter {
+                self.sidebar = Sidebar::Explorer;
+                self.explorer.focus_filter();
+            }
+            if previous || next {
+                self.history(previous);
+            }
         }
         if let Some(path) = context.input(|input| {
             input
@@ -1551,6 +2482,10 @@ impl App {
         }
 
         let mut open = self.toolbar(context) || shortcut;
+        if self.close_state != CloseState::Idle {
+            self.closing_view(context);
+            return false;
+        }
         if let Some(error) = &self.error {
             let dismissed = TopBottomPanel::top("error")
                 .frame(panel(SURFACE, 18, 8))
@@ -1567,6 +2502,7 @@ impl App {
                 self.error = None;
             }
         }
+        self.analysis_progress(context);
         self.status(context);
         open |= self.activity_bar(context);
         match self.sidebar {
@@ -1615,7 +2551,13 @@ impl App {
             .show(context, |ui| self.workspace(ui))
             .inner;
         open |= clicked;
-        if let (Some(editor), Some(workspace)) = (&mut self.annotation_editor, &self.workspace) {
+        if self.recovery_deletion.is_some() {
+            self.recovery_deletion_dialog(context);
+        } else if self.discord.editing() {
+            self.discord.show(context);
+        } else if let (Some(editor), Some(workspace)) =
+            (&mut self.annotation_editor, &self.workspace)
+        {
             match editor.show(context, workspace) {
                 annotation_dialog::Result::Pending => {}
                 annotation_dialog::Result::Cancel => self.annotation_editor = None,
@@ -1675,12 +2617,95 @@ impl App {
             workbench::resize(context);
         }
         open && self.loading.is_none()
+            && self.recovery_open.is_none()
+            && self.recovery_relink.is_none()
+            && self.recovery_deletion.is_none()
+    }
+
+    fn closing_view(&mut self, context: &Context) {
+        if self.close_state == CloseState::Ready {
+            return;
+        }
+        CentralPanel::default()
+            .frame(panel(BACKGROUND, 24, 16))
+            .show(context, |ui| {
+                if self.close_state == CloseState::Waiting {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Saving analysis before closing…").strong());
+                    });
+                } else {
+                    if let Some(error) = &self.error {
+                        ui.label(RichText::new(error).color(REJECT));
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("Retry Save").clicked() {
+                            self.save_before_close(context);
+                        }
+                        if ui.button("Keep Window Open").clicked() {
+                            self.close_state = CloseState::Idle;
+                        }
+                        if ui.button("Close Without Saving").clicked() {
+                            self.finish_close(context);
+                        }
+                    });
+                }
+            });
+    }
+
+    fn discord_presence(&self) -> Presence {
+        let details = if let Some(load) = &self.loading {
+            if load.reanalyze {
+                "Extending binary analysis"
+            } else if load.session.is_some() {
+                "Reopening an analysis workspace"
+            } else if load.resume.is_some() {
+                "Loading debug symbols"
+            } else {
+                "Analyzing a binary"
+            }
+        } else if self.show_plugins {
+            "Browsing analysis plugins"
+        } else if self.sidebar == Sidebar::Search && self.search.is_running() {
+            "Searching the binary"
+        } else if self.location.is_none() {
+            if self.workspace.is_some() {
+                "Browsing an analysis workspace"
+            } else {
+                Presence::IDLE.details
+            }
+        } else {
+            match self.pane {
+                Pane::Assembly => "Disassembling a function",
+                Pane::Pseudocode => "Inspecting decompiled C",
+                Pane::Ir => "Inspecting lifted IR",
+                Pane::Split => "Comparing assembly and C pseudocode",
+                Pane::Graph => "Tracing a function’s control flow",
+                Pane::References => "Following cross-references",
+            }
+        };
+        Presence {
+            details,
+            binary: self
+                .workspace
+                .as_ref()
+                .filter(|_| self.loading.is_none())
+                .map(|workspace| BinaryContext {
+                    format: format_label(workspace.format),
+                    architecture: workspace.mode.label(),
+                }),
+        }
     }
 }
 
 impl eframe::App for App {
     fn update(&mut self, context: &Context, frame: &mut eframe::Frame) {
         let open = self.render(context);
+        if self.close_state != CloseState::Idle || self.recovery_deletion.is_some() {
+            return;
+        }
+        let presence = self.discord_presence();
+        self.discord.update(presence, context);
         if let Some(dialog) = self.workspace_dialog.take() {
             let picker = rfd::FileDialog::new().set_parent(frame);
             match dialog {
@@ -1707,12 +2732,26 @@ impl eframe::App for App {
                     }
                 }
                 WorkspaceDialog::Locate => {
-                    if let Some(session) = self.locate_session.as_ref() {
-                        let title = format!("Locate {}", file_name(&session.binary));
+                    if let Some(request) = self.locate_session.as_ref() {
+                        let title = format!("Locate {}", file_name(&request.session.binary));
                         if let Some(path) = picker.set_title(title).pick_file() {
                             let session = self.locate_session.take().unwrap();
                             self.restore_session(path, session, context);
                         }
+                    }
+                }
+                WorkspaceDialog::LocateRecovery(saved) => {
+                    let title = self
+                        .recovery_catalog
+                        .entries
+                        .iter()
+                        .find(|entry| entry.saved == saved)
+                        .map_or_else(
+                            || "Locate Binary".into(),
+                            |entry| format!("Locate {}", file_name(entry.display_path())),
+                        );
+                    if let Some(binary) = picker.set_title(title).pick_file() {
+                        self.relink_saved_analysis(context, saved, binary);
                     }
                 }
             }
@@ -1747,6 +2786,197 @@ impl eframe::App for App {
             {
                 self.load(path, context);
             }
+        }
+    }
+}
+
+fn recovery_date(saved: &SavedRecovery, mode: Option<Mode>) -> String {
+    let date = saved.saved_at();
+    mode.map_or_else(
+        || format!("Saved {date}"),
+        |mode| format!("{} · Saved {date}", mode.label()),
+    )
+}
+
+fn format_label(format: Format) -> &'static str {
+    match format {
+        Format::Pe => "PE",
+        Format::Elf => "ELF",
+        Format::MachO => "Mach-O",
+        Format::Raw => "Raw",
+    }
+}
+
+fn function_tab(
+    ui: &mut Ui,
+    name: &str,
+    address: u64,
+    pinned: bool,
+    active: bool,
+    reveal: bool,
+) -> (egui::Response, bool, Rect) {
+    let color = if active { TEXT } else { MUTED };
+    let font = FontId::proportional(14.0);
+    let full_width = ui
+        .painter()
+        .layout_no_wrap(name.to_owned(), font.clone(), color)
+        .size()
+        .x;
+    let leading = if pinned { 28.0 } else { 10.0 };
+    let trailing = if pinned { 10.0 } else { 29.0 };
+    let width = (full_width + leading + trailing).clamp(78.0, 226.0);
+    let (id, rect) = ui.allocate_space(vec2(width, 30.0));
+    let label_hit = if pinned {
+        rect
+    } else {
+        Rect::from_min_max(rect.min, pos2(rect.right() - trailing, rect.bottom()))
+    };
+    let label = ui.interact(label_hit, id, Sense::click_and_drag());
+    if label.drag_started_by(egui::PointerButton::Primary) {
+        egui::DragAndDrop::set_payload(ui.ctx(), TabDrag { address, pinned });
+    }
+    let close = (!pinned).then(|| {
+        let hit = Rect::from_min_max(pos2(label_hit.right(), rect.top()), rect.max);
+        ui.interact(hit, id.with("close"), Sense::click())
+    });
+    let hovered = label.hovered() || close.as_ref().is_some_and(egui::Response::hovered);
+    let fill = if label.dragged() {
+        HOVER
+    } else if active {
+        SELECTED
+    } else if hovered {
+        HOVER
+    } else {
+        SURFACE
+    };
+    ui.painter().rect_filled(rect, 5, fill);
+    control_outline(ui, rect, &label, BORDER);
+    if pinned {
+        Icon::Pin.paint(
+            ui.painter(),
+            rect.left_center() + vec2(14.0, 0.0),
+            13.0,
+            ACCENT,
+        );
+    }
+
+    let text = egui::WidgetText::from(RichText::new(name).color(color).size(14.0));
+    let galley = text.into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        width - leading - trailing,
+        font,
+    );
+    ui.painter().galley(
+        rect.left_center() + vec2(leading, -galley.size().y * 0.5),
+        galley,
+        color,
+    );
+    label.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::SelectableLabel, true, name));
+    if active && reveal {
+        ui.scroll_to_rect(rect, Some(Align::Center));
+    }
+
+    let closed = close.is_some_and(|close| {
+        let button = close.rect.shrink2(vec2(4.0, 4.0));
+        if close.hovered() || close.has_focus() {
+            ui.painter().rect_filled(
+                button,
+                4,
+                if close.is_pointer_button_down_on() {
+                    SELECTED
+                } else {
+                    HOVER
+                },
+            );
+        }
+        if close.has_focus() {
+            control_outline(ui, button, &close, BORDER);
+        }
+        Icon::Close.paint(
+            ui.painter(),
+            button.center(),
+            12.0,
+            if close.hovered() { TEXT } else { MUTED },
+        );
+        let title = format!("Close {name}");
+        close.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &title));
+        close
+            .on_hover_text(title)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .clicked()
+    });
+    (
+        label
+            .on_hover_text(format!("{name}\n{address:#x}"))
+            .on_hover_cursor(egui::CursorIcon::Grab),
+        closed,
+        rect,
+    )
+}
+
+fn tab_drop_target(
+    ui: &Ui,
+    cards: &[Rect],
+    start: usize,
+    pinned: bool,
+    action: &mut Option<TabAction>,
+) {
+    let Some(drag) =
+        egui::DragAndDrop::payload::<TabDrag>(ui.ctx()).filter(|drag| drag.pinned == pinned)
+    else {
+        return;
+    };
+    let (Some(first), Some(last)) = (cards.first(), cards.last()) else {
+        return;
+    };
+    let clip = ui.clip_rect();
+    if clip.width() <= 2.0 {
+        return;
+    }
+    let strip = Rect::from_min_max(
+        pos2(clip.left(), first.top()),
+        pos2(clip.right(), first.bottom()),
+    );
+    let (pointer, released, elapsed) = ui.input(|input| {
+        (
+            input.pointer.hover_pos(),
+            input.pointer.button_released(egui::PointerButton::Primary),
+            input.unstable_dt.min(0.05),
+        )
+    });
+    let Some(pointer) = pointer.filter(|&point| strip.contains(point)) else {
+        return;
+    };
+    let index = cards.partition_point(|card| card.center().x < pointer.x);
+    let x = cards
+        .get(index)
+        .map_or(last.right() + 2.0, |card| card.left() - 2.0)
+        .clamp(strip.left() + 1.0, strip.right() - 1.0);
+    ui.painter().line_segment(
+        [pos2(x, strip.top() + 3.0), pos2(x, strip.bottom() - 3.0)],
+        egui::Stroke::new(2.0_f32, ACCENT),
+    );
+    if released {
+        *action = Some(TabAction::Reorder {
+            address: drag.address,
+            slot: start + index,
+        });
+        egui::DragAndDrop::clear_payload(ui.ctx());
+    } else {
+        let speed = if pointer.x < strip.left() + 20.0 && first.left() < strip.left() {
+            300.0
+        } else if pointer.x > strip.right() - 20.0 && last.right() > strip.right() {
+            -300.0
+        } else {
+            0.0
+        };
+        if speed != 0.0 {
+            ui.scroll_with_delta_animation(
+                vec2(speed * elapsed, 0.0),
+                egui::style::ScrollAnimation::none(),
+            );
+            ui.ctx().request_repaint();
         }
     }
 }

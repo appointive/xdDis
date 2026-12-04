@@ -1,13 +1,16 @@
-use super::annotations::AnnotationState;
+use super::{annotations::AnnotationState, recovery::Recovery, session::Session};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
-    sync::RwLock,
+    sync::{Arc, RwLock},
 };
-use xddis::analysis::{self, Analysis, DecodeIssue, Options, Reference};
+use xddis::analysis::{
+    self, Analysis, AnalysisStart, Checkpoint, CheckpointSnapshot, Control, DecodeIssue, Options,
+    Reference,
+};
 use xddis::debug::DebugSymbols;
 use xddis::image::{Format, Image, Mode};
 use xddis::search::SearchIndex;
@@ -16,6 +19,40 @@ use xddis::search::SearchIndex;
 pub struct Location {
     pub function: u64,
     pub address: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LoadProgress {
+    ReadingBinary,
+    LoadingSymbols,
+    Analyzing(analysis::Progress),
+    Indexing,
+}
+
+pub enum LoadCheckpoint {
+    Restore(Arc<Checkpoint>),
+    Resume(Arc<Checkpoint>),
+    Recover(Arc<Checkpoint>),
+}
+
+#[derive(Debug)]
+pub struct BinaryMismatch;
+
+impl std::fmt::Display for BinaryMismatch {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("The binary differs from the one saved in this workspace.")
+    }
+}
+
+impl std::error::Error for BinaryMismatch {}
+
+pub struct LoadRequest {
+    pub path: PathBuf,
+    pub symbols: Option<PathBuf>,
+    pub mode: Option<Mode>,
+    pub expected: Option<[u8; 32]>,
+    pub instruction_limit: usize,
+    pub checkpoint: Option<LoadCheckpoint>,
 }
 
 pub struct Workspace {
@@ -29,6 +66,8 @@ pub struct Workspace {
     pub entry: Option<u64>,
     pub warnings: Vec<String>,
     pub report: Analysis,
+    pub instruction_limit: usize,
+    pub checkpoint: Option<Arc<Checkpoint>>,
     pub debug_symbols: Option<DebugSymbols>,
     pub search: SearchIndex,
     function_search: Vec<(u64, String)>,
@@ -38,21 +77,29 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn load(
-        path: PathBuf,
-        explicit: Option<PathBuf>,
-        mode: Option<Mode>,
-        expected: Option<[u8; 32]>,
+        request: LoadRequest,
+        recovery: Option<Recovery>,
+        mut progress: impl FnMut(LoadProgress) -> Result<Control>,
     ) -> Result<Self> {
+        let LoadRequest {
+            path,
+            symbols: explicit,
+            mode,
+            expected,
+            instruction_limit,
+            checkpoint,
+        } = request;
+        progress(LoadProgress::ReadingBinary)?;
         let path = std::path::absolute(path).context("Could not resolve the binary path")?;
         let bytes = std::fs::read(&path).context("Could not read the file")?;
         let fingerprint = *blake3::hash(&bytes).as_bytes();
-        anyhow::ensure!(
-            expected.is_none_or(|expected| expected == fingerprint),
-            "The binary differs from the one saved in this workspace."
-        );
+        if expected.is_some_and(|expected| expected != fingerprint) {
+            return Err(BinaryMismatch.into());
+        }
         let explicit = explicit.map(std::path::absolute).transpose()?;
         let mut image = Image::parse_as(&bytes, mode).context("Could not load the binary")?;
         let universal_modes = Image::universal_modes(&bytes)?;
+        progress(LoadProgress::LoadingSymbols)?;
         let symbols =
             match DebugSymbols::load_for_mode(&path, &bytes, explicit.as_deref(), image.mode) {
                 Ok(symbols) => symbols,
@@ -65,7 +112,37 @@ impl Workspace {
         if let Some(symbols) = &symbols {
             symbols.apply(&mut image);
         }
-        let mut workspace = Self::analyze_image(path, image, symbols, universal_modes)?;
+        let mut record = recovery.map(|recovery| {
+            let identity = Session::for_binary(
+                path.clone(),
+                fingerprint,
+                image.mode,
+                explicit.clone(),
+                instruction_limit,
+            );
+            recovery.record(identity, image.default_start())
+        });
+        let mut workspace = Self::analyze_image(
+            path,
+            image,
+            symbols,
+            universal_modes,
+            instruction_limit,
+            checkpoint.as_ref(),
+            |state, snapshot| {
+                let control = progress(state)?;
+                if let (
+                    Control::Continue,
+                    LoadProgress::Analyzing(state),
+                    Some(record),
+                    Some(capture),
+                ) = (control, state, &mut record, snapshot)
+                {
+                    record(state, capture);
+                }
+                Ok(control)
+            },
+        )?;
         workspace.fingerprint = fingerprint;
         workspace.symbol_path = explicit;
         Ok(workspace)
@@ -73,17 +150,57 @@ impl Workspace {
 
     #[cfg(test)]
     pub(super) fn from_image(path: PathBuf, image: Image<'_>) -> Result<Self> {
-        Self::analyze_image(path, image, None, Vec::new())
+        Self::analyze_image(
+            path,
+            image,
+            None,
+            Vec::new(),
+            analysis::DEFAULT_INSTRUCTION_LIMIT,
+            None,
+            |_, _| Ok(Control::Continue),
+        )
     }
 
     fn analyze_image(
         path: PathBuf,
-        image: Image<'_>,
+        mut image: Image<'_>,
         debug_symbols: Option<DebugSymbols>,
         universal_modes: Vec<Mode>,
+        instruction_limit: usize,
+        checkpoint: Option<&LoadCheckpoint>,
+        mut progress: impl FnMut(LoadProgress, Option<CheckpointSnapshot<'_>>) -> Result<Control>,
     ) -> Result<Self> {
-        let report = analysis::analyze(&image, &[], Options::default())
-            .context("Could not analyze the binary")?;
+        let options = Options {
+            max_instructions: instruction_limit,
+            ..Options::default()
+        };
+        let mut analyze = |start| {
+            analysis::analyze_with_checkpoints(&image, &[], options, start, |state, snapshot| {
+                progress(LoadProgress::Analyzing(state), snapshot)
+            })
+        };
+        let start = match checkpoint {
+            Some(LoadCheckpoint::Restore(checkpoint)) => AnalysisStart::Restore(checkpoint),
+            Some(LoadCheckpoint::Resume(checkpoint) | LoadCheckpoint::Recover(checkpoint)) => {
+                AnalysisStart::Resume(checkpoint)
+            }
+            None => AnalysisStart::Fresh,
+        };
+        let (report, checkpoint) = match analyze(start) {
+            Err(error)
+                if error.is::<analysis::InvalidCheckpoint>()
+                    && !matches!(checkpoint, Some(LoadCheckpoint::Recover(_))) =>
+            {
+                let result =
+                    analyze(AnalysisStart::Fresh).context("Could not rebuild the analysis")?;
+                image
+                    .warnings
+                    .push(format!("{error}. Analysis was rebuilt."));
+                result
+            }
+            result => result.context("Could not analyze the binary")?,
+        };
+        progress(LoadProgress::Indexing, None)?;
         let function_search = report
             .functions
             .iter()
@@ -112,6 +229,8 @@ impl Workspace {
             search: SearchIndex::new(&image),
             warnings: image.warnings,
             report,
+            instruction_limit,
+            checkpoint: checkpoint.map(Arc::new),
             debug_symbols,
             function_search,
             block_owners,
