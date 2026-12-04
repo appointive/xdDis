@@ -15,10 +15,50 @@ xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. 
 - [x] **Synchronize split editors.** Show the disassembly and pseudocode side by side with a shared instruction selection.
 - [x] **Navigate and highlight recovered code.** In the IR and C editors, follow a decode gap to the resumed block and use Back to gap to return to its origin. Use a distinct gutter and background for recovered code.
 - [x] **Keep several functions open.** Give each function a tab with its own address, active view, editor layout, and scroll position. Switch and close tabs from the keyboard or tab bar.
-- [ ] **Pin function tabs.** Keep frequently used functions visible at the start of the tab bar and offer a command to close unpinned tabs.
+- [x] **Pin function tabs.** Keep pinned tabs on the left with their own scrolling area, close unpinned tabs in one action, and restore pins with the workspace.
+- [x] **Reorder function tabs by dragging.** Reorder pinned and regular tabs within their groups and restore both orders with the workspace.
+- [x] **Share xdDis activity on Discord.** Report the current analysis task, binary format, and architecture through optional Rich Presence.
 - [x] **Add a graph minimap.** Show the viewport and let users click or drag to move across control-flow graphs.
 - [x] **Save named function and graph favorites.** Favorite a function or a graph block. A block favorite captures its zoom and pan. The workspace also restores the latest graph viewport for each visited function.
-- [ ] **Make partial analysis actionable.** Show progress and the reason analysis stopped. Let users cancel or raise the instruction limit and continue from the current workspace.
+- [x] **Make partial analysis actionable.** Show phase and decode-budget progress, cancel pending analysis, and rerun with a higher limit while preserving the open workspace.
+- [x] **Resume partial analysis incrementally.** Save decoded instructions, pending work, and recovery state in the workspace so raising the limit resumes at the saved budget.
+- [x] **Pause and resume an analysis.** Automatically save the paused workspace at its decoder checkpoint and offer to resume it at startup.
+- [x] **Recover from an interruption.** Save decoder progress periodically while analysis runs and offer to resume the last saved point at startup after a closure or crash.
+- [x] **Save before closing xdDis.** Stop active decoding at its next safe boundary and finish writing the recovery file before closing the window.
+- [x] **Preview and extend saved analysis at startup.** Show the binary name, decoded instruction count, and saved budget usage. Let the user resume with the original budget or double it from the recovery card.
+- [x] **Keep several recoverable analyses.** Give each analysis its own recovery file. List saved analyses newest first with binary name, architecture, progress, and save time, and resume the selected entry.
+- [x] **Manage the recovery list.** Search binary names, combine the search with an architecture filter, and delete an individual recovery point after confirming its binary and save time.
+- [x] **Save compact incremental checkpoints.** Store compressed decoder changes in a transaction, compact long chains, and keep loading the original JSON backups. Test recovery from an interrupted write and measure checkpoint size on a repeatable fixture.
+- [x] **Measure checkpoints on large real workspaces.** Compared file size, save time, and resume time on two PE builds with and without matching PDBs. [Recovery benchmark](#recovery-benchmark)
+- [x] **Reduce save and resume latency on large checkpoints.** Batch gzip writes, reuse a bounded JSON read buffer, and replay front-of-queue changes in place. Reran the PE/PDB benchmark and verified crash recovery and archive compatibility. [Recovery benchmark](#recovery-benchmark)
+- [x] **Reuse the saved revision after reopening.** Pass the restored checkpoint to the recovery writer and reuse it for the first autosave after restarting. Keep checking the archive path and revision before writing. Use the Rust `zlib-rs` backend with the existing gzip format. [Recovery benchmark](#recovery-benchmark)
+- [x] **Validate recovery files without restoring the binary.** Mark invalid backups and missing binaries in the list. Verify a relocated binary against the saved fingerprint and update its path before resuming.
+- [ ] **Measure recovery list latency with many large archives.** Track startup list time and peak RAM when several checkpoints need validation, including backups that require SQLite rollback.
+
+## Recovery benchmark
+
+The inputs were two x86-64 PE builds of `xddis-gui.exe` on Windows 11 with a Ryzen 7 5700X. The Release executable was 12.65 MiB and its PDB was 5.91 MiB. The Debug executable was 26.71 MiB and its PDB was 184.25 MiB. Both implementations used the same staged files. Each executable was tested with its matching PDB and with the PDB unavailable. The PDBs supplied 662 and 92,368 symbol-backed function entries respectively at the final save.
+
+The benchmark saved at 150,000, 175,000, 200,000, and 225,000 decode attempts, then resumed to 250,000. Initial save measures the first write. Update measures the write from 200,000 to 225,000. Read includes reconstructing the checkpoint. Resume also includes loading the executable and its symbols, continuing the analysis, and indexing the workspace. To measure the first update after reopening, the test copies the archive and records the write at 250,000 attempts with and without reusing the restored checkpoint. Timings are medians of three optimized runs with alternating order and a warm file cache. The test verifies checkpoint equality after reopening, resuming, and writing the resumed checkpoint.
+
+Size and time columns show **JSON / previous incremental / current incremental**. The previous incremental implementation used buffered `miniz_oxide` gzip and in-place queue replay. The current implementation keeps the archive format and uses `zlib-rs` at level 2. The last column compares the two writer paths on current archives.
+
+| Executable | Debug symbols | Size (MiB) | Initial save (ms) | Update (ms) | Read (ms) | Resume (ms) | First update after reopening, replay / reuse (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Release | None | 67.37 / 5.56 / 4.73 | 253 / 188 / 157 | 407 / 70 / 56 | 211 / 285 / 205 | 524 / 695 / 540 | 315 / 88 |
+| Release | Matching PDB | 67.67 / 5.69 / 4.87 | 246 / 195 / 163 | 351 / 87 / 55 | 210 / 331 / 207 | 536 / 722 / 525 | 305 / 89 |
+| Debug | None | 81.47 / 7.07 / 6.23 | 331 / 209 / 187 | 465 / 81 / 73 | 260 / 329 / 253 | 698 / 809 / 691 | 373 / 110 |
+| Debug | Matching PDB | 95.18 / 8.00 / 6.82 | 497 / 230 / 257 | 516 / 73 / 87 | 312 / 356 / 336 | 1,922 / 1,884 / 1,916 | 470 / 136 |
+
+Current archives are 12–15% smaller than the previous incremental archives and occupy 7.0–7.7% of the JSON file size. Reusing the checkpoint made the first update after reopening 3.4–3.6× faster. Full resume improved in three cases. Debug with PDB took 31 ms longer to resume and 14 ms longer to append a regular update than the previous incremental implementation. The recovery tests also force a process exit during a transaction, verify that reopening restores the last committed checkpoint, and cover migration from older JSON saves.
+
+To reproduce a run, point the benchmark at a built executable and its matching PDB. Use the same command with the debug artifacts for the second build. [Benchmark source](src/gui/session/journal/benchmark.rs)
+
+```powershell
+$env:XDDIS_BENCH_EXE = (Resolve-Path 'target/release/xddis-gui.exe').Path
+$env:XDDIS_BENCH_PDB = (Resolve-Path 'target/release/xddis_gui.pdb').Path
+cargo test --locked --release --features gui --bin xddis-gui checkpoint_formats_on_large_binaries -- --ignored --nocapture --test-threads=1
+```
 
 ## Analysis and decompilation
 

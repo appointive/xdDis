@@ -16,6 +16,8 @@ From the project directory, build with stable Rust and Cargo. On Windows with th
 cargo build --release --locked --features gui --bins
 ```
 
+For the animated build cat, run `pwsh -File scripts/build.ps1`. The script runs the same Cargo build, displays compiler output, and keeps Cargo's exit code. Non-interactive output uses plain Cargo logs.
+
 | Platform | Open the desktop app | Check the CLI |
 | --- | --- | --- |
 | Windows (PowerShell) | `./target/release/xddis-gui.exe` | `./target/release/xddis.exe --help` |
@@ -52,9 +54,31 @@ Use `Ctrl+O` to open a file, `Ctrl+F` to focus the Explorer filter, `Ctrl+Shift+
 
 Choose **File → Save Workspace…** to save a `.xddis` session. Use **File → Open Workspace…** or drop the file into xdDis after restarting. The session restores the tab order, selected instructions, views, and panel sizes. xdDis analyzes the original binary again and checks its content hash. If the file has moved, select its new location when prompted.
 
+The analysis banner shows the current phase and decode budget. During decoding, xdDis saves a local recovery point at the first available boundary after 512 decode attempts, then about every five seconds while work remains. If you close the window during decoding, xdDis stops at the next safe boundary and waits for the save to finish. After a crash, recovery uses the last completed save.
+
+**Saved analyses** lists recovery points newest first, with the binary name, architecture, save date in UTC, decoded instructions, and budget usage. Search by binary name and narrow the results by architecture. Unreadable or invalid backups are marked in the list. If the binary moved, use **Locate Binary…** to select it. xdDis verifies the file against the original fingerprint and saves the new path before you resume.
+
+Automatic recovery files use a compressed base checkpoint and incremental changes committed together with the saved progress. An interrupted write leaves the previous committed point available. xdDis can still open older JSON recovery files and upgrades them when it next saves to the same recovery slot. Manually exported workspaces remain self-contained JSON files.
+
+Use **Delete Backup…** on an entry to review and confirm its removal. Select **Resume Saved Analysis** to keep an entry's budget or **Resume with Higher Limit** to double it. Finishing an analysis clears its own recovery point.
+
+**Pause Analysis** saves at the next decoding checkpoint and lets you continue from the open workspace with **Resume Analysis**. If the status bar reports **Partial analysis**, **Increase Limit** doubles the budget and continues from the pending instructions. **Cancel Analysis** discards the pending load.
+
 Use **Annotations → Rename Function…** or **Edit Comment…** for the selected address. In **C Pseudocode**, use **Rename Variable…** to choose an argument or local. You can also right-click an instruction or a navigable C line to edit its comment. Save the workspace again to keep your edits. Use **Undo Annotation Edit** during the session or restore an original name from the rename dialog.
 
 Right-click a function tab or a graph block to add a named favorite. Open the **Favorites** sidebar from the bookmark icon to jump to a favorite, rename it, or remove it. Block favorites reopen the saved zoom and pan. A saved workspace also restores the latest graph viewport for each function you visited.
+
+Right-click a function tab and choose **Pin Tab** or **Unpin Tab**. Pinned tabs stay on the left and are restored with the workspace. Use **Close Unpinned Tabs** from a tab menu or the **View** menu to keep just the pinned tabs.
+
+Drag a function tab by its name to reorder it within its group. Saving the workspace keeps the order of the pinned and regular tabs.
+
+### Discord Rich Presence
+
+xdDis shares the current analysis activity, binary format, architecture, and elapsed time using its built-in Discord Application ID. For example, Discord can show “Inspecting decompiled C” with “PE · x86-64”. xdDis connects before opening a binary and retries automatically if Discord Desktop starts later. **View → Discord Rich Presence…** lets users turn sharing off.
+
+The activity card includes a **GitHub** button and uses the Discord art asset named `xddis` for the XD logo. Discord displays the button to other viewers of the profile.
+
+Maintainers can override the default Application ID using the optional repository Actions variable `XDDIS_DISCORD_APP_ID` or the environment variable of the same name when running Cargo. Upload `assets/xddis-icon.png` under **Rich Presence → Art Assets** with the key `xddis` on any replacement Discord application.
 
 <details>
 <summary>Debug symbols and search coverage</summary>
