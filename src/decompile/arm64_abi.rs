@@ -1,6 +1,6 @@
 use super::{
-    Arm64Address, Arm64Effect, Arm64Operand, Arm64Predicate, Arm64Register, IrBlock, IrExit,
-    IrOperation, stack_writes::StackWrites,
+    Arm64Address, Arm64Call, Arm64CallLocation, Arm64Effect, Arm64Operand, Arm64Predicate,
+    Arm64Register, IrBlock, IrExit, IrOperation, ValueType, stack_writes::StackWrites,
 };
 use crate::{
     analysis::{Analysis, EdgeKind},
@@ -140,10 +140,22 @@ pub(super) fn annotate(
             let instruction = &report.instructions[&operation.address];
             operation.arm64_stack_access = state.stack_access(operation);
             observed.operation(&state, operation, instruction);
+            if let Some(call) = &mut operation.arm64_call {
+                observed.call(&state, call, operation.address);
+            }
             state.apply(operation, instruction);
         }
         let terminal = &mut block.terminator;
         let address = terminal.address;
+        if state.values[STACK_POINTER] == Some(Value::Stack(0))
+            && state.values[30] == Some(Value::EntryLink)
+        {
+            if let Some(call) = &mut terminal.arm64_call {
+                observed.call(&state, call, address);
+            }
+        } else {
+            terminal.arm64_call = None;
+        }
         match terminal.arm64_condition {
             Some(Arm64Predicate::Zero {
                 register, width, ..
@@ -169,7 +181,9 @@ pub(super) fn annotate(
                     terminal.arm64_result = state.result_width.map(|width| Arm64Result {
                         width,
                         constant: match state.values[0] {
-                            Some(Value::Constant(value)) => Some(value),
+                            Some(Value::Constant(value) | Value::ImageAddress(value)) => {
+                                Some(value)
+                            }
                             _ => None,
                         },
                     });
@@ -183,36 +197,57 @@ pub(super) fn annotate(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
     Constant(u64),
+    ImageAddress(u64),
     Stack(i64),
+    EntryLink,
+    SignedLink { offset: i64, key_b: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct StackValue {
+    value: Value,
+    width: u8,
 }
 
 #[derive(Clone, Default)]
 struct State {
     incoming: u8,
+    preserved_inputs: u8,
     values: [Option<Value>; 32],
     result_width: Option<u8>,
     stack_writes: StackWrites,
+    stack_values: BTreeMap<i64, StackValue>,
+    frame_may_escape: bool,
 }
 
 impl State {
     fn entry() -> Self {
         let mut state = Self {
             incoming: u8::MAX,
+            preserved_inputs: u8::MAX,
             stack_writes: StackWrites::entry(),
             ..Self::default()
         };
         state.values[STACK_POINTER] = Some(Value::Stack(0));
+        state.values[30] = Some(Value::EntryLink);
         state
     }
 
     fn join(&mut self, incoming: &Self) -> bool {
         let known = self.incoming | incoming.incoming;
+        let preserved = self.preserved_inputs & incoming.preserved_inputs;
+        let frame_may_escape = self.frame_may_escape || incoming.frame_may_escape;
         let result = self
             .result_width
             .zip(incoming.result_width)
             .map(|(left, right)| left.max(right));
-        let mut changed = self.incoming != known || self.result_width != result;
+        let mut changed = self.incoming != known
+            || self.preserved_inputs != preserved
+            || self.result_width != result
+            || self.frame_may_escape != frame_may_escape;
         self.incoming = known;
+        self.preserved_inputs = preserved;
+        self.frame_may_escape = frame_may_escape;
         self.result_width = result;
         for (current, other) in self.values.iter_mut().zip(incoming.values) {
             if current.is_some() && *current != other {
@@ -220,7 +255,12 @@ impl State {
                 changed = true;
             }
         }
-        self.stack_writes.join(&incoming.stack_writes) || changed
+        let live_slots = self.stack_values.len();
+        self.stack_values
+            .retain(|offset, value| incoming.stack_values.get(offset) == Some(value));
+        self.stack_writes.join(&incoming.stack_writes)
+            || changed
+            || self.stack_values.len() != live_slots
     }
 
     fn apply(&mut self, operation: &IrOperation, instruction: &Instruction) {
@@ -241,49 +281,198 @@ impl State {
                 destination,
                 second,
                 width,
+                access_width,
+                signed,
                 address,
                 ..
             }) => {
+                let access = self.stack_access(operation);
+                let first_value = access.and_then(|access| {
+                    self.load_stack_value(access.offset, *access_width, *width, *signed)
+                });
+                let second_value = access.and_then(|access| {
+                    let offset = access.offset.checked_add(i64::from(*access_width / 8))?;
+                    self.load_stack_value(offset, *access_width, *width, *signed)
+                });
                 self.writeback(address);
-                self.define(*destination, *width, None);
+                self.define(*destination, *width, first_value);
                 if let Some(second) = second {
-                    self.define(*second, *width, None);
+                    self.define(*second, *width, second_value);
                 }
             }
-            Some(Arm64Effect::Store { address, .. }) => {
+            Some(Arm64Effect::Store {
+                source,
+                second,
+                address,
+                ..
+            }) => {
                 if let Some(access) = self.stack_access(operation) {
                     if let Some(end) = access
                         .offset
                         .checked_add(i64::from(access.width / 8 * access.count))
                     {
                         self.stack_writes.write(access.offset, end);
+                        if end > 0 {
+                            self.frame_may_escape |=
+                                matches!(self.register(*source), Some(Value::Stack(_)))
+                                    || second.is_some_and(|register| {
+                                        matches!(self.register(register), Some(Value::Stack(_)))
+                                    });
+                        }
+                        self.stack_values.retain(|&offset, slot| {
+                            offset >= end || offset + i64::from(slot.width / 8) <= access.offset
+                        });
+                        self.save_stack_value(access.offset, *source, access.width);
+                        if let Some(second) = second {
+                            self.save_stack_value(
+                                access.offset + i64::from(access.width / 8),
+                                *second,
+                                access.width,
+                            );
+                        }
                     } else {
                         self.stack_writes.forget();
+                        self.stack_values.clear();
+                        self.frame_may_escape = true;
                     }
                 } else {
                     self.stack_writes.forget();
+                    self.stack_values.clear();
+                    self.frame_may_escape = true;
                 }
                 self.writeback(address);
             }
             Some(Arm64Effect::Nop) => {}
             None if matches!(instruction.flow, Flow::Call { .. }) => {
+                self.retain_saved_link(operation.arm64_call.as_ref());
                 for (register, value) in self.values.iter_mut().enumerate() {
                     if cpu::CALL_CLOBBERS & (1 << register) != 0 {
                         *value = None;
                     }
                 }
                 self.incoming = 0;
-                self.result_width = None;
+                self.preserved_inputs = 0;
+                self.result_width = operation
+                    .arm64_call
+                    .as_ref()
+                    .and_then(|call| call.result.as_ref().map(|result| result.width.max(32)));
                 self.stack_writes.forget();
             }
             None => match cpu::word(instruction) {
-                // PAC/AUT SP prologues and epilogues affect LR, leaving SP and arguments intact.
-                Some(0xd503_233f | 0xd503_237f | 0xd503_23bf | 0xd503_23ff) => {
-                    self.values[30] = None;
+                Some(word @ (0xd503_233f | 0xd503_237f | 0xd503_23bf | 0xd503_23ff)) => {
+                    self.link_authentication(word);
                 }
                 _ if matches!(cpu::value_op(instruction), cpu::ValueOp::Preserve) => {}
                 _ => *self = Self::default(),
             },
+        }
+    }
+
+    fn retain_saved_link(&mut self, call: Option<&Arm64Call>) {
+        // A fixed call with no frame pointer passed in its arguments cannot use
+        // the private save slot above its outgoing parameter area. For other
+        // calls, leave the saved return address unproven.
+        let known_private = call.and_then(|call| {
+            let Some(Value::Stack(sp)) = self.values[STACK_POINTER] else {
+                return None;
+            };
+            let mut end = 0i64;
+            for argument in &call.arguments {
+                if matches!(
+                    argument.value_type.ty,
+                    ValueType::Pointer | ValueType::TypedPointer { .. }
+                ) {
+                    return None;
+                }
+                match argument.location {
+                    Arm64CallLocation::Register { index }
+                        if matches!(self.values[usize::from(index)], Some(Value::Stack(_))) =>
+                    {
+                        return None;
+                    }
+                    Arm64CallLocation::Stack { offset } => {
+                        let width = argument.value_type.width;
+                        end = end.max(offset.checked_add(i64::from(width / 8))?);
+                        if matches!(
+                            self.load_stack_value(sp.checked_add(offset)?, width, width, false),
+                            Some(Value::Stack(_))
+                        ) {
+                            return None;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let padded = end.checked_add(15)? & !15;
+            sp.checked_add(padded)
+        });
+        self.frame_may_escape |= known_private.is_none();
+        self.stack_values.retain(|&offset, slot| {
+            matches!(slot.value, Value::EntryLink | Value::SignedLink { .. })
+                && !self.frame_may_escape
+                && known_private.is_some_and(|start| offset >= start && offset <= -8)
+        });
+    }
+
+    fn link_authentication(&mut self, word: u32) {
+        self.values[30] = match (self.values[30], self.values[STACK_POINTER], word) {
+            (Some(Value::EntryLink), Some(Value::Stack(offset)), 0xd503_233f | 0xd503_237f) => {
+                Some(Value::SignedLink {
+                    offset,
+                    key_b: word == 0xd503_237f,
+                })
+            }
+            (
+                Some(Value::SignedLink { offset, key_b }),
+                Some(Value::Stack(sp)),
+                0xd503_23bf | 0xd503_23ff,
+            ) if offset == sp && key_b == (word == 0xd503_23ff) => Some(Value::EntryLink),
+            _ => None,
+        };
+    }
+
+    fn save_stack_value(&mut self, offset: i64, source: Arm64Register, width: u8) {
+        let value = match self.register(source) {
+            Some(Value::Constant(value)) => Value::Constant(low_bits(value, width)),
+            Some(value @ (Value::Stack(_) | Value::EntryLink | Value::SignedLink { .. }))
+                if width == 64 =>
+            {
+                value
+            }
+            _ => return,
+        };
+        if self.stack_values.len() == 96 {
+            self.stack_values.clear();
+        }
+        self.stack_values
+            .insert(offset, StackValue { value, width });
+    }
+
+    fn load_stack_value(
+        &self,
+        offset: i64,
+        width: u8,
+        register_width: u8,
+        signed: bool,
+    ) -> Option<Value> {
+        let (&start, slot) = self.stack_values.range(..=offset).next_back()?;
+        let shift = offset.checked_sub(start)?.checked_mul(8)?;
+        if shift.checked_add(i64::from(width))? > i64::from(slot.width) {
+            return None;
+        }
+        match slot.value {
+            Value::Constant(value) => {
+                let value = low_bits(value >> shift, width);
+                let value = if signed {
+                    let padding = 64 - width;
+                    (((value << padding) as i64) >> padding) as u64
+                } else {
+                    value
+                };
+                Some(Value::Constant(low_bits(value, register_width)))
+            }
+            value if width == 64 && register_width == 64 => Some(value),
+            _ => None,
         }
     }
 
@@ -300,21 +489,32 @@ impl State {
             Arm64Register::General { index } => {
                 self.values[usize::from(index)] = value;
                 self.incoming &= !argument_bit(index);
+                self.preserved_inputs &= !argument_bit(index);
                 if index == 0 {
                     self.result_width = Some(width);
                 }
             }
-            Arm64Register::StackPointer => self.values[STACK_POINTER] = value,
+            Arm64Register::StackPointer => {
+                match (self.values[STACK_POINTER], value) {
+                    (Some(Value::Stack(old)), Some(Value::Stack(new))) if new > old => {
+                        self.stack_values.retain(|&offset, _| offset >= new);
+                    }
+                    (_, Some(Value::Stack(_))) => {}
+                    _ => self.stack_values.clear(),
+                }
+                self.values[STACK_POINTER] = value;
+            }
             Arm64Register::Zero => {}
         }
     }
 
     fn compute(&self, operator: &str, width: u8, operands: &[Arm64Operand]) -> Option<Value> {
         use Arm64Operand::Immediate;
-        use Value::{Constant, Stack};
+        use Value::{Constant, ImageAddress, Stack};
 
         let value = match (operator, operands) {
-            ("const" | "addr", [Immediate { value }]) => Constant(*value),
+            ("const", [Immediate { value }]) => Constant(*value),
+            ("addr", [Immediate { value }]) => ImageAddress(*value),
             ("copy", [source]) => self.register(plain_register(source)?)?,
             ("insert_mask", [source, Immediate { value: mask }, Immediate { value }]) => {
                 let Constant(old) = self.register(plain_register(source)?)? else {
@@ -328,7 +528,10 @@ impl State {
                 let offset = if operator == "sub" { -offset } else { offset };
                 match self.register(plain_register(source)?)? {
                     Constant(base) => Constant(base.wrapping_add_signed(offset)),
+                    ImageAddress(base) => ImageAddress(base.wrapping_add_signed(offset)),
                     Stack(base) => Stack(base.checked_add(offset)?),
+                    link @ (Value::EntryLink | Value::SignedLink { .. }) if offset == 0 => link,
+                    _ => return None,
                 }
             }
             _ => return None,
@@ -389,7 +592,10 @@ impl State {
                 Some(Value::Constant(base)) => {
                     Some(Value::Constant(base.wrapping_add_signed(*offset)))
                 }
-                None => None,
+                Some(Value::ImageAddress(base)) => {
+                    Some(Value::ImageAddress(base.wrapping_add_signed(*offset)))
+                }
+                _ => None,
             };
             self.define(*base, 64, value);
         }
@@ -398,6 +604,10 @@ impl State {
 
 fn argument_bit(index: u8) -> u8 {
     1u8.checked_shl(u32::from(index)).unwrap_or(0)
+}
+
+fn low_bits(value: u64, width: u8) -> u64 {
+    value & (u64::MAX >> (64 - width))
 }
 
 fn plain_register(operand: &Arm64Operand) -> Option<Arm64Register> {
@@ -435,6 +645,38 @@ struct Observations {
 }
 
 impl Observations {
+    fn call(&mut self, state: &State, call: &mut Arm64Call, address: u64) {
+        for argument in &mut call.arguments {
+            let width = argument.value_type.width;
+            match argument.location {
+                Arm64CallLocation::Register { index } => {
+                    let register = Arm64Register::General { index };
+                    self.register(state, register, width.max(32), address);
+                    argument.incoming_register = state.preserved_inputs & argument_bit(index) != 0;
+                    if let Some(Value::Constant(value)) = state.register(register) {
+                        argument.constant = Some(low_bits(value, width));
+                    }
+                }
+                Arm64CallLocation::Stack { offset } => {
+                    if let Some(Value::Stack(base)) = state.values[STACK_POINTER] {
+                        if let Some(offset) = base.checked_add(offset) {
+                            if let Some(Value::Constant(value)) =
+                                state.load_stack_value(offset, width, width, false)
+                            {
+                                argument.constant = Some(value);
+                            }
+                            if state.stack_writes.is_unchanged(offset, u32::from(width)) {
+                                argument.incoming_stack_offset = Some(offset);
+                                let first = self.stack.entry((offset, width)).or_insert(address);
+                                *first = (*first).min(address);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn register(&mut self, state: &State, register: Arm64Register, width: u8, address: u64) {
         if let Arm64Register::General { index } = register {
             if state.incoming & argument_bit(index) != 0 {

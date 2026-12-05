@@ -1,7 +1,7 @@
 use super::{
-    Abi, Arm64Effect, Arm64Input, Arm64Predicate, Arm64Result, Arm64StackAccess, Exit, RiscVCall,
-    RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, arm64_abi, arm64_ir, lift,
-    lift_x86, recovered_addresses, riscv_calls, riscv_ir, riscv_stack,
+    Abi, Arm64Call, Arm64Effect, Arm64Input, Arm64Predicate, Arm64Result, Arm64StackAccess, Exit,
+    RiscVCall, RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, arm64_abi,
+    arm64_calls, arm64_ir, lift, lift_x86, recovered_addresses, riscv_calls, riscv_ir, riscv_stack,
 };
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
@@ -84,6 +84,8 @@ pub struct IrOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_stack_access: Option<Arm64StackAccess>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_call: Option<Arm64Call>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_effect: Option<RiscVIntegerEffect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_call: Option<RiscVCall>,
@@ -93,6 +95,9 @@ pub struct IrOperation {
 
 impl IrOperation {
     pub fn display_text(&self) -> Cow<'_, str> {
+        if let Some(call) = &self.arm64_call {
+            return Cow::Owned(format!("{}  // {call}", self.text));
+        }
         if let Some(access) = self.arm64_stack_access {
             return Cow::Owned(format!("{}  // {access}", self.text));
         }
@@ -119,6 +124,8 @@ pub struct IrTerminator {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_return_sp_offset: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_call: Option<Arm64Call>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_result: Option<RiscVResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_call: Option<RiscVCall>,
@@ -126,6 +133,9 @@ pub struct IrTerminator {
 
 impl IrTerminator {
     pub fn display_text(&self) -> String {
+        if let Some(call) = &self.arm64_call {
+            return format!("{}  // Tail call {call}", self.exit);
+        }
         if let Some(call) = &self.riscv_call {
             return format!("{}  // Tail call {} {call}", self.exit, call.name);
         }
@@ -234,6 +244,7 @@ pub fn lift_ir(
                             indirect_call: None,
                             arm64_effect: None,
                             arm64_stack_access: None,
+                            arm64_call: None,
                             riscv_effect: None,
                             riscv_call: None,
                             stack_access: None,
@@ -292,6 +303,7 @@ pub fn lift_ir(
                         arm64_condition: None,
                         arm64_result: None,
                         arm64_return_sp_offset: None,
+                        arm64_call: None,
                         riscv_call: None,
                     },
                 }
@@ -312,6 +324,7 @@ pub fn lift_ir(
     };
     blocks.sort_unstable_by_key(|block| block.address);
     let arm64_inputs = if mode == Mode::Arm64 {
+        arm64_calls::annotate(report, abi, &mut blocks, symbols);
         let allow_integer_result = debug
             .and_then(|function| function.return_type.as_ref())
             .is_none_or(|ty| !ty.is_void && ty.representation.is_some_and(|ty| ty.bits(64) <= 64));
@@ -358,6 +371,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                 arm64_condition: None,
                 arm64_result: None,
                 arm64_return_sp_offset: None,
+                arm64_call: None,
                 riscv_call: None,
                 exit: IrExit::DecodeGap {
                     resume_at: *resume_at,
@@ -486,6 +500,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             indirect_call: indirect_call.cloned(),
             arm64_effect,
             arm64_stack_access: None,
+            arm64_call: None,
             riscv_effect,
             riscv_call: None,
             stack_access: None,
@@ -506,6 +521,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             arm64_condition,
             arm64_result: None,
             arm64_return_sp_offset: None,
+            arm64_call: None,
             riscv_result: None,
             riscv_call: None,
         },

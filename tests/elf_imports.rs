@@ -470,6 +470,18 @@ fn aarch64_links_block_local_got_transfers_and_rejects_stale_or_data_targets() {
             "{ir}"
         );
         assert!(!ir.contains("(thunk "), "{ir}");
+        let text = xddis::decompile::decompile(&report, Mode::Arm64, entry)
+            .unwrap()
+            .to_string();
+        if name == "got_tail" {
+            assert!(
+                text.contains("return strlen((const char *)(uintptr_t)(arg_0));"),
+                "{text}"
+            );
+        } else {
+            assert!(text.contains("memcmp((const void *)(uintptr_t)(arg_0), (const void *)(uintptr_t)(arg_1), arg_2)"), "{text}");
+            assert!(!text.contains("__arm64_read_registers"), "{text}");
+        }
     }
 
     for name in [

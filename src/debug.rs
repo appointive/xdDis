@@ -348,9 +348,159 @@ mod tests {
     use super::*;
     use crate::{
         analysis::{Options, analyze},
-        decompile::{Abi, decompile_with_debug},
+        decompile::{Abi, Arm64CallLocation, decompile_with_debug, lift_ir},
         image::Mode,
     };
+
+    #[test]
+    fn aarch64_typed_calls_recover_platform_stack_layout_and_tail_transfers() {
+        let ty = DebugType::named("unsigned int", integer(4, false), Some(4));
+        let mut debug = DebugSymbols {
+            format: DebugFormat::Dwarf,
+            path: "fixture.elf".into(),
+            functions: BTreeMap::from([(
+                0x1030,
+                DebugEntry {
+                    function: DebugFunction {
+                        name: "fold10".into(),
+                        return_type: Some(ty.clone()),
+                        parameters: (0..10)
+                            .map(|index| DebugVariable {
+                                name: format!("p{index}"),
+                                value_type: Some(ty.clone()),
+                                locations: Vec::new(),
+                            })
+                            .collect(),
+                        locals: Vec::new(),
+                        variadic: false,
+                        parameters_known: true,
+                    },
+                    default_calling_convention: true,
+                },
+            )]),
+        };
+        for (abi, second_offset) in [(Abi::Aapcs64, 8), (Abi::DarwinArm64, 4)] {
+            let mut words = [
+                0xd100_83ff_u32,                                  // sub sp, sp, #32
+                0xa901_7bfd,                                      // stp x29, x30, [sp, #16]
+                0x5280_0528,                                      // mov w8, #41
+                0xb900_03e8,                                      // str w8, [sp]
+                0x5280_0728,                                      // mov w8, #57
+                0xb900_03e8 | ((second_offset as u32 / 4) << 10), // str w8, [sp, #4 or #8]
+                0x9400_0006,                                      // bl fold10
+                0xa941_7bfd,                                      // ldp x29, x30, [sp, #16]
+                0x9100_83ff,                                      // add sp, sp, #32
+                0xd65f_03c0,                                      // ret
+                0xd503_201f,                                      // alignment
+                0xd503_201f,                                      // alignment
+                0x1100_0400,                                      // fold10: add w0, w0, #1
+                0xd65f_03c0,                                      // ret
+                0x5280_0261,                                      // tail entry: mov w1, #19
+                0x17ff_fffd,                                      // b fold10
+                0xd100_43ff, // unbalanced entry: sub sp, sp, #16
+                0x17ff_fffb, // b fold10
+                0x3500_0042, // joined entry: cbnz w2, join
+                0x5280_00e0, // mov w0, #7
+                0x17ff_fff8, // join: b fold10
+                0x97ff_fff7, // lost LR entry: bl fold10
+                0x17ff_fff6, // b fold10 without restoring LR
+            ];
+            if abi == Abi::DarwinArm64 {
+                // Clang packs the two 32-bit stack arguments into one store on macOS.
+                words[2..6].copy_from_slice(&[0xd280_0528, 0xf2c0_0728, 0xf900_03e8, 0xd503_201f]);
+            }
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+            let report = analyze(
+                &image,
+                &[0x1030, 0x1038, 0x1040, 0x1048, 0x1054],
+                Options::default(),
+            )
+            .unwrap();
+            let lift = |entry| lift_ir(&report, Mode::Arm64, entry, abi, Some(&debug)).unwrap();
+            let render = |entry| {
+                decompile_with_debug(&report, Mode::Arm64, entry, abi, Some(&debug))
+                    .unwrap()
+                    .to_string()
+            };
+            let ir = lift(0x1000);
+            let call = ir
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .find_map(|op| op.arm64_call.as_ref())
+                .unwrap();
+            assert_eq!(call.name, "fold10");
+            assert_eq!(call.arguments.len(), 10);
+            assert!(call.arguments[0].incoming_register);
+            assert_eq!(call.arguments[8].constant, Some(41));
+            assert_eq!(call.arguments[9].constant, Some(57));
+            assert_eq!(
+                call.arguments[9].location,
+                Arm64CallLocation::Stack {
+                    offset: second_offset
+                }
+            );
+            assert_eq!(
+                ir.blocks
+                    .last()
+                    .unwrap()
+                    .terminator
+                    .arm64_result
+                    .unwrap()
+                    .width,
+                32
+            );
+            let text = render(0x1000);
+            assert!(
+                text.contains(
+                    "fold10(arg_0, arg_1, arg_2, arg_3, arg_4, arg_5, arg_6, arg_7, 0x29, 0x39)"
+                ),
+                "{text}"
+            );
+            assert!(!text.contains("__arm64_read_registers"), "{text}");
+            assert!(render(0x1038).contains(&format!("return fold10(arg_0, 19, arg_2, arg_3, arg_4, arg_5, arg_6, arg_7, arg_stack_0_32, arg_stack_{second_offset:x}_32);")));
+            assert!(lift(0x1040).blocks[0].terminator.arm64_call.is_none());
+            assert!(
+                lift(0x1054)
+                    .blocks
+                    .last()
+                    .unwrap()
+                    .terminator
+                    .arm64_call
+                    .is_none()
+            );
+            let ir = lift(0x1048);
+            let joined = ir
+                .blocks
+                .last()
+                .unwrap()
+                .terminator
+                .arm64_call
+                .as_ref()
+                .unwrap();
+            assert!(
+                !joined.arguments[0].incoming_register && joined.arguments[0].constant.is_none()
+            );
+            assert!(render(0x1048).contains("return fold10(result, arg_1"));
+        }
+        debug.functions.get_mut(&0x1030).unwrap().function.variadic = true;
+        let bytes: Vec<_> = [0x9400_000c_u32, 0xd65f_03c0]
+            .into_iter()
+            .chain([0xd503_201f; 10])
+            .chain([0xd65f_03c0])
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let ir = lift_ir(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&debug)).unwrap();
+        assert!(
+            ir.blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .all(|operation| operation.arm64_call.is_none())
+        );
+    }
 
     #[test]
     fn a_fixed_debug_signature_recovers_direct_call_arguments() {

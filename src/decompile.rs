@@ -1,5 +1,6 @@
 mod arm64_abi;
 mod arm64_c;
+mod arm64_calls;
 mod arm64_ir;
 mod calls;
 mod ir;
@@ -25,6 +26,9 @@ use crate::{
     image::{Format, Mode},
 };
 pub use arm64_abi::{Arm64Input, Arm64Result, Arm64StackAccess};
+pub use arm64_calls::{
+    Arm64Argument, Arm64Call, Arm64CallLocation, Arm64CallTarget, Arm64CallType,
+};
 pub use arm64_ir::{
     Arm64Address, Arm64Effect, Arm64Extension, Arm64Operand, Arm64Predicate, Arm64Register,
     Arm64Shift,
@@ -117,6 +121,8 @@ pub enum Abi {
     WindowsX64,
     SystemV64,
     X86Stack,
+    Aapcs64,
+    DarwinArm64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -142,6 +148,8 @@ impl Abi {
     pub fn for_image(format: Format, mode: Mode) -> Self {
         match (format, mode) {
             (Format::Raw, _) => Self::Unknown,
+            (Format::MachO, Mode::Arm64) => Self::DarwinArm64,
+            (Format::Elf | Format::Pe, Mode::Arm64) => Self::Aapcs64,
             (Format::Pe, Mode::X64) => Self::WindowsX64,
             (_, Mode::X64) => Self::SystemV64,
             (_, Mode::X86) => Self::X86Stack,
@@ -171,7 +179,7 @@ pub fn decompile_with_debug(
     symbols: Option<&DebugSymbols>,
 ) -> Option<DecompiledFunction> {
     if mode == Mode::Arm64 {
-        return arm64_c::decompile(report, entry, symbols);
+        return arm64_c::decompile(report, entry, abi, symbols);
     }
     if mode.is_riscv() {
         return riscv_c::decompile(report, mode, entry, symbols);

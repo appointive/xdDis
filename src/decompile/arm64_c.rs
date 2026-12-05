@@ -1,10 +1,12 @@
+mod call;
 mod frame;
+mod machine_reads;
 
 use super::{
     Abi, Arm64Address, Arm64Effect, Arm64Input, Arm64Operand, Arm64Predicate,
     Arm64Register as Register, Block, DecompiledFunction, Exit, IrBlock, IrExit, IrFunction,
-    IrOperation, Line, ValueType, Variable, Writer, identifier, is_c_identifier, lift_ir, switches,
-    word_offsets,
+    IrOperation, Line, ValueType, Variable, Writer, arm64_calls::scalar, identifier,
+    is_c_identifier, lift_ir, switches, word_offsets,
 };
 use crate::{
     analysis::Analysis,
@@ -18,9 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) fn decompile(
     report: &Analysis,
     entry: u64,
+    abi: Abi,
     symbols: Option<&DebugSymbols>,
 ) -> Option<DecompiledFunction> {
-    let ir = lift_ir(report, Mode::Arm64, entry, Abi::Unknown, symbols)?;
+    let ir = lift_ir(report, Mode::Arm64, entry, abi, symbols)?;
     let debug = symbols
         .filter(|symbols| symbols.has_default_calling_convention(entry))
         .and_then(|symbols| symbols.function(entry));
@@ -28,6 +31,12 @@ pub(super) fn decompile(
         .and_then(|function| function.return_type.as_ref())
         .filter(|ty| ty.is_void || scalar(ty).is_some());
     let signature = debug.filter(|function| register_signature(function, &ir));
+    let void_tail = ir.blocks.len() == 1
+        && ir.blocks[0]
+            .terminator
+            .arm64_call
+            .as_ref()
+            .is_some_and(|call| call.result.is_none());
     let result_width = debug_result
         .and_then(scalar)
         .map(|ty| ty.bits(64).max(32) as u8)
@@ -35,7 +44,15 @@ pub(super) fn decompile(
             ir.blocks
                 .iter()
                 .filter(|block| !block.recovered)
-                .filter_map(|block| block.terminator.arm64_result.map(|result| result.width))
+                .filter_map(|block| {
+                    block
+                        .terminator
+                        .arm64_call
+                        .as_ref()
+                        .and_then(|call| call.result.as_ref())
+                        .map(|result| result.width.max(32))
+                        .or_else(|| block.terminator.arm64_result.map(|result| result.width))
+                })
                 .max()
         });
     let mut printer = Printer::new(report, &ir, signature, debug_result, result_width);
@@ -49,6 +66,10 @@ pub(super) fn decompile(
         };
         destination.insert(block.address, printer.block(block));
     }
+    let constant_setups = machine_reads::constant_setups(&ir);
+    printer.prune_machine_reads(&mut blocks, &constant_setups);
+    printer.prune_machine_reads(&mut recovered, &constant_setups);
+    printer.link_addresses(&ir, &blocks, &recovered);
     let name = identifier(&ir.name, entry);
     let mut arguments: Vec<_> = printer
         .parameters
@@ -68,7 +89,14 @@ pub(super) fn decompile(
     let declarator = format!("{name}({})", arguments.join(", "));
     let header = debug_result.map_or_else(
         || {
-            let ty = result_width.map_or("__unknown_return", |width| integer(width, false));
+            let ty = result_width.map_or(
+                if void_tail {
+                    "void"
+                } else {
+                    "__unknown_return"
+                },
+                |width| integer(width, false),
+            );
             format!("{ty} {declarator}")
         },
         |ty| ty.declaration(&declarator),
@@ -95,13 +123,6 @@ pub(super) fn decompile(
             .then(|| symbols.map(|symbols| symbols.format))
             .flatten(),
     })
-}
-
-fn scalar(ty: &DebugType) -> Option<ValueType> {
-    let representation = ty.representation?;
-    let width = representation.bits(64);
-    (matches!(width, 8 | 16 | 32 | 64) && ty.size? == u64::from(width / 8))
-        .then_some(representation)
 }
 
 fn register_signature(function: &DebugFunction, ir: &IrFunction) -> bool {
@@ -173,8 +194,14 @@ impl<'a> Printer<'a> {
             for operation in &block.operations {
                 let instruction = &report.instructions[&operation.address];
                 keep_flags |= registers.operation(&operation.arm64_effect, instruction);
+                if let Some(call) = &operation.arm64_call {
+                    registers.note_call(call);
+                }
             }
             let terminal = &block.terminator;
+            if let Some(call) = &terminal.arm64_call {
+                registers.note_call(call);
+            }
             match terminal.arm64_condition {
                 Some(Arm64Predicate::Zero {
                     register, width, ..
@@ -405,10 +432,13 @@ impl<'a> Printer<'a> {
                 continue;
             }
             let ty = ValueType::Unsigned(u32::from(width));
-            let initial = self
-                .parameter(index)
-                .map(|argument| format!(" = {}", parameter_value(argument, width)))
-                .unwrap_or_default();
+            let initial = if index == 31 {
+                " = __arm64_entry_sp()".to_owned()
+            } else {
+                self.parameter(index)
+                    .map(|argument| format!(" = {}", parameter_value(argument, width)))
+                    .unwrap_or_default()
+            };
             text.indented(1, None, format!("{} {name}{initial};", ty.c_name()));
         }
         if self.keep_flags && uses("nzcv") {
@@ -462,7 +492,11 @@ impl<'a> Printer<'a> {
             }
             self.statement(operation, &mut body);
         }
-        let mut exit = self.exit(block);
+        let mut exit = if let Some(call) = &block.terminator.arm64_call {
+            self.tail_call(block.terminator.address, call, &mut body)
+        } else {
+            self.exit(block)
+        };
         if self.frame.hide_sp {
             self.fold_scratch_updates(&mut body);
         }
@@ -477,20 +511,39 @@ impl<'a> Printer<'a> {
                 }
             }
         }
-        for operation in &block.operations {
-            let address = operation.address;
-            let next = body
-                .get(body.partition_point(|line| line.address < Some(address)))
-                .and_then(|line| line.address)
-                .unwrap_or(block.terminator.address);
-            if address != next {
-                self.aliases.insert(address, next);
-            }
-        }
         Block {
             body,
             exit,
             exit_address: block.terminator.address,
+        }
+    }
+
+    fn link_addresses(
+        &mut self,
+        ir: &IrFunction,
+        blocks: &BTreeMap<u64, Block>,
+        recovered: &BTreeMap<u64, Block>,
+    ) {
+        for source in &ir.blocks {
+            let block = if source.recovered {
+                &recovered[&source.address]
+            } else {
+                &blocks[&source.address]
+            };
+            for operation in &source.operations {
+                let address = operation.address;
+                let index = block
+                    .body
+                    .partition_point(|line| line.address < Some(address));
+                let next = block
+                    .body
+                    .get(index)
+                    .and_then(|line| line.address)
+                    .unwrap_or(block.exit_address);
+                if address != next {
+                    self.aliases.insert(address, next);
+                }
+            }
         }
     }
 
@@ -646,7 +699,9 @@ impl<'a> Printer<'a> {
             }
             None => {
                 let instruction = &self.report.instructions[&address];
-                if matches!(instruction.flow, Flow::Call { .. }) {
+                if let Some(call) = &operation.arm64_call {
+                    self.render_call(body, address, call);
+                } else if matches!(instruction.flow, Flow::Call { .. }) {
                     let statement =
                         if let Some((_, import)) = self.report.import_at_transfer(address) {
                             format!("__call_import({:?});", import.display_name())
@@ -906,7 +961,7 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn fold_return(&mut self, block: &IrBlock, body: &mut Vec<Line>, expression: &mut String) {
+    fn fold_return(&self, block: &IrBlock, body: &mut Vec<Line>, expression: &mut String) {
         let Some(last) = body.last() else { return };
         let Some(address) = last.address else { return };
         let Ok(index) = block
@@ -934,8 +989,6 @@ impl<'a> Printer<'a> {
         };
         if let Some(folded) = super::replace_word_once(expression, &self.register_name(0), value) {
             *expression = folded;
-            self.aliases
-                .insert(operation.address, block.terminator.address);
             body.pop();
         }
     }

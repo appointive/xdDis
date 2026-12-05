@@ -173,6 +173,8 @@ AArch64 IR also reports observed integer inputs in `x0`–`x7` and on the incomi
 
 AArch64 C pseudocode uses those observations to show integer arguments, return expressions, and independent stack slots in leaf functions. Matching debug information provides parameter names and types for supported register-only scalar signatures. The C view renders regular branches, loops, and recovered switches with their original case values and default target. Intrinsics and assembly mark machine effects that still need lifting, and decode gaps remain navigable in Split View.
 
+AArch64 calls with fixed scalar signatures can use matching DWARF or PDB data and recognized versioned glibc imports. The IR records argument registers, outgoing stack offsets, and known constants. The C view uses those facts for ordinary and tail calls, including the packed stack slots used on macOS. An unproven signature or tail transfer keeps its machine-level representation.
+
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.
 
 Instruction coverage varies by extension. Analysis reports overlapping instruction boundaries and decode issues. When there is enough evidence to resume after an unknown encoding, the recovered code is shown separately with a resume marker. Register and flag inference stops at the gap. Indirect targets may remain unresolved.
