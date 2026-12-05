@@ -31,8 +31,8 @@ pub(super) fn decompile(
     let debug_result = debug
         .and_then(|function| function.return_type.as_ref())
         .filter(|ty| ty.is_void || scalar(ty).is_some() || float::width(ty).is_some());
-    let signature =
-        debug.and_then(|function| parameter_layout(function, &ir).map(|layout| (function, layout)));
+    let signature = debug
+        .and_then(|function| parameter_layout(function, &ir, abi).map(|layout| (function, layout)));
     let float_result = debug_result.map_or_else(|| float::result(&ir, report), float::width);
     let void_tail = ir.blocks.len() == 1
         && ir.blocks[0]
@@ -56,6 +56,7 @@ pub(super) fn decompile(
                                 .arm64_call
                                 .as_ref()
                                 .and_then(|call| call.result.as_ref())
+                                .filter(|result| result.integer.is_some())
                                 .map(|result| result.width.max(32))
                                 .or_else(|| {
                                     block.terminator.arm64_result.map(|result| result.width)
@@ -90,8 +91,15 @@ pub(super) fn decompile(
     let incoming_reads = if recovered.is_empty() {
         incoming_reads
     } else {
-        u64::MAX
+        u128::MAX
     };
+    printer.compact_float_storage(&mut blocks, &mut recovered, incoming_reads);
+    let straight_line = ir.blocks.len() == 1;
+    for block in blocks.values_mut().chain(recovered.values_mut()) {
+        if let Exit::Return(value) = &mut block.exit {
+            printer.fold_float_return(&mut block.body, value, straight_line);
+        }
+    }
     printer.link_addresses(&ir, &blocks, &recovered);
     let name = identifier(&ir.name, entry);
     let mut arguments: Vec<_> = printer
@@ -157,49 +165,48 @@ pub(super) fn decompile(
     })
 }
 
-enum ParameterRegister {
-    General { index: u8, value_type: ValueType },
-    Float(super::Arm64FloatRegister),
-}
+fn parameter_layout(
+    function: &DebugFunction,
+    ir: &IrFunction,
+    abi: Abi,
+) -> Option<Vec<super::Arm64Argument>> {
+    use super::{Arm64CallLocation as Location, Arm64CallType, arm64_calls};
 
-fn parameter_layout(function: &DebugFunction, ir: &IrFunction) -> Option<Vec<ParameterRegister>> {
     if !function.parameters_known || function.variadic {
         return None;
     }
-    let mut general = 0;
-    let mut float = Vec::new();
-    let mut layout = Vec::new();
-    for parameter in &function.parameters {
-        let ty = parameter.value_type.as_ref()?;
-        if let Some(width) = float::width(ty) {
-            let index = float.len() as u8;
-            if index >= 8 {
-                return None;
-            }
-            float.push(width);
-            layout.push(ParameterRegister::Float(super::Arm64FloatRegister {
-                index,
-                width,
-            }));
-        } else {
-            if general >= 8 {
-                return None;
-            }
-            layout.push(ParameterRegister::General {
-                index: general,
-                value_type: scalar(ty)?,
-            });
-            general += 1;
-        }
-    }
+    let types = function
+        .parameters
+        .iter()
+        .map(|parameter| Arm64CallType::from_debug(parameter.value_type.as_ref()?))
+        .collect::<Option<Vec<_>>>()?;
+    let layout = arm64_calls::locations(abi, types)?;
     ir.arm64_inputs
         .iter()
-        .all(|input| match *input {
-            Arm64Input::Register { register, .. } => register < general,
-            Arm64Input::FloatRegister {
-                register, width, ..
-            } => float.get(usize::from(register)) == Some(&width),
-            Arm64Input::Stack { .. } => false,
+        .all(|input| {
+            layout.iter().any(|arg| {
+                let (location, stack_width, float_width) = match *input {
+                    Arm64Input::Register { register, .. } => {
+                        (Location::Register { index: register }, None, None)
+                    }
+                    Arm64Input::FloatRegister {
+                        register, width, ..
+                    } => (
+                        Location::FloatRegister { index: register },
+                        None,
+                        Some(width),
+                    ),
+                    Arm64Input::Stack { offset, width, .. } => {
+                        (Location::Stack { offset }, Some(width), None)
+                    }
+                    Arm64Input::FloatStack { offset, width, .. } => {
+                        (Location::Stack { offset }, Some(width.bits()), Some(width))
+                    }
+                };
+                arg.location == location
+                    && arg.value_type.float_width == float_width
+                    && stack_width.is_none_or(|width| width == arg.value_type.width)
+            })
         })
         .then_some(layout)
 }
@@ -219,6 +226,7 @@ struct Printer<'a> {
     frame: Frame,
     parameters: Vec<Variable>,
     register_parameters: [Option<usize>; 8],
+    stack_parameters: BTreeMap<(i64, u8, bool), usize>,
     registers: Registers,
     floats: float::Registers,
     float_result: Option<super::Arm64FloatWidth>,
@@ -236,7 +244,7 @@ impl<'a> Printer<'a> {
     fn new(
         report: &'a Analysis,
         ir: &IrFunction,
-        signature: Option<(&DebugFunction, Vec<ParameterRegister>)>,
+        signature: Option<(&DebugFunction, Vec<super::Arm64Argument>)>,
         result_type: Option<&'a DebugType>,
         result_width: Option<u8>,
         float_result: Option<super::Arm64FloatWidth>,
@@ -270,7 +278,7 @@ impl<'a> Printer<'a> {
                     } else {
                         keep_flags |= registers.operation(operation, instruction, &frame);
                         if matches!(instruction.flow, Flow::Call { .. }) {
-                            floats.written |= float::CALL_CLOBBERS;
+                            floats.written |= super::arm64_calls::FLOAT_CALL_CLOBBERS;
                         } else if operation.arm64_effect.is_none() && !special_hint(instruction) {
                             floats.written = u32::MAX;
                         }
@@ -279,11 +287,13 @@ impl<'a> Printer<'a> {
                 previous = float::advance_comparison(previous, operation);
                 if let Some(call) = &operation.arm64_call {
                     registers.note_call(call);
+                    floats.note_call(call);
                 }
             }
             let terminal = &block.terminator;
             if let Some(call) = &terminal.arm64_call {
                 registers.note_call(call);
+                floats.note_call(call);
             }
             match terminal.arm64_condition {
                 Some(Arm64Predicate::Zero {
@@ -346,6 +356,7 @@ impl<'a> Printer<'a> {
             frame,
             parameters: Vec::new(),
             register_parameters: [None; 8],
+            stack_parameters: BTreeMap::new(),
             registers,
             floats,
             float_result,
@@ -359,24 +370,44 @@ impl<'a> Printer<'a> {
             keep_flags,
         };
         if let Some((signature, layout)) = signature {
-            for (parameter, register) in signature.parameters.iter().zip(layout) {
+            for (parameter, argument) in signature.parameters.iter().zip(layout) {
                 let ty = parameter.value_type.as_ref().unwrap();
                 let name = &parameter.name;
                 let unique_name = (is_c_identifier(name)
                     && !reserved_name(name)
                     && !printer.parameters.iter().any(|prior| prior.name == *name))
                 .then_some(name.as_str());
-                match register {
-                    ParameterRegister::General { index, value_type } => {
+                match argument.location {
+                    super::Arm64CallLocation::Register { index } => {
                         printer.add_register_parameter(
                             index,
-                            value_type,
+                            argument.value_type.integer.unwrap(),
                             unique_name,
                             Some(ty.clone()),
                         );
                     }
-                    ParameterRegister::Float(register) => {
-                        printer.add_float_parameter(register, unique_name, Some(ty.clone()));
+                    super::Arm64CallLocation::FloatRegister { index } => {
+                        let width = argument.value_type.float_width.unwrap();
+                        printer.add_float_parameter(
+                            super::Arm64FloatRegister { index, width },
+                            unique_name,
+                            Some(ty.clone()),
+                        );
+                    }
+                    super::Arm64CallLocation::Stack { offset } => {
+                        let width = argument.value_type.width;
+                        let is_float = argument.value_type.float_width.is_some();
+                        let value_type = argument
+                            .value_type
+                            .integer
+                            .unwrap_or(ValueType::Unsigned(u32::from(width)));
+                        printer.add_stack_parameter(
+                            offset,
+                            value_type,
+                            is_float,
+                            unique_name,
+                            Some(ty.clone()),
+                        );
                     }
                 }
                 if unique_name.is_none() {
@@ -396,13 +427,24 @@ impl<'a> Printer<'a> {
                             None,
                         );
                     }
-                    Arm64Input::Stack { offset, width, .. } => printer.parameters.push(Variable {
-                        name: frame::stack_argument(offset, width),
-                        value_type: ValueType::Unsigned(u32::from(width)),
-                        location: format!("[entry_sp + {offset:#x}]"),
-                        source_type: None,
-                        source_name: None,
-                    }),
+                    Arm64Input::Stack { offset, width, .. } => {
+                        printer.add_stack_parameter(
+                            offset,
+                            ValueType::Unsigned(u32::from(width)),
+                            false,
+                            None,
+                            None,
+                        );
+                    }
+                    Arm64Input::FloatStack { offset, width, .. } => {
+                        printer.add_stack_parameter(
+                            offset,
+                            ValueType::Unsigned(u32::from(width.bits())),
+                            true,
+                            None,
+                            Some(DebugType::floating(width.bits())),
+                        );
+                    }
                     Arm64Input::FloatRegister {
                         register, width, ..
                     } => {
@@ -445,6 +487,38 @@ impl<'a> Printer<'a> {
         self.register_parameters
             .get(index)?
             .map(|position| &self.parameters[position])
+    }
+
+    fn add_stack_parameter(
+        &mut self,
+        offset: i64,
+        value_type: ValueType,
+        is_float: bool,
+        name: Option<&str>,
+        source_type: Option<DebugType>,
+    ) {
+        let width = value_type.bits(64) as u8;
+        let name = name.map_or_else(
+            || frame::stack_argument(offset, width, is_float),
+            str::to_owned,
+        );
+        if let Some(slot) = self.frame.slots.get_mut(&(offset, width)) {
+            slot.clone_from(&name);
+        }
+        self.stack_parameters
+            .insert((offset, width, is_float), self.parameters.len());
+        self.parameters.push(Variable {
+            name,
+            value_type,
+            location: format!("[entry_sp + {offset:#x}]"),
+            source_type,
+            source_name: None,
+        });
+    }
+
+    fn stack_parameter(&self, offset: i64, width: u8, is_float: bool) -> Option<&Variable> {
+        let position = self.stack_parameters.get(&(offset, width, is_float))?;
+        Some(&self.parameters[*position])
     }
 
     fn register_name(&self, index: usize) -> String {
@@ -518,7 +592,7 @@ impl<'a> Printer<'a> {
         &self,
         text: &mut Writer,
         blocks: impl Iterator<Item = &'b Block> + Clone,
-        incoming_reads: u64,
+        incoming_reads: u128,
     ) -> Vec<Variable> {
         let uses = |name: &str| {
             blocks.clone().any(|block| {
@@ -556,10 +630,13 @@ impl<'a> Printer<'a> {
                 continue;
             };
             if uses(&name) {
-                let initial = self
-                    .floats
-                    .initializer(index, &self.parameters)
-                    .map_or_else(String::new, |value| format!(" = {value}"));
+                let initial = if incoming_reads & machine_reads::float_bit(index) != 0 {
+                    self.floats
+                        .initializer(index, &self.parameters)
+                        .map_or_else(String::new, |value| format!(" = {value}"))
+                } else {
+                    String::new()
+                };
                 text.indented(1, None, format!("{ty} {name}{initial};"));
             }
         }
@@ -572,7 +649,11 @@ impl<'a> Printer<'a> {
                 name,
                 value_type: ValueType::Unsigned(u32::from(*width)),
                 location: format!("[entry_sp - {:#x}]", offset.unsigned_abs()),
-                source_type: None,
+                source_type: self
+                    .frame
+                    .float_slots
+                    .get(&(*offset, *width))
+                    .map(|width| DebugType::floating(width.bits())),
                 source_name: None,
             };
             text.indented(1, None, format!("{};", variable.declaration()));
@@ -683,7 +764,7 @@ impl<'a> Printer<'a> {
             return;
         }
         if let Some(effect) = operation.arm64_float {
-            self.float_statement(body, address, effect, previous);
+            self.float_statement(body, operation, effect, previous);
             return;
         }
         match &operation.arm64_effect {
@@ -845,17 +926,28 @@ impl<'a> Printer<'a> {
                             format!("__call_indirect({});", self.indirect(instruction))
                         };
                     push(body, address, statement);
-                    self.read_machine_registers(body, address, cpu::CALL_CLOBBERS);
+                    self.read_machine_registers(
+                        body,
+                        address,
+                        cpu::CALL_CLOBBERS,
+                        super::arm64_calls::FLOAT_CALL_CLOBBERS,
+                    );
                 } else if !special_hint(instruction) {
                     self.opaque += 1;
                     push(body, address, format!("__asm({:?});", instruction.text));
-                    self.read_machine_registers(body, address, u32::MAX);
+                    self.read_machine_registers(body, address, u32::MAX, u32::MAX);
                 }
             }
         }
     }
 
-    fn read_machine_registers(&self, body: &mut Vec<Line>, address: u64, clobbers: u32) {
+    fn read_machine_registers(
+        &self,
+        body: &mut Vec<Line>,
+        address: u64,
+        clobbers: u32,
+        float_clobbers: u32,
+    ) {
         let bindings: Vec<_> = self
             .registers
             .widths
@@ -871,11 +963,6 @@ impl<'a> Printer<'a> {
                 format!("__arm64_read_registers({});", bindings.join(", ")),
             );
         }
-        let float_clobbers = if clobbers == u32::MAX {
-            u32::MAX
-        } else {
-            float::CALL_CLOBBERS
-        };
         for (index, &widths) in self.floats.widths.iter().enumerate() {
             if float_clobbers & (1 << index) != 0
                 && let Some((_, name)) = self.floats.storage(index)

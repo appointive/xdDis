@@ -1,41 +1,55 @@
-use super::{Printer, Registers as GeneralRegisters, cast, ordinary_return, push, register_index};
+use super::{
+    Block, Exit, Printer, Registers as GeneralRegisters, cast, machine_reads, ordinary_return,
+    push, register_index,
+};
 use crate::{
     analysis::Analysis,
     debug::DebugType,
     decompile::{
-        Arm64Effect, Arm64FloatEffect as Effect, Arm64FloatRegister as Register,
-        Arm64FloatWidth as Width, Arm64Register as General, IrExit, IrFunction, IrOperation, Line,
-        ValueType, Variable,
+        Arm64Call, Arm64CallLocation, Arm64Effect, Arm64FloatEffect as Effect,
+        Arm64FloatRegister as Register, Arm64FloatWidth as Width, Arm64Register as General, IrExit,
+        IrFunction, IrOperation, Line, ValueType, Variable,
     },
 };
-
-pub(super) const CALL_CLOBBERS: u32 = 0xffff_00ff;
+use std::collections::BTreeMap;
 
 pub(super) fn width(ty: &DebugType) -> Option<Width> {
-    match ty.float_bits {
-        Some(32) => Some(Width::F32),
-        Some(64) => Some(Width::F64),
-        _ => None,
+    ty.float_bits.and_then(Width::from_bits)
+}
+
+pub(super) fn constant(width: Width, bits: u64) -> String {
+    let finite = match width {
+        Width::F32 => f32::from_bits(bits as u32).is_finite(),
+        Width::F64 => f64::from_bits(bits).is_finite(),
+    };
+    if !finite {
+        return format!("__f{}_from_bits({bits:#x})", width.bits());
     }
+    let mut value = crate::decode::arm64_float::immediate(width, bits);
+    if width == Width::F32 {
+        value.push('f');
+    }
+    value
 }
 
 pub(super) fn result(ir: &IrFunction, report: &Analysis) -> Option<Width> {
     let mut result = None;
     for block in ir.blocks.iter().filter(|block| !block.recovered) {
         let terminal = &block.terminator;
-        if terminal.arm64_call.is_some() {
-            return None;
-        }
-        if matches!(terminal.exit, IrExit::Return { .. }) {
+        let width = if let Some(call) = &terminal.arm64_call {
+            call.result.as_ref()?.float_width?
+        } else if matches!(terminal.exit, IrExit::Return { .. }) {
             if terminal.arm64_result.is_some() || !ordinary_return(report, terminal.address) {
                 return None;
             }
-            let width = terminal.arm64_float_result?;
-            if result.is_some_and(|prior| prior != width) {
-                return None;
-            }
-            result = Some(width);
+            terminal.arm64_float_result?
+        } else {
+            continue;
+        };
+        if result.is_some_and(|prior| prior != width) {
+            return None;
         }
+        result = Some(width);
     }
     result
 }
@@ -54,7 +68,43 @@ fn width_bit(width: Width) -> u8 {
     }
 }
 
+fn block_text(block: &mut Block) -> impl Iterator<Item = &mut String> {
+    let exit = match &mut block.exit {
+        Exit::Return(value) | Exit::Stop(value) => Some(value),
+        Exit::Branch { condition, .. } => Some(condition),
+        Exit::Switch(switch) => Some(&mut switch.selector),
+        _ => None,
+    };
+    block.body.iter_mut().map(|line| &mut line.text).chain(exit)
+}
+
+fn raw_view(text: &str, name: &str, offset: usize) -> Option<Width> {
+    [Width::F32, Width::F64].into_iter().find(|width| {
+        let bits = width.bits();
+        if offset == 0 {
+            text[name.len()..].starts_with(&format!(" = __f{bits}_bits(")) && text.ends_with(");")
+        } else {
+            text[..offset].ends_with(&format!("__f{bits}_from_bits("))
+                && text[offset + name.len()..].starts_with(')')
+        }
+    })
+}
+
 impl Registers {
+    pub(super) fn note_call(&mut self, call: &Arm64Call) {
+        for argument in &call.arguments {
+            if let Arm64CallLocation::FloatRegister { index } = argument.location {
+                self.note(Register {
+                    index,
+                    width: argument.value_type.float_width.unwrap(),
+                });
+            }
+        }
+        if let Some(width) = call.result.as_ref().and_then(|result| result.float_width) {
+            self.note(Register { index: 0, width });
+        }
+    }
+
     pub(super) fn note(&mut self, register: Register) {
         self.widths[usize::from(register.index)] |= width_bit(register.width);
     }
@@ -175,6 +225,83 @@ pub(super) fn note_general_registers(
 }
 
 impl Printer<'_> {
+    /// Once the call pass has removed unused moves, a mixed-width register can
+    /// have only one remaining view. Only remove bit casts if every use agrees.
+    pub(super) fn compact_float_storage(
+        &mut self,
+        blocks: &mut BTreeMap<u64, Block>,
+        recovered: &mut BTreeMap<u64, Block>,
+        incoming_reads: u128,
+    ) {
+        for index in 0..32 {
+            if self.floats.widths[index] != 3 {
+                continue;
+            }
+            let name = format!("v{index}");
+            let mut view = None;
+            let valid = blocks
+                .values_mut()
+                .chain(recovered.values_mut())
+                .flat_map(block_text)
+                .all(|text| {
+                    super::super::word_offsets(text, &name).all(|offset| {
+                        let Some(width) = raw_view(text, &name, offset) else {
+                            return false;
+                        };
+                        if view.is_some_and(|seen| seen != width) {
+                            return false;
+                        }
+                        view = Some(width);
+                        true
+                    })
+                });
+            let Some(width) = view.filter(|_| valid) else {
+                continue;
+            };
+            if incoming_reads & machine_reads::float_bit(index) != 0
+                && self
+                    .floats
+                    .parameters
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|(_, incoming)| incoming != width)
+            {
+                continue;
+            }
+            self.floats.widths[index] = width_bit(width);
+            let bits = width.bits();
+            let register = width.register(index as u8);
+            let assignment = format!("{name} = __f{bits}_bits(");
+            let read = format!("__f{bits}_from_bits({name})");
+            for text in blocks
+                .values_mut()
+                .chain(recovered.values_mut())
+                .flat_map(block_text)
+            {
+                if let Some(value) = text
+                    .strip_prefix(&assignment)
+                    .and_then(|value| value.strip_suffix(");"))
+                {
+                    *text = format!("{register} = {value};");
+                }
+                if text.contains(&read) {
+                    *text = text.replace(&read, &register);
+                }
+            }
+        }
+    }
+
+    pub(super) fn float_parameter(&self, register: Register) -> Option<&Variable> {
+        let (position, width) = self
+            .floats
+            .parameters
+            .get(usize::from(register.index))
+            .copied()
+            .flatten()?;
+        (width == register.width).then(|| &self.parameters[position])
+    }
+
     pub(super) fn add_float_parameter(
         &mut self,
         register: Register,
@@ -267,7 +394,13 @@ impl Printer<'_> {
         }
     }
 
-    fn assign_float(&self, body: &mut Vec<Line>, address: u64, register: Register, value: &str) {
+    pub(super) fn assign_float(
+        &self,
+        body: &mut Vec<Line>,
+        address: u64,
+        register: Register,
+        value: &str,
+    ) {
         let (_, name) = self
             .floats
             .storage(usize::from(register.index))
@@ -333,10 +466,11 @@ impl Printer<'_> {
     pub(super) fn float_statement(
         &self,
         body: &mut Vec<Line>,
-        address: u64,
+        operation: &IrOperation,
         effect: Effect,
         previous: Option<Effect>,
     ) {
+        let address = operation.address;
         let read = |register| self.float_register(register);
         let (destination, value) = match effect {
             Effect::Unary {
@@ -394,11 +528,7 @@ impl Printer<'_> {
                 (destination, value)
             }
             Effect::Immediate { destination, bits } => {
-                let mut value = crate::decode::arm64_float::immediate(destination.width, bits);
-                if destination.width == Width::F32 {
-                    value.push('f');
-                }
-                (destination, value)
+                (destination, constant(destination.width, bits))
             }
             Effect::Compare {
                 left,
@@ -490,6 +620,14 @@ impl Printer<'_> {
                 address: location,
                 ..
             } => {
+                if let Some(access) = self.frame.stack_access(operation) {
+                    for (lane, register) in std::iter::once(destination).chain(second).enumerate() {
+                        if let Some(slot) = self.frame.variable(access, lane) {
+                            self.assign_float(body, address, register, slot);
+                        }
+                    }
+                    return;
+                }
                 let location = location.into();
                 let bits = destination.width.bits();
                 let memory = self.memory(&location);
@@ -519,6 +657,14 @@ impl Printer<'_> {
                 address: location,
                 ..
             } => {
+                if let Some(access) = self.frame.stack_access(operation) {
+                    for (lane, register) in std::iter::once(source).chain(second).enumerate() {
+                        if let Some(slot) = self.frame.variable(access, lane) {
+                            push(body, address, format!("{slot} = {};", read(register)));
+                        }
+                    }
+                    return;
+                }
                 let location = location.into();
                 let bits = source.width.bits();
                 let value = read(source);

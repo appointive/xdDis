@@ -1,7 +1,7 @@
 use super::{
-    Arm64Address, Arm64Call, Arm64CallLocation, Arm64Effect, Arm64FloatAddress, Arm64FloatEffect,
-    Arm64FloatRegister, Arm64FloatWidth, Arm64Operand, Arm64Predicate, Arm64Register, IrBlock,
-    IrExit, IrOperation, ValueType, stack_writes::StackWrites,
+    Arm64Address, Arm64Call, Arm64CallLocation, Arm64Effect, Arm64FloatEffect, Arm64FloatRegister,
+    Arm64FloatWidth, Arm64Operand, Arm64Predicate, Arm64Register, IrBlock, IrExit, IrOperation,
+    stack_writes::StackWrites,
 };
 use crate::{
     analysis::{Analysis, EdgeKind},
@@ -34,6 +34,11 @@ pub enum Arm64Input {
         width: Arm64FloatWidth,
         first_use: u64,
     },
+    FloatStack {
+        offset: i64,
+        width: Arm64FloatWidth,
+        first_use: u64,
+    },
 }
 
 impl fmt::Display for Arm64Input {
@@ -46,6 +51,9 @@ impl fmt::Display for Arm64Input {
             Self::FloatRegister {
                 register, width, ..
             } => out.write_str(&width.register(register)),
+            Self::FloatStack { offset, width, .. } => {
+                write!(out, "stack[{offset:#x}].f{}", width.bits())
+            }
         }
     }
 }
@@ -151,6 +159,9 @@ pub(super) fn annotate(
             operation.arm64_sp_offset = state.sp_offset();
             operation.arm64_stack_access = state.stack_access(operation);
             operation.arm64_frame_registers = state.frame_registers(operation);
+            operation.arm64_redundant_float_store = operation
+                .arm64_float
+                .is_some_and(|effect| state.redundant_float_store(effect));
             observed.operation(&state, operation, instruction);
             if let Some(call) = &mut operation.arm64_call {
                 observed.call(&state, call, operation.address);
@@ -223,6 +234,21 @@ enum Value {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum FloatOrigin {
+    Register(Arm64FloatRegister),
+    Stack { offset: i64, width: Arm64FloatWidth },
+}
+
+impl FloatOrigin {
+    fn width(self) -> Arm64FloatWidth {
+        match self {
+            Self::Register(register) => register.width,
+            Self::Stack { width, .. } => width,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct StackValue {
     value: Option<Value>,
     width: u8,
@@ -233,6 +259,9 @@ struct State {
     incoming: u8,
     preserved_inputs: u8,
     float_inputs: u8,
+    preserved_float_inputs: u8,
+    float_values: [Option<(Arm64FloatWidth, u64)>; 32],
+    float_origins: [Option<FloatOrigin>; 32],
     float_result: Option<Arm64FloatWidth>,
     values: [Option<Value>; 32],
     result_width: Option<u8>,
@@ -247,6 +276,7 @@ impl State {
             incoming: u8::MAX,
             preserved_inputs: u8::MAX,
             float_inputs: u8::MAX,
+            preserved_float_inputs: u8::MAX,
             stack_writes: StackWrites::entry(),
             ..Self::default()
         };
@@ -261,6 +291,7 @@ impl State {
     fn join(&mut self, incoming: &Self) -> bool {
         let known = self.incoming | incoming.incoming;
         let float_inputs = self.float_inputs | incoming.float_inputs;
+        let preserved_float_inputs = self.preserved_float_inputs & incoming.preserved_float_inputs;
         let float_result = self
             .float_result
             .filter(|_| self.float_result == incoming.float_result);
@@ -275,14 +306,28 @@ impl State {
             || self.result_width != result
             || self.frame_may_escape != frame_may_escape
             || self.float_inputs != float_inputs
+            || self.preserved_float_inputs != preserved_float_inputs
             || self.float_result != float_result;
         self.incoming = known;
         self.preserved_inputs = preserved;
         self.float_inputs = float_inputs;
+        self.preserved_float_inputs = preserved_float_inputs;
         self.float_result = float_result;
         self.frame_may_escape = frame_may_escape;
         self.result_width = result;
         for (current, other) in self.values.iter_mut().zip(incoming.values) {
+            if current.is_some() && *current != other {
+                *current = None;
+                changed = true;
+            }
+        }
+        for (current, other) in self.float_values.iter_mut().zip(incoming.float_values) {
+            if current.is_some() && *current != other {
+                *current = None;
+                changed = true;
+            }
+        }
+        for (current, other) in self.float_origins.iter_mut().zip(incoming.float_origins) {
             if current.is_some() && *current != other {
                 *current = None;
                 changed = true;
@@ -401,11 +446,21 @@ impl State {
                 self.incoming = 0;
                 self.preserved_inputs = 0;
                 self.float_inputs = 0;
-                self.float_result = None;
-                self.result_width = operation
+                self.preserved_float_inputs = 0;
+                for (register, value) in self.float_values.iter_mut().enumerate() {
+                    if super::arm64_calls::FLOAT_CALL_CLOBBERS & (1 << register) != 0 {
+                        *value = None;
+                        self.float_origins[register] = None;
+                    }
+                }
+                let result = operation
                     .arm64_call
                     .as_ref()
-                    .and_then(|call| call.result.as_ref().map(|result| result.width.max(32)));
+                    .and_then(|call| call.result.as_ref());
+                self.float_result = result.and_then(|result| result.float_width);
+                self.result_width = result
+                    .filter(|result| result.integer.is_some())
+                    .map(|result| result.width.max(32));
                 self.stack_writes.forget();
             }
             None => match cpu::word(instruction) {
@@ -419,91 +474,187 @@ impl State {
     }
 
     fn apply_float(&mut self, effect: Arm64FloatEffect) {
-        if let Some(destination) = effect.destination() {
-            self.define_float(destination);
+        use Arm64FloatEffect::*;
+        if self.redundant_float_store(effect) {
+            return;
         }
-        let address = match effect {
-            Arm64FloatEffect::ToInteger {
+        match effect {
+            ToInteger {
+                operator,
                 destination,
                 integer_width,
-                ..
+                source,
             } => {
+                let value = (operator == "fmov")
+                    .then(|| self.float_bits(source).map(Value::Constant))
+                    .flatten();
                 self.define(
                     Arm64Register::scalar_fp_gpr(destination, false),
                     integer_width,
-                    None,
+                    value,
                 );
-                return;
             }
-            Arm64FloatEffect::Load {
-                second, address, ..
+            Load {
+                destination,
+                second,
+                address,
+                ..
             } => {
-                if let Some(second) = second {
-                    self.define_float(second);
+                let address = address.into();
+                let width = destination.width.bits();
+                if let Some(stack) = self.stack_location(&address, width, second.is_some()) {
+                    for (lane, register) in std::iter::once(destination).chain(second).enumerate() {
+                        let offset = stack.offset.checked_add(i64::from(width / 8) * lane as i64);
+                        let bits = offset.and_then(|offset| {
+                            match self.load_stack_value(offset, width, width, false) {
+                                Some(Value::Constant(bits)) => Some(bits),
+                                _ => None,
+                            }
+                        });
+                        self.define_float(register, bits);
+                        if let Some(offset) = offset.filter(|&offset| {
+                            self.stack_writes.is_unchanged(offset, u32::from(width))
+                        }) {
+                            self.float_origins[usize::from(register.index)] =
+                                Some(FloatOrigin::Stack {
+                                    offset,
+                                    width: register.width,
+                                });
+                        }
+                    }
+                } else {
+                    for register in std::iter::once(destination).chain(second) {
+                        self.define_float(register, None);
+                    }
                 }
-                address
+                self.writeback(&address);
             }
-            Arm64FloatEffect::Store {
+            Store {
                 source,
                 second,
                 address,
                 ..
             } => {
-                let known = match address {
-                    Arm64FloatAddress::Base {
-                        base,
-                        offset,
-                        index: None,
-                        ..
-                    } => {
-                        if let Some(Value::Stack(base)) =
-                            self.register(Arm64Register::scalar_fp_gpr(base, true))
-                        {
-                            base.checked_add(offset).and_then(|start| {
-                                start
-                                    .checked_add(
-                                        i64::from(source.width.bits() / 8)
-                                            * (1 + i64::from(second.is_some())),
-                                    )
-                                    .map(|end| (start, end))
-                            })
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
+                let address = address.into();
+                let width = source.width.bits();
+                let known = self
+                    .stack_location(&address, width, second.is_some())
+                    .and_then(|stack| {
+                        stack
+                            .offset
+                            .checked_add(i64::from(width / 8 * stack.count))
+                            .map(|end| (stack.offset, end))
+                    });
                 if let Some((start, end)) = known {
                     self.stack_writes.write(start, end);
                     self.stack_values.retain(|&offset, slot| {
                         offset >= end || offset + i64::from(slot.width / 8) <= start
                     });
+                    for (lane, register) in std::iter::once(source).chain(second).enumerate() {
+                        let value = self.float_bits(register).map(Value::Constant);
+                        self.insert_stack_value(
+                            start + i64::from(width / 8) * lane as i64,
+                            width,
+                            value,
+                        );
+                    }
                 } else {
                     self.stack_writes.forget();
                     self.stack_values.clear();
                     self.frame_may_escape = true;
                 }
-                address
+                self.writeback(&address);
             }
-            _ => return,
-        };
-        if let Arm64FloatAddress::Base {
-            base,
-            writeback: Some(adjust),
-            ..
-        } = address
-        {
-            let base = Arm64Register::scalar_fp_gpr(base, true);
-            let value = match self.register(base) {
-                Some(Value::Stack(value)) => value.checked_add(adjust).map(Value::Stack),
-                _ => None,
-            };
-            self.define(base, 64, value);
+            Immediate { destination, bits } => self.define_float(destination, Some(bits)),
+            Unary {
+                operator: "fmov",
+                destination,
+                source,
+            } => {
+                let origin = self.float_origin(source);
+                self.define_float(destination, self.float_bits(source));
+                self.float_origins[usize::from(destination.index)] = origin;
+            }
+            FromInteger {
+                operator: "fmov",
+                destination,
+                source,
+                ..
+            } => {
+                let bits = match self.register(Arm64Register::scalar_fp_gpr(source, false)) {
+                    Some(Value::Constant(bits)) => Some(low_bits(bits, destination.width.bits())),
+                    _ => None,
+                };
+                self.define_float(destination, bits);
+            }
+            _ => {
+                if let Some(destination) = effect.destination() {
+                    self.define_float(destination, None);
+                }
+            }
         }
     }
 
-    fn define_float(&mut self, register: Arm64FloatRegister) {
+    fn float_bits(&self, register: Arm64FloatRegister) -> Option<u64> {
+        let (width, bits) = self.float_values[usize::from(register.index)]?;
+        (width >= register.width).then(|| low_bits(bits, register.width.bits()))
+    }
+
+    fn float_origin(&self, register: Arm64FloatRegister) -> Option<FloatOrigin> {
+        if self.preserved_float_inputs & argument_bit(register.index) != 0 {
+            return Some(FloatOrigin::Register(register));
+        }
+        self.float_origins[usize::from(register.index)]
+            .filter(|origin| origin.width() == register.width)
+    }
+
+    fn redundant_float_store(&self, effect: Arm64FloatEffect) -> bool {
+        let Arm64FloatEffect::Store {
+            source,
+            second,
+            address,
+            ..
+        } = effect
+        else {
+            return false;
+        };
+        let address = address.into();
+        if matches!(
+            address,
+            Arm64Address::Base {
+                writeback: Some(_),
+                ..
+            }
+        ) {
+            return false;
+        }
+        let width = source.width.bits();
+        let Some(access) = self.stack_location(&address, width, second.is_some()) else {
+            return false;
+        };
+        std::iter::once(source)
+            .chain(second)
+            .enumerate()
+            .all(|(lane, register)| {
+                access
+                    .offset
+                    .checked_add(i64::from(width / 8) * lane as i64)
+                    .is_some_and(|offset| {
+                        self.stack_writes.is_unchanged(offset, u32::from(width))
+                            && self.float_origin(register)
+                                == Some(FloatOrigin::Stack {
+                                    offset,
+                                    width: register.width,
+                                })
+                    })
+            })
+    }
+
+    fn define_float(&mut self, register: Arm64FloatRegister, bits: Option<u64>) {
+        self.float_origins[usize::from(register.index)] = None;
+        self.float_values[usize::from(register.index)] = bits.map(|bits| (register.width, bits));
         self.float_inputs &= !argument_bit(register.index);
+        self.preserved_float_inputs &= !argument_bit(register.index);
         if register.index == 0 {
             self.float_result = Some(register.width);
         }
@@ -518,10 +669,7 @@ impl State {
                 return None;
             };
             for argument in &call.arguments {
-                if matches!(
-                    argument.value_type.ty,
-                    ValueType::Pointer | ValueType::TypedPointer { .. }
-                ) {
+                if argument.value_type.is_pointer() {
                     return None;
                 }
                 match argument.location {
@@ -582,6 +730,10 @@ impl State {
             ) if width == 64 => Some(value),
             _ => None,
         };
+        self.insert_stack_value(offset, width, value);
+    }
+
+    fn insert_stack_value(&mut self, offset: i64, width: u8, value: Option<Value>) {
         if self.stack_values.len() == 96 {
             self.stack_values.clear();
         }
@@ -771,6 +923,27 @@ impl State {
     }
 
     fn stack_access(&self, operation: &IrOperation) -> Option<Arm64StackAccess> {
+        match operation.arm64_float {
+            Some(Arm64FloatEffect::Load {
+                destination,
+                second,
+                address,
+                ..
+            })
+            | Some(Arm64FloatEffect::Store {
+                source: destination,
+                second,
+                address,
+                ..
+            }) => {
+                return self.stack_location(
+                    &address.into(),
+                    destination.width.bits(),
+                    second.is_some(),
+                );
+            }
+            _ => {}
+        }
         let (address, width, pair) = match &operation.arm64_effect {
             Some(
                 Arm64Effect::Load {
@@ -788,6 +961,15 @@ impl State {
             ) => (address, *access_width, second.is_some()),
             _ => return None,
         };
+        self.stack_location(address, width, pair)
+    }
+
+    fn stack_location(
+        &self,
+        address: &Arm64Address,
+        width: u8,
+        pair: bool,
+    ) -> Option<Arm64StackAccess> {
         let Arm64Address::Base {
             base,
             offset,
@@ -870,9 +1052,61 @@ struct Observations {
     registers: BTreeMap<u8, (u8, u64)>,
     stack: BTreeMap<(i64, u8), u64>,
     floats: BTreeMap<(u8, Arm64FloatWidth), u64>,
+    float_stack: BTreeMap<(i64, Arm64FloatWidth), u64>,
 }
 
 impl Observations {
+    fn float_register(&mut self, state: &State, register: Arm64FloatRegister, address: u64) {
+        if state.float_inputs & argument_bit(register.index) != 0 {
+            let first = self
+                .floats
+                .entry((register.index, register.width))
+                .or_insert(address);
+            *first = (*first).min(address);
+        }
+    }
+
+    fn stack_input(
+        &mut self,
+        state: &State,
+        offset: i64,
+        width: u8,
+        float_width: Option<Arm64FloatWidth>,
+        address: u64,
+    ) -> bool {
+        if !state.stack_writes.is_unchanged(offset, u32::from(width)) {
+            return false;
+        }
+        let first = if let Some(float_width) = float_width {
+            self.float_stack
+                .entry((offset, float_width))
+                .or_insert(address)
+        } else {
+            self.stack.entry((offset, width)).or_insert(address)
+        };
+        *first = (*first).min(address);
+        true
+    }
+
+    fn stack_load(
+        &mut self,
+        state: &State,
+        operation: &IrOperation,
+        float_width: Option<Arm64FloatWidth>,
+    ) {
+        if let Some(access) = operation.arm64_stack_access {
+            for lane in 0..access.count {
+                let Some(offset) = access
+                    .offset
+                    .checked_add(i64::from(access.width / 8) * i64::from(lane))
+                else {
+                    break;
+                };
+                self.stack_input(state, offset, access.width, float_width, operation.address);
+            }
+        }
+    }
+
     fn call(&mut self, state: &State, call: &mut Arm64Call, address: u64) {
         for argument in &mut call.arguments {
             let width = argument.value_type.width;
@@ -885,6 +1119,21 @@ impl Observations {
                         argument.constant = Some(low_bits(value, width));
                     }
                 }
+                Arm64CallLocation::FloatRegister { index } => {
+                    let register = Arm64FloatRegister {
+                        index,
+                        width: argument.value_type.float_width.unwrap(),
+                    };
+                    self.float_register(state, register, address);
+                    if let Some(FloatOrigin::Register(origin)) = state.float_origin(register) {
+                        if origin.index == index {
+                            argument.incoming_register = true;
+                        } else {
+                            argument.incoming_float_register = Some(origin.index);
+                        }
+                    }
+                    argument.constant = state.float_bits(register);
+                }
                 Arm64CallLocation::Stack { offset } => {
                     if let Some(Value::Stack(base)) = state.values[STACK_POINTER] {
                         if let Some(offset) = base.checked_add(offset) {
@@ -895,10 +1144,14 @@ impl Observations {
                             {
                                 argument.constant = Some(value);
                             }
-                            if state.stack_writes.is_unchanged(offset, u32::from(width)) {
+                            if self.stack_input(
+                                state,
+                                offset,
+                                width,
+                                argument.value_type.float_width,
+                                address,
+                            ) {
                                 argument.incoming_stack_offset = Some(offset);
-                                let first = self.stack.entry((offset, width)).or_insert(address);
-                                *first = (*first).min(address);
                             }
                         }
                     }
@@ -950,13 +1203,7 @@ impl Observations {
         let address = operation.address;
         if let Some(effect) = operation.arm64_float {
             for register in effect.sources().into_iter().flatten() {
-                if state.float_inputs & argument_bit(register.index) != 0 {
-                    let first = self
-                        .floats
-                        .entry((register.index, register.width))
-                        .or_insert(address);
-                    *first = (*first).min(address);
-                }
+                self.float_register(state, register, address);
             }
             match effect {
                 Arm64FloatEffect::FromInteger {
@@ -972,9 +1219,14 @@ impl Observations {
                     );
                 }
                 Arm64FloatEffect::Load {
-                    address: location, ..
+                    address: location,
+                    destination,
+                    ..
+                } => {
+                    self.memory(state, &location.into(), address);
+                    self.stack_load(state, operation, Some(destination.width));
                 }
-                | Arm64FloatEffect::Store {
+                Arm64FloatEffect::Store {
                     address: location, ..
                 } => {
                     self.memory(state, &location.into(), address);
@@ -1002,22 +1254,7 @@ impl Observations {
                 address: location, ..
             }) => {
                 self.memory(state, location, address);
-                if let Some(access) = operation.arm64_stack_access {
-                    let bytes = i64::from(access.width / 8);
-                    for lane in 0..access.count {
-                        let Some(offset) = access.offset.checked_add(bytes * i64::from(lane))
-                        else {
-                            break;
-                        };
-                        if state
-                            .stack_writes
-                            .is_unchanged(offset, u32::from(access.width))
-                        {
-                            let first = self.stack.entry((offset, access.width)).or_insert(address);
-                            *first = (*first).min(address);
-                        }
-                    }
-                }
+                self.stack_load(state, operation, None);
             }
             Some(Arm64Effect::Store {
                 source,
@@ -1061,6 +1298,15 @@ impl Observations {
                 self.stack
                     .into_iter()
                     .map(|((offset, width), first_use)| Arm64Input::Stack {
+                        offset,
+                        width,
+                        first_use,
+                    }),
+            )
+            .chain(
+                self.float_stack
+                    .into_iter()
+                    .map(|((offset, width), first_use)| Arm64Input::FloatStack {
                         offset,
                         width,
                         first_use,

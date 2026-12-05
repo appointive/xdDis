@@ -368,6 +368,127 @@ mod tests {
     };
 
     #[test]
+    fn aarch64_typed_calls_follow_float_registers_and_platform_stack_slots() {
+        use crate::decompile::Arm64FloatWidth;
+
+        let mut types = vec![DebugType::floating(32); 8];
+        types.push(DebugType::named("unsigned int", integer(4, false), Some(4)));
+        types.extend([DebugType::floating(32), DebugType::floating(32)]);
+        let debug = DebugSymbols {
+            format: DebugFormat::Dwarf,
+            path: "fixture.elf".into(),
+            functions: BTreeMap::from([(
+                0x1030,
+                DebugEntry {
+                    function: DebugFunction {
+                        name: "blend_many".into(),
+                        return_type: Some(DebugType::floating(64)),
+                        parameters: types
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, ty)| DebugVariable {
+                                name: format!("p{index}"),
+                                value_type: Some(ty),
+                                locations: Vec::new(),
+                            })
+                            .collect(),
+                        locals: Vec::new(),
+                        variadic: false,
+                        parameters_known: true,
+                    },
+                    default_calling_convention: true,
+                },
+            )]),
+        };
+        for (abi, second_offset) in [(Abi::Aapcs64, 8), (Abi::DarwinArm64, 4)] {
+            let words = [
+                0xd100_83ff_u32, // sub sp, sp, #32
+                0xf900_0bfe,     // str x30, [sp, #16]
+                0x1e2f_1010,     // fmov s16, #1.5
+                0xbd00_03f0,     // str s16, [sp]
+                0x1e20_9011,     // fmov s17, #2.5
+                0xbd00_03f1 | ((second_offset as u32 / 4) << 10),
+                0x9400_0006, // bl blend_many
+                0x1e60_2800, // fadd d0, d0, d0
+                0xf940_0bfe, // ldr x30, [sp, #16]
+                0x9100_83ff, // add sp, sp, #32
+                0xd65f_03c0, // ret
+                0xd503_201f, // alignment
+                0xd65f_03c0, // blend_many: ret
+                0x17ff_ffff, // tail entry: b blend_many
+                0x3500_0041, // joined entry: cbnz w1, join
+                0x1e2f_1000, // fmov s0, #1.5
+                0x17ff_fffc, // join: b blend_many
+            ];
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+            let report = analyze(&image, &[0x1030, 0x1034, 0x1038], Options::default()).unwrap();
+            let lift = |entry| lift_ir(&report, Mode::Arm64, entry, abi, Some(&debug)).unwrap();
+            let render = |entry| {
+                decompile_with_debug(&report, Mode::Arm64, entry, abi, Some(&debug))
+                    .unwrap()
+                    .to_string()
+            };
+
+            let ir = lift(0x1000);
+            let call = ir.blocks[0]
+                .operations
+                .iter()
+                .find_map(|op| op.arm64_call.as_ref())
+                .unwrap();
+            assert_eq!(
+                call.arguments[7].location,
+                Arm64CallLocation::FloatRegister { index: 7 }
+            );
+            assert_eq!(
+                call.arguments[8].location,
+                Arm64CallLocation::Register { index: 0 }
+            );
+            assert_eq!(
+                call.arguments[9].constant,
+                Some(u64::from(1.5_f32.to_bits()))
+            );
+            assert_eq!(
+                call.arguments[10].constant,
+                Some(u64::from(2.5_f32.to_bits()))
+            );
+            assert_eq!(
+                call.arguments[10].location,
+                Arm64CallLocation::Stack {
+                    offset: second_offset
+                }
+            );
+            assert_eq!(
+                call.result.as_ref().unwrap().float_width,
+                Some(Arm64FloatWidth::F64)
+            );
+            let c = render(0x1000);
+            assert!(c.contains("blend_many(fp_arg_0, fp_arg_1, fp_arg_2, fp_arg_3, fp_arg_4, fp_arg_5, fp_arg_6, fp_arg_7, arg_0, 1.5f, 2.5f)"), "{c}");
+            assert!(c.contains("return d0 + d0;"), "{c}");
+            assert!(
+                !c.contains("__arm64_read_") && !c.contains("__store") && !c.contains("__load"),
+                "{c}"
+            );
+
+            let tail = render(0x1034);
+            assert!(
+                tail.contains(&format!(
+                    "arg_stack_0_f32, arg_stack_{second_offset:x}_f32);"
+                )),
+                "{tail}"
+            );
+            let joined = lift(0x1038);
+            let call = joined
+                .blocks
+                .iter()
+                .find_map(|block| block.terminator.arm64_call.as_ref())
+                .unwrap();
+            assert!(!call.arguments[0].incoming_register && call.arguments[0].constant.is_none());
+            assert!(call.arguments[1].incoming_register);
+        }
+    }
+
+    #[test]
     fn aarch64_typed_calls_recover_platform_stack_layout_and_tail_transfers() {
         let ty = DebugType::named("unsigned int", integer(4, false), Some(4));
         let mut debug = DebugSymbols {

@@ -13,6 +13,14 @@ pub enum Arm64FloatWidth {
 }
 
 impl Arm64FloatWidth {
+    pub(crate) fn from_bits(bits: u8) -> Option<Self> {
+        match bits {
+            32 => Some(Self::F32),
+            64 => Some(Self::F64),
+            _ => None,
+        }
+    }
+
     pub fn bits(self) -> u8 {
         match self {
             Self::F32 => 32,

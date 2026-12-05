@@ -3,8 +3,9 @@ use crate::{
     analysis::Analysis,
     decode::{Instruction, arm64_values as cpu},
     decompile::{
-        Arm64Address, Arm64Call, Arm64CallLocation, Arm64Effect, Arm64Input, Arm64Operand,
-        Arm64Predicate, Arm64StackAccess, IrExit, IrFunction, IrOperation, ValueType,
+        Arm64Address, Arm64Call, Arm64CallLocation, Arm64Effect, Arm64FloatEffect, Arm64FloatWidth,
+        Arm64Input, Arm64Operand, Arm64Predicate, Arm64StackAccess, IrExit, IrFunction,
+        IrOperation,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -19,6 +20,7 @@ const LINK: u32 = 1 << 30;
 pub(super) struct Frame {
     pub slots: BTreeMap<(i64, u8), String>,
     pub local_slots: BTreeSet<(i64, u8)>,
+    pub float_slots: BTreeMap<(i64, u8), Arm64FloatWidth>,
     pub omit_instructions: BTreeSet<u64>,
     pub hide_sp: bool,
 }
@@ -30,6 +32,7 @@ struct Slot {
     register: Option<u8>,
     passed: bool,
     passed_as_variable: bool,
+    float_width: Option<Arm64FloatWidth>,
 }
 
 impl Frame {
@@ -101,6 +104,40 @@ impl Frame {
         }
 
         for operation in operations {
+            if operation.arm64_redundant_float_store {
+                frame.omit_instructions.insert(operation.address);
+                continue;
+            }
+            if let Some(effect) = operation.arm64_float {
+                match effect {
+                    Arm64FloatEffect::Load {
+                        second, address, ..
+                    }
+                    | Arm64FloatEffect::Store {
+                        second, address, ..
+                    } => {
+                        record_access(
+                            operation,
+                            Register::Zero,
+                            second.map(|_| Register::Zero),
+                            &address.into(),
+                            matches!(effect, Arm64FloatEffect::Load { .. }),
+                            non_leaf,
+                            protected,
+                            &mut slots,
+                            &mut required_saves,
+                        )?;
+                    }
+                    Arm64FloatEffect::FromInteger { source: index, .. }
+                    | Arm64FloatEffect::ToInteger {
+                        destination: index, ..
+                    } if register_bit(Register::scalar_fp_gpr(index, false)) & protected != 0 => {
+                        return None;
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             match &operation.arm64_effect {
                 Some(Arm64Effect::Compute {
                     destination,
@@ -200,12 +237,32 @@ impl Frame {
                     required_saves.remove(&key);
                 } else if slot.load || slot.passed_as_variable || !slot.passed {
                     frame.local_slots.insert(key);
-                    frame.slots.insert(key, format!("local_{:x}", offset.unsigned_abs()));
+                    frame
+                        .slots
+                        .insert(key, format!("local_{:x}", offset.unsigned_abs()));
+                    if let Some(width) = slot.float_width {
+                        frame.float_slots.insert(key, width);
+                    }
                 }
-            } else if !slot.store && ir.arm64_inputs.iter().any(|input| {
-                matches!(input, Arm64Input::Stack { offset: at, width: bits, .. } if *at == offset && *bits == width)
-            }) {
-                frame.slots.insert(key, stack_argument(offset, width));
+            } else if !slot.store
+                && ir.arm64_inputs.iter().any(|input| match *input {
+                    Arm64Input::Stack {
+                        offset: at,
+                        width: bits,
+                        ..
+                    } => at == offset && bits == width && slot.float_width.is_none(),
+                    Arm64Input::FloatStack {
+                        offset: at,
+                        width: bits,
+                        ..
+                    } => at == offset && bits.bits() == width && slot.float_width == Some(bits),
+                    _ => false,
+                })
+            {
+                frame.slots.insert(
+                    key,
+                    stack_argument(offset, width, slot.float_width.is_some()),
+                );
             } else {
                 return None;
             }
@@ -238,10 +295,7 @@ fn match_arguments(
         }
     }
     for argument in &call.arguments {
-        if matches!(
-            argument.value_type.ty,
-            ValueType::Pointer | ValueType::TypedPointer { .. }
-        ) {
+        if argument.value_type.is_pointer() {
             // Until the frame pass models pointer aliases, keep the machine
             // frame around any call that could access it through an argument.
             return None;
@@ -262,7 +316,9 @@ fn match_arguments(
             }
             slot.passed = true;
             if argument.constant.is_none() {
-                if (start, bits) != (offset, width) {
+                if (start, bits) != (offset, width)
+                    || slot.float_width != argument.value_type.float_width
+                {
                     return None;
                 }
                 slot.passed_as_variable = true;
@@ -284,6 +340,14 @@ fn record_access(
     required_saves: &mut BTreeSet<(i64, u8)>,
 ) -> Option<()> {
     let access = operation.arm64_stack_access?;
+    let float_width = match operation.arm64_float {
+        Some(Arm64FloatEffect::Load { destination, .. })
+        | Some(Arm64FloatEffect::Store {
+            source: destination,
+            ..
+        }) => Some(destination.width),
+        _ => None,
+    };
     let Arm64Address::Base {
         base, writeback, ..
     } = address
@@ -321,8 +385,12 @@ fn record_access(
         }
         let slot = slots.entry(key).or_insert_with(|| Slot {
             register: known_save,
+            float_width,
             ..Slot::default()
         });
+        if slot.float_width != float_width {
+            return None;
+        }
         slot.load |= load;
         slot.store |= !load;
         if slot.register != known_save {
@@ -351,8 +419,9 @@ pub(super) fn link_authentication(instruction: &Instruction) -> bool {
     )
 }
 
-pub(super) fn stack_argument(offset: i64, width: u8) -> String {
-    format!("arg_stack_{offset:x}_{width}")
+pub(super) fn stack_argument(offset: i64, width: u8, float: bool) -> String {
+    let kind = if float { "f" } else { "" };
+    format!("arg_stack_{offset:x}_{kind}{width}")
 }
 
 fn sp_adjustment(operator: &str, operands: &[Arm64Operand]) -> Option<i64> {

@@ -1,4 +1,4 @@
-use super::{Abi, IrBlock, IrExit, ValueType, calls, identifier};
+use super::{Abi, Arm64FloatWidth, IrBlock, IrExit, ValueType, calls, identifier};
 use crate::{
     analysis::Analysis,
     debug::{DebugSymbols, DebugType},
@@ -6,6 +6,8 @@ use crate::{
 };
 use serde::Serialize;
 use std::{collections::BTreeSet, fmt};
+
+pub(super) const FLOAT_CALL_CLOBBERS: u32 = 0xffff_00ff;
 
 /// A fixed scalar call identified by matching debug information or a versioned import.
 #[derive(Debug, Serialize)]
@@ -47,6 +49,8 @@ pub struct Arm64Argument {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub incoming_register: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub incoming_float_register: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub incoming_stack_offset: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_sp_offset: Option<i64>,
@@ -58,6 +62,7 @@ pub struct Arm64Argument {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Arm64CallLocation {
     Register { index: u8 },
+    FloatRegister { index: u8 },
     Stack { offset: i64 },
 }
 
@@ -65,8 +70,10 @@ pub enum Arm64CallLocation {
 pub struct Arm64CallType {
     pub c_type: String,
     pub width: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub float_width: Option<Arm64FloatWidth>,
     #[serde(skip)]
-    pub(super) ty: ValueType,
+    pub(super) integer: Option<ValueType>,
 }
 
 impl Arm64CallType {
@@ -74,12 +81,29 @@ impl Arm64CallType {
         Self {
             c_type,
             width: ty.bits(64) as u8,
-            ty,
+            float_width: None,
+            integer: Some(ty),
         }
     }
 
-    fn from_debug(ty: &DebugType) -> Option<Self> {
-        Some(Self::new(scalar(ty)?, ty.name()))
+    pub(super) fn from_debug(ty: &DebugType) -> Option<Self> {
+        if let Some(width) = ty.float_bits.and_then(Arm64FloatWidth::from_bits) {
+            Some(Self {
+                c_type: ty.name(),
+                width: width.bits(),
+                float_width: Some(width),
+                integer: None,
+            })
+        } else {
+            Some(Self::new(scalar(ty)?, ty.name()))
+        }
+    }
+
+    pub(super) fn is_pointer(&self) -> bool {
+        matches!(
+            self.integer,
+            Some(ValueType::Pointer | ValueType::TypedPointer { .. })
+        )
     }
 }
 
@@ -107,20 +131,34 @@ impl fmt::Display for Arm64Call {
                     };
                     write!(out, "{prefix}{index}")?;
                 }
+                Arm64CallLocation::FloatRegister { index } => {
+                    out.write_str(&argument.value_type.float_width.unwrap().register(index))?;
+                }
                 Arm64CallLocation::Stack { offset } => write!(out, "[sp + {offset:#x}]")?,
             }
             if let Some(constant) = argument.constant {
                 write!(out, " = {constant:#x}")?;
+            } else if let Some(index) = argument.incoming_float_register {
+                write!(
+                    out,
+                    " = input {}",
+                    argument.value_type.float_width.unwrap().register(index)
+                )?;
             }
         }
         out.write_str(")")?;
         if let Some(result) = &self.result {
-            write!(
-                out,
-                " -> {} {}",
-                result.c_type,
-                if result.width <= 32 { "w0" } else { "x0" }
-            )?;
+            let register = result.float_width.map_or_else(
+                || {
+                    if result.width <= 32 {
+                        "w0".into()
+                    } else {
+                        "x0".into()
+                    }
+                },
+                |width| width.register(0),
+            );
+            write!(out, " -> {} {register}", result.c_type)?;
         }
         Ok(())
     }
@@ -227,33 +265,45 @@ fn resolve(
     })
 }
 
-fn locations(
+pub(super) fn locations(
     abi: Abi,
     arguments: impl IntoIterator<Item = Arm64CallType>,
 ) -> Option<Vec<Arm64Argument>> {
     let mut next_stack = 0i64;
+    let mut next_int = 0u8;
+    let mut next_float = 0u8;
     arguments
         .into_iter()
-        .enumerate()
-        .map(|(index, value_type)| {
-            let location = if index < 8 {
-                Arm64CallLocation::Register { index: index as u8 }
-            } else {
-                let size = i64::from(value_type.width / 8);
-                let slot = match abi {
-                    Abi::Aapcs64 => 8,
-                    Abi::DarwinArm64 => size,
-                    _ => return None,
-                };
-                let offset = (next_stack.checked_add(slot - 1)?) & !(slot - 1);
-                next_stack = offset.checked_add(slot)?;
-                Arm64CallLocation::Stack { offset }
+        .map(|value_type| {
+            let location = match value_type.float_width {
+                Some(_) if next_float < 8 => {
+                    let index = next_float;
+                    next_float += 1;
+                    Arm64CallLocation::FloatRegister { index }
+                }
+                None if next_int < 8 => {
+                    let index = next_int;
+                    next_int += 1;
+                    Arm64CallLocation::Register { index }
+                }
+                _ => {
+                    let size = i64::from(value_type.width / 8);
+                    let slot = match abi {
+                        Abi::Aapcs64 => 8,
+                        Abi::DarwinArm64 => size,
+                        _ => return None,
+                    };
+                    let offset = (next_stack.checked_add(slot - 1)?) & !(slot - 1);
+                    next_stack = offset.checked_add(slot)?;
+                    Arm64CallLocation::Stack { offset }
+                }
             };
             Some(Arm64Argument {
                 location,
                 value_type,
                 constant: None,
                 incoming_register: false,
+                incoming_float_register: None,
                 incoming_stack_offset: None,
                 entry_sp_offset: None,
                 stack_initialized: false,

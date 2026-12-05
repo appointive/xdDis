@@ -37,11 +37,12 @@ impl IrFunction {
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>();
-            let kind = if self
-                .arm64_inputs
-                .iter()
-                .any(|input| matches!(input, Arm64Input::FloatRegister { .. }))
-            {
+            let kind = if self.arm64_inputs.iter().any(|input| {
+                matches!(
+                    input,
+                    Arm64Input::FloatRegister { .. } | Arm64Input::FloatStack { .. }
+                )
+            }) {
                 "scalar"
             } else {
                 "integer"
@@ -99,6 +100,8 @@ pub struct IrOperation {
     pub(super) arm64_sp_offset: Option<i64>,
     #[serde(skip)]
     pub(super) arm64_frame_registers: u32,
+    #[serde(skip)]
+    pub(super) arm64_redundant_float_store: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_call: Option<Arm64Call>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -278,6 +281,7 @@ pub fn lift_ir(
                             arm64_stack_access: None,
                             arm64_sp_offset: None,
                             arm64_frame_registers: 0,
+                            arm64_redundant_float_store: false,
                             arm64_call: None,
                             riscv_effect: None,
                             riscv_call: None,
@@ -556,6 +560,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             arm64_stack_access: None,
             arm64_sp_offset: None,
             arm64_frame_registers: 0,
+            arm64_redundant_float_store: false,
             arm64_call: None,
             riscv_effect,
             riscv_call: None,

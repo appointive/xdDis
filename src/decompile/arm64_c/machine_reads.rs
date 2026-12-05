@@ -1,9 +1,14 @@
-use super::{Arm64Effect, Block, Exit, IrFunction, Line, Printer, Register};
+use super::{Arm64Effect, Block, Exit, IrFunction, Printer, Register};
+use crate::decompile::Arm64FloatEffect;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const READ_REGISTERS: &str = "__arm64_read_registers(";
 const READ_FLAGS: &str = "nzcv = __arm64_read_nzcv();";
-const FLAGS: u64 = 1 << 32;
+const FLAGS: u128 = 1 << 64;
+
+pub(super) fn float_bit(index: usize) -> u128 {
+    1 << (32 + index)
+}
 
 pub(super) fn disposable_assignments(ir: &IrFunction, abstract_frame: bool) -> BTreeSet<u64> {
     let has_call = ir.blocks.iter().any(|block| {
@@ -17,6 +22,28 @@ pub(super) fn disposable_assignments(ir: &IrFunction, abstract_frame: bool) -> B
         .iter()
         .flat_map(|block| &block.operations)
         .filter_map(|operation| {
+            if abstract_frame
+                && operation.arm64_stack_access.is_some()
+                && matches!(operation.arm64_float, Some(Arm64FloatEffect::Load { .. }))
+            {
+                return Some(operation.address);
+            }
+            if matches!(
+                operation.arm64_float,
+                Some(
+                    Arm64FloatEffect::Immediate { .. }
+                        | Arm64FloatEffect::Unary {
+                            operator: "fmov",
+                            ..
+                        }
+                        | Arm64FloatEffect::FromInteger {
+                            operator: "fmov",
+                            ..
+                        }
+                )
+            ) {
+                return Some(operation.address);
+            }
             let Some(Arm64Effect::Compute {
                 destination: Register::General { index },
                 operator,
@@ -40,13 +67,16 @@ impl Printer<'_> {
         blocks: &mut BTreeMap<u64, Block>,
         disposable: &BTreeSet<u64>,
         entry: u64,
-    ) -> u64 {
+    ) -> u128 {
         if disposable.is_empty()
-            && !blocks
-                .values()
-                .any(|block| block.body.iter().any(|line| reads_machine(line).is_some()))
+            && !blocks.values().any(|block| {
+                block
+                    .body
+                    .iter()
+                    .any(|line| reads_machine(&line.text).is_some())
+            })
         {
-            return u64::MAX;
+            return u128::MAX;
         }
         let names = self
             .registers
@@ -54,7 +84,12 @@ impl Printer<'_> {
             .iter()
             .enumerate()
             .filter(|&(_, width)| *width != 0)
-            .map(|(index, _)| (self.register_name(index), 1u64 << index))
+            .map(|(index, _)| (self.register_name(index), 1u128 << index))
+            .chain((0..32).filter_map(|index| {
+                self.floats
+                    .storage(index)
+                    .map(|(_, name)| (name, float_bit(index)))
+            }))
             .chain(std::iter::once(("nzcv".into(), FLAGS)))
             .collect::<BTreeMap<_, _>>();
         let unknown = names.values().fold(0, |mask, bit| mask | bit);
@@ -116,7 +151,7 @@ impl Printer<'_> {
             }
         }
         let mut live_in = vec![0; effects.len()];
-        let live_out = |index: usize, live_in: &[u64]| {
+        let live_out = |index: usize, live_in: &[u128]| {
             let (_, _, terminal, targets) = &effects[index];
             targets.iter().fold(*terminal, |live, target| {
                 live | indexes.get(target).map_or(unknown, |&next| live_in[next])
@@ -143,7 +178,7 @@ impl Printer<'_> {
             block.body.reverse();
             block.body.retain_mut(|line| {
                 let effect = effects.next().unwrap();
-                let retain = if let Some(args) = reads_machine(line) {
+                let retain = if let Some(args) = reads_machine(&line.text) {
                     if let Some(args) = args {
                         let pieces: Vec<_> = args.split(", ").collect();
                         let wanted = pieces
@@ -163,7 +198,7 @@ impl Printer<'_> {
                             true
                         }
                     } else {
-                        live & FLAGS != 0
+                        live & effect.writes != 0
                     }
                 } else {
                     // This is a pure assignment to a register whose value
@@ -183,34 +218,39 @@ impl Printer<'_> {
         }
         indexes
             .get(&entry)
-            .map_or(u64::MAX, |&index| live_in[index])
+            .map_or(u128::MAX, |&index| live_in[index])
     }
 }
 
 #[derive(Clone, Copy)]
 struct Effect {
-    reads: u64,
-    writes: u64,
+    reads: u128,
+    writes: u128,
 }
 
 impl Effect {
-    fn apply(self, after: u64) -> u64 {
+    fn apply(self, after: u128) -> u128 {
         self.reads | (after & !self.writes)
     }
 }
 
-fn reads_machine(line: &Line) -> Option<Option<&str>> {
-    if line.text == READ_FLAGS {
+fn reads_machine(text: &str) -> Option<Option<&str>> {
+    if text == READ_FLAGS
+        || text.split_once(" = ").is_some_and(|(_, source)| {
+            source.starts_with("__arm64_read_f32(")
+                || source.starts_with("__arm64_read_f64(")
+                || source.starts_with("__arm64_read_v_bits(")
+        })
+    {
         return Some(None);
     }
-    line.text
-        .strip_prefix(READ_REGISTERS)
+    text.strip_prefix(READ_REGISTERS)
         .and_then(|text| text.strip_suffix(");"))
         .map(Some)
 }
 
-fn statement(text: &str, names: &BTreeMap<String, u64>, unknown: u64) -> Effect {
-    if text.starts_with(READ_REGISTERS) || text == READ_FLAGS {
+fn statement(text: &str, names: &BTreeMap<String, u128>, unknown: u128) -> Effect {
+    if reads_machine(text).is_some() {
         return Effect {
             reads: 0,
             writes: words(text, names),
@@ -236,7 +276,7 @@ fn statement(text: &str, names: &BTreeMap<String, u64>, unknown: u64) -> Effect 
     }
 }
 
-fn words(text: &str, names: &BTreeMap<String, u64>) -> u64 {
+fn words(text: &str, names: &BTreeMap<String, u128>) -> u128 {
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .filter_map(|word| names.get(word))
         .fold(0, |mask, bit| mask | bit)
