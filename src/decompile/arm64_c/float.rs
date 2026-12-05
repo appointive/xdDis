@@ -573,6 +573,24 @@ impl Printer<'_> {
         let address = operation.address;
         let read = |register| self.float_register(register);
         let (destination, value) = match effect {
+            Effect::SimdConvert {
+                operator,
+                destination,
+                source,
+            } => {
+                let bits = destination.width.bits();
+                let value = if matches!(operator, "scvtf" | "ucvtf") {
+                    let integer =
+                        cast(bits, operator == "scvtf", &self.float_register_bits(source));
+                    format!("({}){integer}", destination.width.name())
+                } else {
+                    format!(
+                        "__f{bits}_from_bits(__arm64_{operator}_f{bits}_i{bits}({}))",
+                        read(source)
+                    )
+                };
+                (destination, value)
+            }
             Effect::Unary {
                 operator,
                 destination,

@@ -3,9 +3,9 @@ use crate::{
     analysis::Analysis,
     debug::DebugType,
     decompile::{
-        Arm64Address, Arm64Register, Arm64VectorEffect as Effect, Arm64VectorLayout,
-        Arm64VectorMemory as Memory, Arm64VectorSource as Source, IrExit, IrFunction, Line,
-        ValueType, Variable,
+        Arm64Address, Arm64FloatWidth, Arm64Register, Arm64VectorEffect as Effect,
+        Arm64VectorLayout, Arm64VectorMemory as Memory, Arm64VectorSource as Source, IrExit,
+        IrFunction, Line, ValueType, Variable,
     },
 };
 
@@ -166,6 +166,35 @@ impl Printer<'_> {
                 };
                 (destination, value)
             }
+            Effect::Transform {
+                operator,
+                destination,
+                result,
+                left,
+                right,
+                shift,
+                destination_read,
+            } => {
+                let mut arguments = Vec::new();
+                if destination_read.is_some() {
+                    arguments.push(read(destination));
+                }
+                arguments.push(read(left.index));
+                if let Some(right) = right {
+                    arguments.push(read(right.index));
+                }
+                if let Some(shift) = shift {
+                    arguments.push(shift.to_string());
+                }
+                let input = left.value_type;
+                (
+                    destination,
+                    format!(
+                        "__neon_{operator}_{input}_to_{result}({})",
+                        arguments.join(", ")
+                    ),
+                )
+            }
             Effect::Binary {
                 operator,
                 shape,
@@ -203,6 +232,26 @@ impl Printer<'_> {
                     literal(lane_value)
                 ),
             ),
+            Effect::FloatImmediate {
+                destination,
+                shape,
+                bits,
+            } => {
+                let width = Arm64FloatWidth::from_bits(shape.lane_bits).unwrap();
+                let value = crate::decode::arm64_float::immediate(width, bits);
+                let suffix = if width == Arm64FloatWidth::F64 {
+                    ""
+                } else {
+                    "f"
+                };
+                (
+                    destination,
+                    format!(
+                        "__neon_splat_f{}x{}({value}{suffix})",
+                        shape.lane_bits, shape.lanes
+                    ),
+                )
+            }
             Effect::Broadcast {
                 destination,
                 shape,
@@ -312,6 +361,28 @@ impl Printer<'_> {
                                 "__neon_store_lane{width}({memory}, {}, {lane});",
                                 read(first)
                             ),
+                        );
+                    }
+                } else if let Memory::Interleaved { layout } = format {
+                    let lane_bits = layout.lane_bits;
+                    let lanes = layout.lanes;
+                    let registers = Effect::registers(first, count, second);
+                    if load {
+                        for (field, register) in registers.enumerate() {
+                            push(
+                                body,
+                                address,
+                                format!(
+                                    "v{register} = __neon_ld{count}_u{lane_bits}x{lanes}_field({memory}, {field});"
+                                ),
+                            );
+                        }
+                    } else {
+                        let sources = registers.map(read).collect::<Vec<_>>().join(", ");
+                        push(
+                            body,
+                            address,
+                            format!("__neon_st{count}_u{lane_bits}x{lanes}({memory}, {sources});"),
                         );
                     }
                 } else {

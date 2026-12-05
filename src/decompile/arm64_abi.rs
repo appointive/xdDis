@@ -601,6 +601,16 @@ impl State {
                 self.writeback(&address);
             }
             Immediate { destination, bits } => self.define_float(destination, Some(bits)),
+            SimdConvert {
+                operator,
+                destination,
+                ..
+            } => {
+                self.define_float(destination, None);
+                if destination.index == 0 && matches!(operator, "fcvtzs" | "fcvtzu") {
+                    self.float_result = None;
+                }
+            }
             Unary {
                 operator: "fmov",
                 destination,

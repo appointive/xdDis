@@ -668,7 +668,10 @@ pub(super) struct VectorExpression(pub super::Arm64VectorEffect);
 
 impl fmt::Display for VectorExpression {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        use super::{Arm64VectorEffect::*, Arm64VectorMemory, Arm64VectorSource};
+        use super::{
+            Arm64FloatWidth, Arm64VectorDestinationRead, Arm64VectorEffect::*, Arm64VectorMemory,
+            Arm64VectorSource,
+        };
 
         let source = |source, lane_bits| match source {
             Arm64VectorSource::General { index } => Arm64Register::scalar_fp_gpr(index, false)
@@ -697,6 +700,34 @@ impl fmt::Display for VectorExpression {
                 }
                 write!(out, "v{left}, v{right}")
             }
+            Transform {
+                operator,
+                destination,
+                result,
+                left,
+                right,
+                shift,
+                destination_read,
+            } => {
+                write!(out, "v{destination} = {operator}.{result} ")?;
+                match destination_read {
+                    Some(Arm64VectorDestinationRead::Accumulate) => {
+                        write!(out, "v{destination}.{result}, ")?
+                    }
+                    Some(Arm64VectorDestinationRead::PreserveLowHalf) => {
+                        write!(out, "low64(v{destination}), ")?
+                    }
+                    None => {}
+                }
+                write!(out, "v{}.{}", left.index, left.value_type)?;
+                if let Some(right) = right {
+                    write!(out, ", v{}.{}", right.index, right.value_type)?;
+                }
+                if let Some(shift) = shift {
+                    write!(out, ", {shift}")?;
+                }
+                Ok(())
+            }
             Immediate {
                 destination,
                 shape,
@@ -706,6 +737,19 @@ impl fmt::Display for VectorExpression {
                 write!(
                     out,
                     "v{destination} = splat.u{}x{} {lane_value:#x}",
+                    shape.lane_bits, shape.lanes
+                )
+            }
+            FloatImmediate {
+                destination,
+                shape,
+                bits,
+            } => {
+                let width = Arm64FloatWidth::from_bits(shape.lane_bits).unwrap();
+                let value = crate::decode::arm64_float::immediate(width, bits);
+                write!(
+                    out,
+                    "v{destination} = splat.f{}x{} {value}",
                     shape.lane_bits, shape.lanes
                 )
             }
@@ -808,10 +852,15 @@ impl fmt::Display for VectorExpression {
                         .map(|index| format!("v{index}"))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    if load {
-                        write!(out, "{regs} = load_vec.{} {address}", format.bits())?;
-                    } else {
-                        write!(out, "store_vec.{} {address}, {regs}", format.bits())?;
+                    match (load, format) {
+                        (true, Arm64VectorMemory::Interleaved { layout }) => {
+                            write!(out, "{regs} = load_interleaved.{count}x{layout} {address}")?
+                        }
+                        (false, Arm64VectorMemory::Interleaved { layout }) => {
+                            write!(out, "store_interleaved.{count}x{layout} {address}, {regs}")?
+                        }
+                        (true, _) => write!(out, "{regs} = load_vec.{} {address}", format.bits())?,
+                        (false, _) => write!(out, "store_vec.{} {address}, {regs}", format.bits())?,
                     }
                 }
                 address.render_writeback(out)?;
@@ -848,6 +897,29 @@ impl fmt::Display for FloatExpression {
                     write!(out, " (from f{})", source.width.bits())?;
                 }
                 Ok(())
+            }
+            SimdConvert {
+                operator,
+                destination,
+                source,
+            } => {
+                let bits = destination.width.bits();
+                let integer = if matches!(operator, "scvtf" | "fcvtzs") {
+                    'i'
+                } else {
+                    'u'
+                };
+                if matches!(operator, "scvtf" | "ucvtf") {
+                    write!(
+                        out,
+                        "{destination} = {operator}.{integer}{bits}->f{bits} {source}"
+                    )
+                } else {
+                    write!(
+                        out,
+                        "{destination} = {operator}.f{bits}->{integer}{bits} {source}"
+                    )
+                }
             }
             Binary {
                 operator: name,

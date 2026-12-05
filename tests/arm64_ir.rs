@@ -111,6 +111,120 @@ fn aarch64_preserves_neon_pair_registers_index_scaling_and_partial_lane_writes()
 }
 
 #[test]
+fn aarch64_neon_mixed_width_operations_preserve_the_old_destination() {
+    use xddis::decompile::{Arm64VectorDestinationRead, Arm64VectorEffect, Arm64VectorKind};
+
+    let words = [
+        0x6e21_4820, // uqxtn2 v0.16b, v1.8h
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    let operation = &ir.blocks[0].operations[0];
+    assert_eq!(operation.text, "v0 = uqxtn2.u8x16 low64(v0), v1.u16x8");
+    assert!(matches!(
+        operation.arm64_vector,
+        Some(Arm64VectorEffect::Transform {
+            operator: "uqxtn2",
+            left,
+            result,
+            destination_read: Some(Arm64VectorDestinationRead::PreserveLowHalf),
+            ..
+        }) if left.value_type.shape.lane_bits == 16 && result.element == Arm64VectorKind::Unsigned
+    ));
+    assert!(
+        ir.arm64_inputs
+            .iter()
+            .any(|input| matches!(input, Arm64Input::VectorRegister { register: 0, .. }))
+    );
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains("return __neon_uqxtn2_u16x8_to_u8x16(vec_arg_0, vec_arg_1);"),
+        "{c}"
+    );
+
+    let words = [
+        0x4e65_c083, // smull2 v3.4s, v4.8h, v5.8h
+        0x4e61_6af6, // fcvtn2 v22.4s, v23.2d
+        0x4f40_0528, // sshr v8.2d, v9.2d, #64
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    let operations = &ir.blocks[0].operations;
+    assert_eq!(operations[0].text, "v3 = smull2.i32x4 v4.i16x8, v5.i16x8");
+    assert_eq!(
+        operations[1].text,
+        "v22 = fcvtn2.f32x4 low64(v22), v23.f64x2"
+    );
+    assert_eq!(operations[2].text, "v8 = sshr.i64x2 v9.i64x2, 64");
+
+    let words = [
+        0xbd40_0000, // ldr s0, [x0]
+        0x5e21_d800, // scvtf s0, s0
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    assert_eq!(ir.blocks[0].operations[1].text, "s0 = scvtf.i32->f32 s0");
+    let c = arm64_c(&words).to_string();
+    assert!(c.contains("(float)(int32_t)(__f32_bits(s0))"), "{c}");
+}
+
+#[test]
+fn aarch64_neon_interleaved_transfers_track_field_order_and_writeback() {
+    let words = [
+        0x4c40_895f, // ld2 {v31.4s, v0.4s}, [x10]
+        0x4c9f_892f, // st2 {v15.4s, v16.4s}, [x9], #32
+        0x0cdf_47fe, // ld3 {v30.4h, v31.4h, v0.4h}, [sp], #24
+        0xd65f_03c0, // ret
+    ];
+    with_arm64(&words, |report| {
+        assert_eq!(
+            report.instructions[&BASE].text,
+            "ld2 {v31.4s, v0.4s}, [x10]"
+        );
+        assert_eq!(
+            report.instructions[&(BASE + 4)].text,
+            "st2 {v15.4s, v16.4s}, [x9], #32"
+        );
+    });
+    let ir = arm64_ir(&words);
+    let operations = &ir.blocks[0].operations;
+    assert_eq!(operations[0].text, "v31, v0 = load_interleaved.2x4s [x10]");
+    assert!(
+        operations[1]
+            .text
+            .starts_with("store_interleaved.2x4s [x9], v15, v16")
+    );
+    assert!(
+        operations[2]
+            .text
+            .starts_with("v30, v31, v0 = load_interleaved.3x4h [sp]")
+    );
+    let c = arm64_c(&words).to_string();
+    assert!(c.contains("v31 = __neon_ld2_u32x4_field(x10, 0);"), "{c}");
+    assert!(c.contains("v0 = __neon_ld2_u32x4_field(x10, 1);"), "{c}");
+    assert!(c.contains("__neon_st2_u32x4(x9, v15, v16);"), "{c}");
+}
+
+#[test]
+fn aarch64_neon_rejects_reserved_vector_arrangements() {
+    use xddis::decode::{Disassembler, Syntax};
+
+    let mut decoder = Disassembler::new(Mode::Arm64, Syntax::Intel);
+    for word in [
+        0x0ee2_0153u32, // SADDL cannot widen 64-bit elements.
+        0x0c40_8d5f,    // Interleaved LD2 does not support .1d.
+        0x0f40_0528,    // SSHR needs two lanes for 64-bit vector elements.
+        0x2f05_f62c,    // Vector FMOV of doubles requires Q.
+        0x0eda_3b38,    // ZIP1 does not support .1d.
+    ] {
+        assert!(
+            decoder.decode(&word.to_le_bytes(), BASE).is_err(),
+            "{word:#010x}"
+        );
+    }
+}
+
+#[test]
 fn aarch64_decodes_and_lifts_half_precision_scalars() {
     use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
 

@@ -149,6 +149,11 @@ pub enum Arm64FloatEffect {
         #[serde(skip_serializing_if = "Option::is_none")]
         fractional_bits: Option<u8>,
     },
+    SimdConvert {
+        operator: &'static str,
+        destination: Arm64FloatRegister,
+        source: Arm64FloatRegister,
+    },
     Load {
         destination: Arm64FloatRegister,
         second: Option<Arm64FloatRegister>,
@@ -172,6 +177,7 @@ impl Arm64FloatEffect {
             | Self::Immediate { destination, .. }
             | Self::Select { destination, .. }
             | Self::FromInteger { destination, .. }
+            | Self::SimdConvert { destination, .. }
             | Self::Load { destination, .. } => Some(destination),
             _ => None,
         }
@@ -180,9 +186,9 @@ impl Arm64FloatEffect {
     pub(crate) fn sources(self) -> [Option<Arm64FloatRegister>; 3] {
         let some = Some;
         match self {
-            Self::Unary { source, .. } | Self::ToInteger { source, .. } => {
-                [some(source), None, None]
-            }
+            Self::Unary { source, .. }
+            | Self::ToInteger { source, .. }
+            | Self::SimdConvert { source, .. } => [some(source), None, None],
             Self::Binary { left, right, .. }
             | Self::Select { left, right, .. }
             | Self::ConditionalCompare { left, right, .. } => [some(left), some(right), None],
@@ -205,6 +211,15 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
 
     if let Some(memory) = decode_memory(word, pc) {
         return Some(memory);
+    }
+    if word & 0xd000_0000 == 0x5000_0000
+        && let Some((operator, width)) = simd_conversion(word & !(1 << 28))
+    {
+        return Some(SimdConvert {
+            operator,
+            destination: Arm64FloatRegister::new((word & 31) as u8, width),
+            source: Arm64FloatRegister::new(((word >> 5) & 31) as u8, width),
+        });
     }
     let width = match (word >> 22) & 3 {
         0 => F32,
@@ -294,15 +309,7 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
         });
     }
     if word & 0xff20_1fe0 == 0x1e20_1000 {
-        let imm = (word >> 13) & 255;
-        let exponent = (imm as i32 >> 4 & 3) + if imm & 64 == 0 { 1 } else { -3 };
-        let fraction = u64::from(imm & 15);
-        let sign = u64::from(imm >> 7);
-        let bits = match width {
-            F16 => sign << 15 | ((exponent + 15) as u64) << 10 | fraction << 6,
-            F32 => sign << 31 | ((exponent + 127) as u64) << 23 | fraction << 19,
-            F64 => sign << 63 | ((exponent + 1023) as u64) << 52 | fraction << 48,
-        };
+        let bits = expand_immediate(width, (word >> 13) as u8);
         return Some(Immediate { destination, bits });
     }
     let integer_width = if word >> 31 == 0 { 32 } else { 64 };
@@ -492,6 +499,38 @@ fn decode_memory(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
     })
 }
 
+pub(super) fn simd_conversion(word: u32) -> Option<(&'static str, Arm64FloatWidth)> {
+    use Arm64FloatWidth::*;
+
+    let (to_float, width) = match word & 0x9fff_fc00 {
+        0x0e79_d800 => (true, F16),
+        0x0ef9_b800 => (false, F16),
+        0x0e21_d800 => (true, F32),
+        0x0e61_d800 => (true, F64),
+        0x0ea1_b800 => (false, F32),
+        0x0ee1_b800 => (false, F64),
+        _ => return None,
+    };
+    let operator = match (to_float, word & (1 << 29) != 0) {
+        (true, false) => "scvtf",
+        (true, true) => "ucvtf",
+        (false, false) => "fcvtzs",
+        (false, true) => "fcvtzu",
+    };
+    Some((operator, width))
+}
+
+pub(super) fn expand_immediate(width: Arm64FloatWidth, imm: u8) -> u64 {
+    let exponent = (i32::from(imm) >> 4 & 3) + if imm & 64 == 0 { 1 } else { -3 };
+    let fraction = u64::from(imm & 15);
+    let sign = u64::from(imm >> 7);
+    match width {
+        Arm64FloatWidth::F16 => sign << 15 | ((exponent + 15) as u64) << 10 | fraction << 6,
+        Arm64FloatWidth::F32 => sign << 31 | ((exponent + 127) as u64) << 23 | fraction << 19,
+        Arm64FloatWidth::F64 => sign << 63 | ((exponent + 1023) as u64) << 52 | fraction << 48,
+    }
+}
+
 pub(crate) fn immediate(width: Arm64FloatWidth, bits: u64) -> String {
     match width {
         Arm64FloatWidth::F16 => format!("{:?}", widen_half(bits as u16)),
@@ -581,7 +620,14 @@ impl fmt::Display for Arm64FloatEffect {
                 operator,
                 destination,
                 source,
-            } => write!(out, "{operator} {destination}, {source}"),
+            }
+            | SimdConvert {
+                operator,
+                destination,
+                source,
+            } => {
+                write!(out, "{operator} {destination}, {source}")
+            }
             Binary {
                 operator,
                 destination,

@@ -20,7 +20,8 @@ pub use crate::decode::arm64_float::{
     Arm64FloatAddress, Arm64FloatEffect, Arm64FloatIndex, Arm64FloatRegister, Arm64FloatWidth,
 };
 pub use crate::decode::arm64_vector::{
-    Arm64VectorEffect, Arm64VectorKind, Arm64VectorLayout, Arm64VectorMemory, Arm64VectorSource,
+    Arm64VectorDestinationRead, Arm64VectorEffect, Arm64VectorKind, Arm64VectorLayout,
+    Arm64VectorMemory, Arm64VectorOperand, Arm64VectorSource, Arm64VectorType,
 };
 pub use crate::decode::riscv::{
     IntegerEffect as RiscVIntegerEffect, IntegerOperand as RiscVIntegerOperand,

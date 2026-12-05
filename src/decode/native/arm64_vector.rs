@@ -1,10 +1,12 @@
 use super::{
     arm64,
-    arm64_float::Arm64FloatAddress,
+    arm64_float::{self, Arm64FloatAddress, Arm64FloatWidth},
     arm64_values::{self, Offset},
 };
 use serde::Serialize;
 use std::fmt;
+
+mod transform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Arm64VectorLayout {
@@ -57,10 +59,43 @@ impl Arm64VectorKind {
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
+pub struct Arm64VectorType {
+    pub shape: Arm64VectorLayout,
+    pub element: Arm64VectorKind,
+}
+
+impl fmt::Display for Arm64VectorType {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            out,
+            "{}{}x{}",
+            self.element.prefix(),
+            self.shape.lane_bits,
+            self.shape.lanes
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Arm64VectorOperand {
+    pub index: u8,
+    #[serde(flatten)]
+    pub value_type: Arm64VectorType,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Arm64VectorDestinationRead {
+    Accumulate,
+    PreserveLowHalf,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Arm64VectorMemory {
     Quad,
     Structure { layout: Arm64VectorLayout },
+    Interleaved { layout: Arm64VectorLayout },
     Lane { lane_bits: u8, lane: u8 },
 }
 
@@ -68,7 +103,7 @@ impl Arm64VectorMemory {
     pub(crate) fn bits(self) -> u8 {
         match self {
             Self::Quad => 128,
-            Self::Structure { layout } => layout.bits(),
+            Self::Structure { layout } | Self::Interleaved { layout } => layout.bits(),
             Self::Lane { lane_bits, .. } => lane_bits,
         }
     }
@@ -93,6 +128,18 @@ pub enum Arm64VectorEffect {
         right: u8,
         accumulator: bool,
     },
+    Transform {
+        operator: &'static str,
+        destination: u8,
+        result: Arm64VectorType,
+        left: Arm64VectorOperand,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        right: Option<Arm64VectorOperand>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        shift: Option<u8>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        destination_read: Option<Arm64VectorDestinationRead>,
+    },
     Immediate {
         destination: u8,
         shape: Arm64VectorLayout,
@@ -100,6 +147,11 @@ pub enum Arm64VectorEffect {
         immediate: u64,
         shift: u8,
         shifting_ones: bool,
+    },
+    FloatImmediate {
+        destination: u8,
+        shape: Arm64VectorLayout,
+        bits: u64,
     },
     Broadcast {
         destination: u8,
@@ -153,13 +205,16 @@ impl Arm64VectorEffect {
         match self {
             Self::Binary { shape, .. }
             | Self::Immediate { shape, .. }
+            | Self::FloatImmediate { shape, .. }
             | Self::Broadcast { shape, .. }
             | Self::ExtractBytes { shape, .. } => Some(shape),
+            Self::Transform { result, .. } => Some(result.shape),
             Self::Insert { .. } => Some(Arm64VectorLayout::new(8, true)),
             Self::Memory {
                 load: true, format, ..
             } => Some(match format {
-                Arm64VectorMemory::Structure { layout } => layout,
+                Arm64VectorMemory::Structure { layout }
+                | Arm64VectorMemory::Interleaved { layout } => layout,
                 _ => Arm64VectorLayout::new(8, true),
             }),
             _ => None,
@@ -189,7 +244,9 @@ impl Arm64VectorEffect {
     pub(crate) fn writes(self) -> u32 {
         let destination = match self {
             Self::Binary { destination, .. }
+            | Self::Transform { destination, .. }
             | Self::Immediate { destination, .. }
+            | Self::FloatImmediate { destination, .. }
             | Self::Broadcast { destination, .. }
             | Self::Insert { destination, .. }
             | Self::ExtractBytes { destination, .. }
@@ -218,6 +275,21 @@ impl Arm64VectorEffect {
                 accumulator,
                 ..
             } => (1 << left) | (1 << right) | if accumulator { 1 << destination } else { 0 },
+            Self::Transform {
+                destination,
+                left,
+                right,
+                destination_read,
+                ..
+            } => {
+                (1 << left.index)
+                    | right.map_or(0, |source| 1 << source.index)
+                    | if destination_read.is_some() {
+                        1 << destination
+                    } else {
+                        0
+                    }
+            }
             Self::Broadcast { source, .. } => source.vector_read(),
             Self::ExtractBytes { left, right, .. } => (1 << left) | (1 << right),
             Self::Insert {
@@ -263,6 +335,9 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64VectorEffect> {
     if let Some(memory) = decode_memory(word, pc, destination, left, quad) {
         return Some(memory);
     }
+    if let Some(transform) = transform::decode(word) {
+        return Some(transform);
+    }
     if word & 0x9f20_fc00 == 0x0e20_1c00 {
         let op = (((word >> 29) & 1) << 2) | u32::from(size);
         let operator = ["and", "bic", "orr", "orn", "eor", "bsl", "bit", "bif"][op as usize];
@@ -288,6 +363,16 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64VectorEffect> {
         0x0e20_3c00 => Some(("cmge", Signed, false)),
         0x2e20_3400 => Some(("cmhi", Unsigned, false)),
         0x2e20_3c00 => Some(("cmhs", Unsigned, false)),
+        0x0e20_6400 if size < 3 => Some(("smax", Signed, false)),
+        0x0e20_6c00 if size < 3 => Some(("smin", Signed, false)),
+        0x2e20_6400 if size < 3 => Some(("umax", Unsigned, false)),
+        0x2e20_6c00 if size < 3 => Some(("umin", Unsigned, false)),
+        0x0e00_1800 => Some(("uzp1", Bits, false)),
+        0x0e00_5800 => Some(("uzp2", Bits, false)),
+        0x0e00_2800 => Some(("trn1", Bits, false)),
+        0x0e00_6800 => Some(("trn2", Bits, false)),
+        0x0e00_3800 => Some(("zip1", Bits, false)),
+        0x0e00_7800 => Some(("zip2", Bits, false)),
         _ => None,
     };
     if let Some((operator, element, accumulator)) = integer {
@@ -455,12 +540,29 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64VectorEffect> {
 }
 
 fn decode_immediate(word: u32, destination: u8, quad: bool) -> Option<Arm64VectorEffect> {
-    if word & 0x9ff8_0c00 != 0x0f00_0400 {
+    if word & 0x9ff8_0400 != 0x0f00_0400 {
         return None;
     }
     let op = (word >> 29) & 1;
     let cmode = ((word >> 12) & 15) as u8;
     let imm = u64::from((((word >> 16) & 7) << 5) | ((word >> 5) & 31));
+    let half = word & 0x800 != 0;
+    if cmode == 15 {
+        let width = match (op, half) {
+            (0, true) => Arm64FloatWidth::F16,
+            (0, false) => Arm64FloatWidth::F32,
+            (1, false) if quad => Arm64FloatWidth::F64,
+            _ => return None,
+        };
+        return Some(Arm64VectorEffect::FloatImmediate {
+            destination,
+            shape: Arm64VectorLayout::new(width.bits(), quad),
+            bits: arm64_float::expand_immediate(width, imm as u8),
+        });
+    }
+    if half {
+        return None;
+    }
     let (lane_bits, shift, shifting_ones, immediate, lane_value) = match (op, cmode) {
         (0, 0 | 2 | 4 | 6 | 8 | 10) => {
             let (lane_bits, shift) = if cmode < 8 {
@@ -595,16 +697,26 @@ fn decode_memory(word: u32, pc: u64, first: u8, base: u8, quad: bool) -> Option<
         if !post && offset_register != 0 {
             return None;
         }
-        let (format, count) = if group == 0x0c00_0000 {
-            let count = match (word >> 12) & 15 {
-                7 => 1,
-                10 => 2,
-                6 => 3,
-                2 => 4,
+        let (format, count, structure) = if group == 0x0c00_0000 {
+            let (count, interleaved) = match (word >> 12) & 15 {
+                7 => (1, false),
+                10 => (2, false),
+                6 => (3, false),
+                2 => (4, false),
+                8 => (2, true),
+                4 => (3, true),
+                0 => (4, true),
                 _ => return None,
             };
             let layout = Arm64VectorLayout::new(8 << ((word >> 10) & 3), quad);
-            (Structure { layout }, count)
+            if interleaved {
+                if layout.lanes == 1 {
+                    return None;
+                }
+                (Interleaved { layout }, count, count)
+            } else {
+                (Structure { layout }, count, 1)
+            }
         } else {
             let s = ((word >> 10) & 7) as u8;
             let (lane_bits, lane_shift) = match (word >> 13) & 7 {
@@ -616,12 +728,16 @@ fn decode_memory(word: u32, pc: u64, first: u8, base: u8, quad: bool) -> Option<
             };
             let lane =
                 (u8::from(quad) << 3 | (s & if lane_bits == 64 { 0 } else { 7 })) >> lane_shift;
-            (Lane { lane_bits, lane }, 1)
+            (Lane { lane_bits, lane }, 1, 1)
         };
         let writeback =
             (post && offset_register == 31).then_some(i64::from(format.bits() / 8 * count));
         return Some(Arm64VectorEffect::Memory {
-            mnemonic: if load { "ld1" } else { "st1" },
+            mnemonic: if load {
+                ["ld1", "ld2", "ld3", "ld4"][usize::from(structure - 1)]
+            } else {
+                ["st1", "st2", "st3", "st4"][usize::from(structure - 1)]
+            },
             load,
             first,
             count,
@@ -687,6 +803,40 @@ impl fmt::Display for Arm64VectorEffect {
                 write!(
                     out,
                     "{operator} v{destination}.{shape}, v{left}.{shape}, v{right}.{shape}"
+                )
+            }
+            Transform {
+                operator,
+                destination,
+                result,
+                left,
+                right,
+                shift,
+                ..
+            } => {
+                write!(
+                    out,
+                    "{operator} v{destination}.{}, v{}.{}",
+                    result.shape, left.index, left.value_type.shape
+                )?;
+                if let Some(right) = right {
+                    write!(out, ", v{}.{}", right.index, right.value_type.shape)?;
+                }
+                if let Some(shift) = shift {
+                    write!(out, ", #{shift}")?;
+                }
+                Ok(())
+            }
+            FloatImmediate {
+                destination,
+                shape,
+                bits,
+            } => {
+                let width = Arm64FloatWidth::from_bits(shape.lane_bits).unwrap();
+                write!(
+                    out,
+                    "fmov v{destination}.{shape}, #{}",
+                    arm64_float::immediate(width, bits)
                 )
             }
             Immediate {
@@ -794,7 +944,8 @@ impl fmt::Display for Arm64VectorEffect {
                             write!(out, ", q{second}")?;
                         }
                     }
-                    Arm64VectorMemory::Structure { layout } => {
+                    Arm64VectorMemory::Structure { layout }
+                    | Arm64VectorMemory::Interleaved { layout } => {
                         write!(out, "{mnemonic} {{")?;
                         for (offset, register) in Self::registers(first, count, second).enumerate()
                         {
