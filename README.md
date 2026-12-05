@@ -80,7 +80,7 @@ Drag a function tab by its name to reorder it within its group. Saving the works
 
 ### Discord Rich Presence
 
-xdDis connects to Discord Desktop at startup using its built-in Discord Application ID and retries if Discord starts later. The compact status shows the file name during analysis and switches to the selected function's name and address. The full activity card can show “dispatch_event · 0x401000” alongside “sample.exe · PE · x86-64” and the elapsed time. When you switch functions quickly, xdDis sends the latest selection at the next update. **View → Discord Rich Presence…** lets users turn sharing off.
+xdDis connects to Discord Desktop at startup using its built-in Discord Application ID and retries if Discord starts later. The status shows the file name while the binary is loading. When you select a function, it shows **dispatch_event · 0x401000 · sample.exe**. The full activity card also shows what you're doing, the binary's format and architecture, and the elapsed time. When you switch functions quickly, xdDis sends the latest selection at the next update. **View → Discord Rich Presence…** lets users turn sharing off.
 
 The activity card includes a **GitHub** button and uses the Discord art asset named `xddis` for the XD logo. Discord displays the button to other viewers of the profile.
 

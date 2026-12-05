@@ -103,23 +103,37 @@ impl Presence {
     };
 
     fn activity(&self, start: i64) -> activity::Activity<'static> {
-        let details = if let Some(function) = &self.function {
-            let address = format!(" · {:#x}", function.address);
-            activity_text(&function.name, &address, "Unnamed function")
-        } else {
-            self.details.to_owned()
-        };
-        let status_display = if self.function.is_some() {
-            activity::StatusDisplayType::Details
-        } else if self.binary.is_some() {
-            activity::StatusDisplayType::State
-        } else {
-            activity::StatusDisplayType::Name
-        };
-        let logo_text = if self.function.is_some() {
-            self.details
-        } else {
-            "xdDis"
+        use activity::StatusDisplayType;
+
+        let platform = self
+            .binary
+            .as_ref()
+            .and_then(|binary| binary.platform)
+            .map_or_else(String::new, |(format, arch)| {
+                format!(" · {format} · {arch}")
+            });
+        let (details, state, status_display) = match (&self.function, &self.binary) {
+            (Some(function), binary) => (
+                function_status(function, binary.as_ref()),
+                Some(format!("{}{platform}", self.details)),
+                StatusDisplayType::Details,
+            ),
+            (None, Some(binary)) => {
+                let name = activity_name(&binary.name, "Unknown file");
+                let name = truncate_name(&name, MAX_ACTIVITY_TEXT - platform.len());
+                let state = if platform.is_empty() && name.chars().nth(1).is_none() {
+                    // Discord rejects activity fields shorter than two characters.
+                    format!("File {name}")
+                } else {
+                    format!("{name}{platform}")
+                };
+                (
+                    self.details.to_owned(),
+                    Some(state),
+                    StatusDisplayType::State,
+                )
+            }
+            (None, None) => (self.details.to_owned(), None, StatusDisplayType::Name),
         };
         let mut output = activity::Activity::new()
             .activity_type(activity::ActivityType::Playing)
@@ -128,39 +142,49 @@ impl Presence {
             .assets(
                 activity::Assets::new()
                     .large_image(LOGO_ASSET)
-                    .large_text(logo_text),
+                    .large_text("xdDis"),
             )
             .buttons(vec![activity::Button::new("GitHub", GITHUB_URL)])
             .timestamps(activity::Timestamps::new().start(start));
-        if let Some(binary) = &self.binary {
-            let platform = binary.platform.map_or_else(String::new, |(format, arch)| {
-                format!(" · {format} · {arch}")
-            });
-            let state = activity_text(&binary.name, &platform, "Unknown file");
-            // Discord rejects activity fields shorter than two characters.
-            output = output.state(if state.chars().nth(1).is_none() {
-                format!("File {state}")
-            } else {
-                state
-            });
+        if let Some(state) = state {
+            output = output.state(state);
         }
         output
     }
 }
 
-fn activity_text(name: &str, suffix: &str, fallback: &str) -> String {
+fn function_status(function: &FunctionContext, binary: Option<&BinaryContext>) -> String {
+    const SEPARATOR: &str = " · ";
+    let address = format!("{SEPARATOR}{:#x}", function.address);
+    let name = activity_name(&function.name, "Unnamed function");
+    let available = MAX_ACTIVITY_TEXT - address.len();
+    let Some(binary) = binary else {
+        return format!("{}{address}", truncate_name(&name, available));
+    };
+    let binary = activity_name(&binary.name, "Unknown file");
+    let available = available - SEPARATOR.len();
+    // Share space between long names and give any unused space to the other name.
+    let function_limit = available - binary.len().min(available / 2);
+    let name = truncate_name(&name, function_limit);
+    let binary = truncate_name(&binary, available - name.len());
+    format!("{name}{address}{SEPARATOR}{binary}")
+}
+
+fn activity_name(name: &str, fallback: &str) -> String {
     let cleaned: String = name.chars().filter(|ch| !ch.is_control()).collect();
     let name = cleaned.trim();
-    let name = if name.is_empty() { fallback } else { name };
-    let limit = MAX_ACTIVITY_TEXT - suffix.len();
+    if name.is_empty() { fallback } else { name }.to_owned()
+}
+
+fn truncate_name(name: &str, limit: usize) -> std::borrow::Cow<'_, str> {
     if name.len() <= limit {
-        return format!("{name}{suffix}");
+        return name.into();
     }
     let mut end = limit - '…'.len_utf8();
     while !name.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}…{suffix}", &name[..end])
+    format!("{}…", &name[..end]).into()
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -515,9 +539,10 @@ mod tests {
             ipc.sent[0].1["args"]["activity"],
             json!({
                 "type": 0, "status_display_type": 2,
-                "details": "dispatch_event · 0x401000", "state": "fixture.elf · ELF · AArch64",
+                "details": "dispatch_event · 0x401000 · fixture.elf",
+                "state": "Exploring a control-flow graph · ELF · AArch64",
                 "timestamps": {"start": 123},
-                "assets": {"large_image": "xddis", "large_text": "Exploring a control-flow graph"},
+                "assets": {"large_image": "xddis", "large_text": "xdDis"},
                 "buttons": [{"label": "GitHub", "url": "https://github.com/appointive/xdDis"}]
             })
         );
@@ -554,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn keeps_function_address_and_binary_platform_when_names_are_too_long() {
+    fn shortens_long_names_and_preserves_the_full_address() {
         let presence = Presence {
             details: "Inspecting lifted IR",
             binary: Some(BinaryContext {
@@ -572,9 +597,10 @@ mod tests {
         assert!(state.len() <= MAX_ACTIVITY_TEXT);
         assert!(details.len() <= MAX_ACTIVITY_TEXT);
         assert!(!state.contains('\n') && !details.contains('\t'));
-        assert!(state.starts_with("界"));
-        assert!(state.ends_with("… · ELF · AArch64"));
+        assert_eq!(state, "Inspecting lifted IR · ELF · AArch64");
         assert!(details.starts_with("損"));
-        assert!(details.ends_with("… · 0xffffffffffffffff"));
+        let (function, binary) = details.split_once(" · 0xffffffffffffffff · ").unwrap();
+        assert!(function.ends_with('…'));
+        assert!(binary.starts_with('界') && binary.ends_with('…'));
     }
 }
