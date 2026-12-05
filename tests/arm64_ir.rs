@@ -287,6 +287,34 @@ fn aarch64_counted_loops_keep_flags_observed_after_the_loop() {
 }
 
 #[test]
+fn aarch64_counted_loops_keep_pointer_aliases_live_on_exit() {
+    let words = [
+        0xb400_0162, // cbz x2, ret
+        0xaa02_03e8, // mov x8, x2
+        0xaa00_03e9, // mov x9, x0
+        0xaa01_03ea, // mov x10, x1
+        0x3cc1_0540, // ldr q0, [x10], #16
+        0xf100_2108, // subs x8, x8, #8
+        0x9100_412d, // add x13, x9, #16
+        0x9100_4129, // add x9, x9, #16
+        0x3c9f_01a0, // stur q0, [x13, #-16]
+        0x54ff_ff61, // b.ne ldr
+        0xf900_000d, // str x13, [x0]
+        0xd65f_03c0, // ret
+    ];
+    let code = arm64_c(&words).to_string();
+    assert!(code.contains("__neon_load128(x10 + i * 2)"), "{code}");
+    assert!(
+        code.contains("x13 = x9 + 16;") && code.contains("x9 = x9 + 16;"),
+        "{code}"
+    );
+    assert!(
+        code.contains("__neon_store128(x13 - 16, v0);") && code.contains("__write64(arg_0, x13);"),
+        "{code}"
+    );
+}
+
+#[test]
 fn aarch64_decodes_and_lifts_half_precision_scalars() {
     use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
 

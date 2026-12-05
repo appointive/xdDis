@@ -449,6 +449,62 @@ mod tests {
             code.contains("__neon_store128((uintptr_t)&dst[i], v0)"),
             "{code}"
         );
+
+        let mut debug = debug;
+        debug
+            .functions
+            .get_mut(&0x1000)
+            .unwrap()
+            .function
+            .parameters
+            .push(DebugVariable {
+                name: "start".into(),
+                value_type: Some(DebugType::named("size_t", integer(8, false), Some(8))),
+                locations: Vec::new(),
+            });
+        let instructions = [
+            0xb400_01a2u32, // cbz x2, ret
+            0xaa02_03e8,    // mov x8, x2
+            0x8b03_0409,    // add x9, x0, x3, lsl #1
+            0x9100_4129,    // add x9, x9, #16
+            0x8b03_042a,    // add x10, x1, x3, lsl #1
+            0xaa1f_03e3,    // mov x3, xzr
+            0x3cc1_0540,    // ldr q0, [x10], #16
+            0xf100_2108,    // subs x8, x8, #8
+            0x9100_612c,    // add x12, x9, #24
+            0xd100_218d,    // sub x13, x12, #8
+            0x9100_8129,    // add x9, x9, #32
+            0xad3f_81a0,    // stp q0, q0, [x13, #-16]
+            0x54ff_ff41,    // b.ne ldr
+            0xd65f_03c0,    // ret
+        ];
+        let bytes: Vec<_> = instructions
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let code =
+            decompile_with_debug(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&debug)).unwrap();
+        let text = code.to_string();
+        assert!(
+            text.contains("x9 = (int64_t)(x3 << 1) / 2;") && text.contains("x3 = 0;"),
+            "{text}"
+        );
+        assert!(
+            text.contains("__neon_load128((uintptr_t)&src[(int64_t)(x10 + i)])"),
+            "{text}"
+        );
+        assert!(
+            text.contains("__neon_store128((uintptr_t)&dst[(int64_t)(x9 + i * 2 + 8)], v0)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("__neon_store128((uintptr_t)&dst[(int64_t)(x9 + i * 2 + 16)], v0)"),
+            "{text}"
+        );
+        assert!(!text.contains("x12 =") && !text.contains("x13 ="), "{text}");
+        assert_eq!(code.source_aliases[&0x1020], 0x1018);
     }
 
     #[test]

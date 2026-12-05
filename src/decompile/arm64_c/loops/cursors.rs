@@ -1,19 +1,28 @@
 use super::{
-    Arm64Effect, Arm64Operand, Block, Counter, IrBlock, Printer, Register, assignment,
+    Arm64Effect, Arm64Operand, Block, Counter, IrBlock, IrOperation, Printer, Register, assignment,
     bare_register, displacement, memory, register_index, register_mask, uses, word_offsets, writes,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 pub(super) struct Cursor {
     pub(super) lines: BTreeMap<usize, Option<String>>,
     pub(super) updates: Vec<u64>,
+    pub(super) capture: Option<(u64, String)>,
 }
 
 struct Pointer<'a> {
     name: &'a str,
     element_size: i64,
     bias: i64,
-    initializer: u64,
+    omitted: BTreeSet<u64>,
+    capture: Option<OffsetCapture>,
+}
+
+struct OffsetCapture {
+    address: u64,
+    expression: String,
+    elements: bool,
 }
 
 impl Printer<'_> {
@@ -24,6 +33,7 @@ impl Printer<'_> {
         code: &Block,
         before: &Block,
         counter: &Counter,
+        live_at_header: u128,
         live_after: u128,
         index: &str,
         span: &str,
@@ -36,11 +46,13 @@ impl Printer<'_> {
             .operations
             .iter()
             .filter_map(memory)
-            .filter_map(|mem| {
-                matches!(mem.base, Register::General { .. })
-                    .then_some(register_index(mem.base).unwrap())
-            })
+            .filter_map(|mem| general_index(mem.base))
+            .chain(ir.operations.iter().filter_map(|op| {
+                let update = AffineCopy::from_operation(op)?;
+                (update.destination == update.source).then_some(update.source)
+            }))
             .collect();
+        let names = std::array::from_fn(|index| self.register_name(index));
         bases
             .into_iter()
             .filter_map(|base| {
@@ -52,9 +64,28 @@ impl Printer<'_> {
                 let pointer = (!uses(span, &name))
                     .then(|| self.typed_cursor(preheader, before, reg, &name))
                     .flatten();
-                let cursor = cursor(ir, code, reg, &name, &counter.step, index, pointer.as_ref())?;
+                let mut cursor = Cursor::build(
+                    ir,
+                    code,
+                    base,
+                    &names,
+                    counter.step,
+                    index,
+                    pointer.as_ref(),
+                    live_at_header | live_after,
+                )?;
                 if let Some(pointer) = pointer {
-                    omitted.insert(pointer.initializer);
+                    omitted.extend(pointer.omitted);
+                    if let Some(capture) = pointer.capture {
+                        if capture.expression == name {
+                            omitted.insert(capture.address);
+                        } else {
+                            cursor.capture = Some((
+                                capture.address,
+                                format!("{name} = {};", capture.expression),
+                            ));
+                        }
+                    }
                 }
                 Some(cursor)
             })
@@ -68,11 +99,36 @@ impl Printer<'_> {
         reg: Register,
         name: &str,
     ) -> Option<Pointer<'a>> {
-        let initializer = preheader
+        let mut definitions = preheader
             .operations
             .iter()
+            .enumerate()
             .rev()
-            .find(|op| writes(op, reg))?;
+            .filter(|(_, op)| writes(op, reg));
+        let mut bias = 0i64;
+        let mut omitted = BTreeSet::new();
+        let (position, initializer) = loop {
+            let (position, definition) = definitions.next()?;
+            if let Some(copy) = AffineCopy::from_operation(definition)
+                && copy.destination == copy.source
+            {
+                let expected = displacement(name.to_owned(), copy.offset);
+                if assignment(before, definition.address, name)? != expected
+                    || before
+                        .body
+                        .iter()
+                        .filter(|line| line.address == Some(definition.address))
+                        .count()
+                        != 1
+                {
+                    return None;
+                }
+                bias = bias.checked_add(copy.offset)?;
+                omitted.insert(definition.address);
+            } else {
+                break (position, definition);
+            }
+        };
         let Arm64Effect::Compute {
             operator,
             operands,
@@ -83,34 +139,68 @@ impl Printer<'_> {
         else {
             return None;
         };
-        let (root, bias) = match (*operator, operands.as_slice()) {
-            ("copy", [root]) => (root, 0),
+        let (root, constant, offset) = match (*operator, operands.as_slice()) {
+            ("copy", [root]) => (root, 0, None),
             ("add", [root, Arm64Operand::Immediate { value }]) => {
-                (root, i64::try_from(*value).ok()?)
+                (root, i64::try_from(*value).ok()?, None)
             }
             ("sub", [root, Arm64Operand::Immediate { value }]) => {
-                (root, -i64::try_from(*value).ok()?)
+                (root, -i64::try_from(*value).ok()?, None)
             }
+            ("add", [root, offset @ Arm64Operand::Register { .. }]) => (root, 0, Some(offset)),
             _ => return None,
         };
+        let bias = bias.checked_add(constant)?;
         let root = register_index(bare_register(root, 64)?)?;
         if self.registers.written & (1 << root) != 0 {
             return None;
         }
         let parameter = self.parameter(root)?;
         let element_size = i64::try_from(parameter.source_type.as_ref()?.pointee_size?).ok()?;
-        if element_size <= 0
-            || assignment(before, initializer.address, name).is_none()
+        if element_size <= 0 {
+            return None;
+        }
+        let root_expression = super::super::parameter_value(parameter, 64);
+        let (expected, capture) = if let Some(offset) = offset {
+            let expression = self.operand(offset, 64);
+            let elements = element_size == 1
+                || (element_size as u64).is_power_of_two()
+                    && alignment(offset, &preheader.operations[..position])
+                        >= (element_size as u64).trailing_zeros();
+            let capture = OffsetCapture {
+                address: initializer.address,
+                expression: if elements && element_size != 1 {
+                    let term = if matches!(offset, Arm64Operand::Register { shift: Some(shift), .. } if shift.operation == "lsl")
+                    {
+                        expression.clone()
+                    } else {
+                        format!("({expression})")
+                    };
+                    format!("(int64_t){term} / {element_size}")
+                } else {
+                    expression.clone()
+                },
+                elements,
+            };
+            (format!("{root_expression} + {expression}"), Some(capture))
+        } else {
+            omitted.insert(initializer.address);
+            (displacement(root_expression, constant), None)
+        };
+        if assignment(before, initializer.address, name)? != expected
             || before
                 .body
                 .iter()
                 .filter(|line| line.address == Some(initializer.address))
                 .count()
                 != 1
-            || before
-                .body
-                .iter()
-                .any(|line| line.address > Some(initializer.address) && uses(&line.text, name))
+            || before.body.iter().any(|line| {
+                line.address > Some(initializer.address)
+                    && !line
+                        .address
+                        .is_some_and(|address| omitted.contains(&address))
+                    && uses(&line.text, name)
+            })
         {
             return None;
         }
@@ -118,129 +208,327 @@ impl Printer<'_> {
             name: &parameter.name,
             element_size,
             bias,
-            initializer: initializer.address,
+            omitted,
+            capture,
         })
     }
 }
 
-fn cursor(
-    ir: &IrBlock,
-    block: &Block,
-    reg: Register,
-    name: &str,
-    step: &u64,
-    index: &str,
-    pointer: Option<&Pointer<'_>>,
-) -> Option<Cursor> {
-    let mut delta = 0i64;
-    let mut transfers = BTreeMap::new();
-    let mut increments = BTreeMap::new();
-    for op in &ir.operations {
-        let advance = if let Some(access) = memory(op).filter(|access| access.base == reg) {
-            if access.indexed || access.register_post_index {
-                return None;
+fn alignment(operand: &Arm64Operand, earlier: &[IrOperation]) -> u32 {
+    let Arm64Operand::Register {
+        mut register,
+        width: 64,
+        extension: None,
+        shift,
+        inverted: false,
+    } = *operand
+    else {
+        return 0;
+    };
+    let mut low_zeros = match shift {
+        Some(shift) if shift.operation == "lsl" => u32::from(shift.amount),
+        None => 0,
+        _ => return 0,
+    };
+    for op in earlier.iter().rev() {
+        if !writes(op, register) {
+            continue;
+        }
+        let Some(Arm64Effect::Compute {
+            operator,
+            operands,
+            width: 64,
+            ..
+        }) = &op.arm64_effect
+        else {
+            break;
+        };
+        match (*operator, operands.as_slice()) {
+            ("const", [Arm64Operand::Immediate { value }]) => {
+                return (low_zeros + value.trailing_zeros()).min(64);
             }
-            if matches!(op.arm64_effect, Some(Arm64Effect::Load { destination, second, .. }) if destination == reg || second == Some(reg))
+            ("and", [_, Arm64Operand::Immediate { value }]) => {
+                return (low_zeros + value.trailing_zeros()).min(64);
+            }
+            ("copy", [source]) | ("lsl", [source, Arm64Operand::Immediate { .. }]) => {
+                let Some(source) = bare_register(source, 64) else {
+                    break;
+                };
+                register = source;
+                if let [_, Arm64Operand::Immediate { value }] = operands.as_slice() {
+                    low_zeros = (low_zeros + *value as u32).min(64);
+                }
+            }
+            _ => break,
+        }
+    }
+    low_zeros
+}
+
+fn general_index(register: Register) -> Option<usize> {
+    match register {
+        Register::General { index } => Some(usize::from(index)),
+        _ => None,
+    }
+}
+
+struct AffineCopy {
+    destination: usize,
+    source: usize,
+    offset: i64,
+}
+
+impl AffineCopy {
+    fn from_operation(op: &IrOperation) -> Option<Self> {
+        let Arm64Effect::Compute {
+            operator,
+            destination,
+            operands,
+            width: 64,
+            sets_flags: false,
+        } = op.arm64_effect.as_ref()?
+        else {
+            return None;
+        };
+        let (source, offset) = match (*operator, operands.as_slice()) {
+            ("copy", [source]) => (source, 0),
+            ("add", [source, Arm64Operand::Immediate { value }]) => {
+                (source, i64::try_from(*value).ok()?)
+            }
+            ("sub", [source, Arm64Operand::Immediate { value }]) => {
+                (source, -i64::try_from(*value).ok()?)
+            }
+            _ => return None,
+        };
+        Some(Self {
+            destination: general_index(*destination)?,
+            source: general_index(bare_register(source, 64)?)?,
+            offset,
+        })
+    }
+
+    fn assignment(&self, names: &[String; 31]) -> String {
+        format!(
+            "{} = {};",
+            names[self.destination],
+            displacement(names[self.source].clone(), self.offset)
+        )
+    }
+}
+
+struct Access {
+    row: usize,
+    argument: Range<usize>,
+    offset: i64,
+}
+
+impl Cursor {
+    fn build(
+        ir: &IrBlock,
+        block: &Block,
+        root: usize,
+        names: &[String; 31],
+        step: u64,
+        index: &str,
+        pointer: Option<&Pointer<'_>>,
+        live_on_boundary: u128,
+    ) -> Option<Self> {
+        let mut phases = [None; 31];
+        phases[root] = Some(0i64);
+        let mut lines = BTreeMap::new();
+        let mut updates = Vec::new();
+        let mut accesses = Vec::new();
+        let mut start = 0;
+        for op in &ir.operations {
+            let end = start
+                + block.body[start..].partition_point(|line| line.address <= Some(op.address));
+            let rows = start..end;
+            start = end;
+            let copy = AffineCopy::from_operation(op).filter(|copy| phases[copy.source].is_some());
+            let transfer = memory(op).and_then(|memory| {
+                let base = general_index(memory.base)?;
+                Some((memory, base, phases[base]?))
+            });
+            let update = if let Some(copy) = copy {
+                if copy.destination != root && live_on_boundary & (1 << copy.destination) != 0 {
+                    return None;
+                }
+                let phase = phases[copy.source]?.checked_add(copy.offset)?;
+                Some((copy.destination, phase, copy.assignment(names)))
+            } else if let Some((memory, base, phase)) = transfer {
+                if memory.indexed
+                    || memory.register_post_index
+                    || matches!(op.arm64_effect, Some(Arm64Effect::Load { destination, second, .. })
+                        if destination == memory.base || second == Some(memory.base))
+                {
+                    return None;
+                }
+                if let Some(delta) = memory.writeback {
+                    let name = &names[base];
+                    Some((
+                        base,
+                        phase.checked_add(delta)?,
+                        format!("{name} = {};", displacement(name.clone(), delta)),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let mut found_update = false;
+            for row in rows {
+                let line = &block.body[row];
+                if line.address != Some(op.address) {
+                    return None;
+                }
+                if update
+                    .as_ref()
+                    .is_some_and(|(_, _, expected)| line.text == *expected)
+                {
+                    if std::mem::replace(&mut found_update, true) {
+                        return None;
+                    }
+                    lines.insert(row, None);
+                    updates.push(op.address);
+                    continue;
+                }
+                let rhs_start = line.text.find(" = ").map_or(0, |position| position + 3);
+                let mut references = phases
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, phase)| phase.is_some())
+                    .flat_map(|(reg, _)| {
+                        word_offsets(&line.text[rhs_start..], &names[reg])
+                            .map(move |start| (reg, rhs_start + start))
+                    });
+                if let Some((reg, location)) = references.next() {
+                    let (memory, base, phase) = transfer?;
+                    if base != reg || references.next().is_some() {
+                        return None;
+                    }
+                    accesses.push(Access::identify(
+                        row,
+                        &line.text,
+                        location,
+                        &names[reg],
+                        phase,
+                        memory.offset,
+                    )?);
+                }
+            }
+            // Kill an older alias when the register is reused, then apply the
+            // assignment using the source phase captured before this instruction.
+            for (reg, phase) in phases
+                .iter_mut()
+                .enumerate()
+                .filter(|(_, phase)| phase.is_some())
             {
-                return None;
+                if writes(op, Register::General { index: reg as u8 }) {
+                    *phase = None;
+                }
             }
-            transfers.insert(op.address, (delta, access.offset));
-            access.writeback
-        } else if writes(op, reg) {
-            let Some(Arm64Effect::Compute {
-                operator,
-                width: 64,
-                operands,
-                sets_flags: false,
-                ..
-            }) = &op.arm64_effect
-            else {
-                return None;
-            };
-            let [source, Arm64Operand::Immediate { value }] = operands.as_slice() else {
-                return None;
-            };
-            if bare_register(source, 64) != Some(reg) {
-                return None;
+            if let Some((destination, phase, _)) = update {
+                if !found_update {
+                    return None;
+                }
+                phases[destination] = Some(phase);
             }
-            let value = i64::try_from(*value).ok()?;
-            Some(match *operator {
-                "add" => value,
-                "sub" => -value,
-                _ => return None,
-            })
-        } else {
-            None
-        };
-        if let Some(advance) = advance {
-            increments.insert(op.address, advance);
-            delta = delta.checked_add(advance)?;
+            phases[root]?;
         }
-    }
-    let step = i64::try_from(*step).ok()?;
-    if delta <= 0 || delta % step != 0 {
-        return None;
-    }
-    let scale = delta / step;
-    let mut lines = BTreeMap::new();
-    let mut memory_seen = false;
-    for (row, line) in block.body.iter().enumerate() {
-        let mut references = word_offsets(&line.text, name);
-        let Some(start) = references.next() else {
-            continue;
-        };
-        let address = line.address?;
-        if increments.get(&address).is_some_and(|&advance| {
-            line.text == format!("{name} = {};", displacement(name.to_owned(), advance))
-        }) {
-            lines.insert(row, None);
-            continue;
-        }
-        let &(phase, static_offset) = transfers.get(&address)?;
-        // A cursor may occur only as the first argument of this transfer.
-        if references.next().is_some() || !line.text[..start].ends_with('(') {
+        let delta = phases[root]?;
+        let step = i64::try_from(step).ok()?;
+        if start != block.body.len() || accesses.is_empty() || delta <= 0 || delta % step != 0 {
             return None;
         }
-        let end = start + line.text[start..].find([',', ')'])?;
-        let suffix = &line.text[start + name.len()..end];
+        for access in accesses {
+            let address =
+                render_address(&names[root], index, delta / step, access.offset, pointer)?;
+            let mut text = block.body[access.row].text.clone();
+            text.replace_range(access.argument, &address);
+            lines.insert(access.row, Some(text));
+        }
+        Some(Self {
+            lines,
+            updates,
+            capture: None,
+        })
+    }
+}
+
+impl Access {
+    fn identify(
+        row: usize,
+        text: &str,
+        start: usize,
+        name: &str,
+        phase: i64,
+        base_offset: i64,
+    ) -> Option<Self> {
+        // The only permitted read is the first argument of the lifted transfer.
+        if !text[..start].ends_with('(') {
+            return None;
+        }
+        let end = start + text[start..].find([',', ')'])?;
+        let suffix = &text[start + name.len()..end];
         let offset = match suffix.as_bytes() {
             [] => 0,
             [b' ', b'+', b' ', ..] => parse_offset(&suffix[3..])?,
             [b' ', b'-', b' ', ..] => -parse_offset(&suffix[3..])?,
             _ => return None,
         };
-        if offset < static_offset {
-            return None;
-        }
-        let bias = offset.checked_add(phase)?;
-        let replacement = if let Some(pointer) = pointer {
-            let bias = bias.checked_add(pointer.bias)?;
-            if scale % pointer.element_size == 0 && bias % pointer.element_size == 0 {
-                let index = scaled(
-                    index,
-                    scale / pointer.element_size,
-                    bias / pointer.element_size,
-                );
-                format!("(uintptr_t)&{}[{index}]", pointer.name)
-            } else {
-                format!(
-                    "(uintptr_t){} + {}",
-                    pointer.name,
-                    scaled(index, scale, bias)
-                )
-            }
-        } else {
-            format!("{name} + {}", scaled(index, scale, bias))
-        };
-        let mut text = line.text.clone();
-        text.replace_range(start..end, &replacement);
-        lines.insert(row, Some(text));
-        memory_seen = true;
+        (offset >= base_offset).then_some(Self {
+            row,
+            argument: start..end,
+            offset: offset.checked_add(phase)?,
+        })
     }
-    memory_seen.then(|| Cursor {
-        lines,
-        updates: increments.into_keys().collect(),
-    })
+}
+
+fn render_address(
+    name: &str,
+    index: &str,
+    scale: i64,
+    bias: i64,
+    pointer: Option<&Pointer<'_>>,
+) -> Option<String> {
+    if let Some(pointer) = pointer {
+        let bias = bias.checked_add(pointer.bias)?;
+        if scale % pointer.element_size == 0 && bias % pointer.element_size == 0 {
+            let index = scaled(
+                index,
+                scale / pointer.element_size,
+                bias / pointer.element_size,
+            );
+            match &pointer.capture {
+                Some(capture) if capture.elements => {
+                    return Some(format!(
+                        "(uintptr_t)&{}[(int64_t)({name} + {index})]",
+                        pointer.name
+                    ));
+                }
+                None => {
+                    let index = if bias < 0 {
+                        format!("(int64_t)({index})")
+                    } else {
+                        index
+                    };
+                    return Some(format!("(uintptr_t)&{}[{index}]", pointer.name));
+                }
+                _ => {}
+            }
+        }
+        let index = scaled(index, scale, bias);
+        return Some(match &pointer.capture {
+            Some(capture) if capture.elements => format!(
+                "(uintptr_t){} + {name} * {} + {index}",
+                pointer.name, pointer.element_size
+            ),
+            Some(_) => format!("(uintptr_t){} + {name} + {index}", pointer.name),
+            None => format!("(uintptr_t){} + {index}", pointer.name),
+        });
+    }
+    Some(format!("{name} + {}", scaled(index, scale, bias)))
 }
 
 fn parse_offset(text: &str) -> Option<i64> {

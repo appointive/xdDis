@@ -305,6 +305,7 @@ impl Printer<'_> {
                 block,
                 before,
                 &counter,
+                live_in.get(&loop_ir.address).copied().unwrap_or(u128::MAX),
                 live_after,
                 &index,
                 &span,
@@ -359,14 +360,22 @@ impl Printer<'_> {
             for &address in &omit_before {
                 self.aliases.insert(address, loop_ir.address);
             }
+            let mut captures: BTreeMap<_, _> = cursors
+                .into_iter()
+                .filter_map(|cursor| cursor.capture)
+                .collect();
             blocks
                 .get_mut(&preheader.address)
                 .unwrap()
                 .body
-                .retain(|line| {
-                    !line
-                        .address
-                        .is_some_and(|address| omit_before.contains(&address))
+                .retain_mut(|line| {
+                    let Some(address) = line.address else {
+                        return true;
+                    };
+                    if let Some(replacement) = captures.remove(&address) {
+                        line.text = replacement;
+                    }
+                    !omit_before.contains(&address)
                 });
             let block = blocks.get_mut(&loop_ir.address).unwrap();
             block.body = body;
