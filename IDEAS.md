@@ -1,6 +1,6 @@
 # xdDis product ideas
 
-xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. The desktop app has disassembly, IR, C pseudocode for x86, control-flow graphs, cross-references, binary search, and a WebAssembly plugin catalog. The decompiler can use matching PDB and DWARF symbols.
+xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. The desktop app has disassembly, IR, C pseudocode for x86 and RISC-V, control-flow graphs, cross-references, binary search, and a WebAssembly plugin catalog. The decompiler can use matching PDB and DWARF symbols.
 
 ## Next release
 
@@ -99,7 +99,8 @@ cargo test --locked --release --features gui --bin xddis-gui checkpoint_formats_
 - [x] **Lift RISC-V integer instructions.** Show base and compressed integer arithmetic, shifts, multiplication, division, and memory operations in the IR. Preserve sign and zero extension, memory accesses whose result is discarded, and original instruction addresses in text and JSON.
 - [x] **Track RISC-V stack locations and saved values.** Normalize accesses from `sp`, the frame pointer, and copied or reloaded stack addresses to the entry stack pointer. Keep agreed offsets at joins, carry preserved register aliases through calls, and discard clobbered spill values. Show the locations in desktop IR, CLI IR, and JSON.
 - [x] **Show RISC-V integer ABI observations.** List incoming register reads and intact stack inputs with their evidence addresses. Track writes through branches and report locally defined `a0` values at normal returns as candidates, including constants.
-- [ ] **Build RISC-V C pseudocode.** Use the observed inputs, stack locations, and return evidence to reconstruct typed signatures and simplify expressions across control-flow joins.
+- [x] **Build RISC-V integer C pseudocode.** Use typed integer operations, ABI observations, and scalar DWARF signatures. Share control-flow structuring with x86 and render guarded switches, recovered code, and leaf returns with assembly address mapping.
+- [ ] **Extend RISC-V C value recovery.** Resolve call arguments and results, propagate expressions across joins, and recover source locals and pointer types from stack and DWARF evidence.
 - [x] **Recover immediate BMI flag consumers.** Turn supported `setcc` and register `cmovcc` instructions into C comparisons and conditional assignments after BMI operations.
 - [x] **Simplify widened booleans.** Collapse adjacent `setcc` and `movzx` when the widening write replaces the same register. Show the comparison directly in the assignment or return.
 - [x] **Reuse x86 register comparisons in successors.** Carry a final register-only compare or test across a single known incoming edge. Keep memory operands and competing flag sources on conservative paths.

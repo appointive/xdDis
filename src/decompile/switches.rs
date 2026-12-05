@@ -79,7 +79,7 @@ fn signed_value(value: u64, bits: u32) -> i64 {
     }
 }
 
-fn arms(table: &JumpTable, first: u64, bits: u32, signed: bool) -> Vec<Arm> {
+pub(super) fn arms(table: &JumpTable, first: u64, bits: u32, signed: bool) -> Vec<Arm> {
     let mut arms: Vec<Arm> = Vec::new();
     let mut indices = BTreeMap::new();
     for (slot, &target) in table.case_targets.iter().enumerate() {

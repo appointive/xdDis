@@ -47,6 +47,10 @@ impl Mode {
         matches!(self, Self::RiscV32 | Self::RiscV64)
     }
 
+    pub fn supports_pseudocode(self) -> bool {
+        self.is_x86() || self.is_riscv()
+    }
+
     pub(crate) fn instruction_alignment(self) -> u64 {
         match self {
             Self::X86 | Self::X64 => 1,

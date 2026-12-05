@@ -23,9 +23,7 @@ pub(super) fn render(
     recovery: &Recovery,
 ) -> Option<Vec<Index>> {
     let graph = FlowGraph::new(blocks, entry, &text.resume_points);
-    let joins = postdominators(&graph, graph.addresses(), None);
     let loops = loops::discover(&graph, entry);
-    let rotated = loops::rotated_loops(&graph, entry);
     let unrolled: BTreeMap<_, _> = loops
         .values()
         .filter_map(|candidate| {
@@ -35,12 +33,30 @@ pub(super) fn render(
             ))
         })
         .collect();
+    render_graph(text, &graph, entry, &loops, &unrolled)
+}
+
+pub(super) fn render_native(text: &mut Writer, blocks: &BTreeMap<u64, Block>, entry: u64) -> bool {
+    let graph = FlowGraph::new(blocks, entry, &text.resume_points);
+    let loops = loops::discover(&graph, entry);
+    render_graph(text, &graph, entry, &loops, &BTreeMap::new()).is_some()
+}
+
+fn render_graph(
+    text: &mut Writer,
+    graph: &FlowGraph<'_>,
+    entry: u64,
+    loops: &BTreeMap<u64, NaturalLoop>,
+    unrolled: &BTreeMap<u64, UnrolledLoop>,
+) -> Option<Vec<Index>> {
+    let joins = postdominators(graph, graph.addresses(), None);
+    let rotated = loops::rotated_loops(graph, entry);
     let mut symbols = BTreeSet::new();
     if !loops.is_empty() {
         for line in &text.lines {
             collect_control_names(&line.text, &mut symbols);
         }
-        for block in blocks.values() {
+        for block in graph.blocks.values() {
             for line in &block.body {
                 collect_control_names(&line.text, &mut symbols);
             }
@@ -55,16 +71,16 @@ pub(super) fn render(
     }
     let mut renderer = Renderer {
         text,
-        graph: &graph,
+        graph,
         joins,
-        loops: &loops,
+        loops,
         rotated: &rotated,
         rotated_entries: BTreeSet::new(),
-        unrolled: &unrolled,
+        unrolled,
         used: BTreeSet::new(),
         indices: Vec::new(),
         symbols,
-        line_limit: text_line_limit(blocks),
+        line_limit: text_line_limit(graph.blocks),
     };
     (renderer.region(entry, None, 1, None, None) && renderer.used.len() == graph.len())
         .then_some(renderer.indices)

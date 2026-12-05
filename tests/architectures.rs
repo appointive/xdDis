@@ -97,6 +97,23 @@ fn riscv_ir_recovers_sparse_register_and_stack_inputs_and_results() {
             "Observed ABI inputs (a2, a6, stack[0x0].{})",
             mode.bitness()
         )));
+        let image = Image::raw(&code, mode, 0x1000).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let c = decompile(&report, mode, 0x1000).unwrap();
+        let text = c.to_string();
+        assert!(text.contains("if (arg_2 != 0)"), "{text}");
+        assert!(
+            text.contains(&format!("return arg_stack_0_{} + arg_6;", mode.bitness())),
+            "{text}"
+        );
+        assert!(text.contains("return 0x7"), "{text}");
+        assert!(
+            !c.uses_goto && c.locals.is_empty() && c.opaque_instructions == 0,
+            "{text}"
+        );
+        for address in [0x1006, 0x100e, 0x1010, 0x1016] {
+            assert_eq!(c.display_address(address), 0x1018);
+        }
     }
 }
 
@@ -343,6 +360,27 @@ fn riscv32_stack_keeps_word_spills_and_stops_at_decode_gaps() {
     assert!(recovered.recovered);
     assert_eq!(recovered.operations[0].text, "a0 = load.32 [sp]");
     assert!(recovered.operations[0].stack_access.is_none());
+
+    let words = [
+        0xff01_0113u32,
+        0x0011_2623,
+        0x00c1_2083,
+        0x0000_000b,
+        0x0001_2503,
+        0x0101_0113,
+        0x0000_8067,
+    ];
+    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+    let image = Image::raw(&bytes, Mode::RiscV32, 0x1000).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let c = decompile(&report, image.mode, 0x1000).unwrap();
+    assert!(c.lines.iter().any(|line| line.address == Some(0x100c)
+        && line.decode_gap.is_some_and(|gap| gap.resume_at == 0x1010)));
+    assert!(
+        c.lines[c.recovered_lines]
+            .iter()
+            .any(|line| line.address == Some(0x1010))
+    );
 }
 
 #[test]

@@ -1,0 +1,920 @@
+use super::{
+    Abi, Block, DecompiledFunction, Exit, IrExit, IrFunction, IrOperation, Line, RiscVInput,
+    RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand, RiscVIntegerOperator as Operator,
+    ValueType, Variable, Writer, identifier, is_c_identifier, lift_ir, replace_word_once,
+    structure, switches, word_offsets,
+};
+use crate::{
+    analysis::Analysis,
+    debug::{DebugFunction, DebugSymbols, DebugType},
+    decode::{
+        Flow,
+        riscv::{self, Comparison},
+        riscv_gpr,
+    },
+    image::Mode,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+mod frame;
+
+const A0: u32 = 10;
+
+pub(super) fn decompile(
+    report: &Analysis,
+    mode: Mode,
+    entry: u64,
+    symbols: Option<&DebugSymbols>,
+) -> Option<DecompiledFunction> {
+    let ir = lift_ir(report, mode, entry, Abi::Unknown, symbols)?;
+    let debug = symbols.and_then(|symbols| symbols.function(entry));
+    let signature = debug.filter(|debug| {
+        symbols.is_some_and(|symbols| symbols.has_default_calling_convention(entry))
+            && debug.parameters_known
+            && debug
+                .parameters
+                .iter()
+                .all(|parameter| scalar(parameter.value_type.as_ref(), mode))
+            && debug
+                .return_type
+                .as_ref()
+                .is_some_and(|ty| ty.is_void || scalar(Some(ty), mode))
+    });
+    let result = if debug
+        .and_then(|function| function.return_type.as_ref())
+        .is_some_and(|ty| ty.is_void)
+    {
+        ResultKind::Void
+    } else if signature.is_some()
+        || ir
+            .blocks
+            .iter()
+            .any(|block| block.terminator.riscv_result.is_some())
+    {
+        ResultKind::Integer
+    } else {
+        ResultKind::Unknown
+    };
+    let mut printer = Printer::new(report, mode, &ir, signature, result);
+    let mut blocks = BTreeMap::new();
+    let mut recovered = BTreeMap::new();
+    for block in &ir.blocks {
+        let body = if block.recovered {
+            &mut recovered
+        } else {
+            &mut blocks
+        };
+        body.insert(block.address, printer.block(block));
+    }
+    printer.synchronize(blocks.values_mut().chain(recovered.values_mut()));
+
+    let name = identifier(&ir.name, entry);
+    let mut parameters: Vec<_> = printer
+        .parameters
+        .iter()
+        .map(Variable::declaration)
+        .collect();
+    if signature.is_some_and(|debug| debug.variadic) && !parameters.is_empty() {
+        parameters.push("...".into());
+    }
+    if parameters.is_empty() {
+        parameters.push(
+            if signature.is_some() {
+                "void"
+            } else {
+                "/* no observed inputs */"
+            }
+            .into(),
+        );
+    }
+    let declarator = format!("{name}({})", parameters.join(", "));
+    let header = signature
+        .and_then(|function| function.return_type.as_ref())
+        .map_or_else(
+            || {
+                let ty = match result {
+                    ResultKind::Void => "void",
+                    ResultKind::Integer => printer.word(),
+                    ResultKind::Unknown => "__unknown_return",
+                };
+                format!("{ty} {declarator}")
+            },
+            |ty| ty.declaration(&declarator),
+        );
+    let mut text = Writer {
+        lines: Vec::new(),
+        resume_points: blocks
+            .values()
+            .chain(recovered.values())
+            .filter_map(|block| match block.exit {
+                Exit::DecodeGap { resume_at, .. } => Some(resume_at),
+                _ => None,
+            })
+            .collect(),
+    };
+    text.line(None, format!("{header} {{"));
+    let locals = printer.declare(&mut text, blocks.values().chain(recovered.values()));
+    let start = text.lines.len();
+    if !structure::render_native(&mut text, &blocks, entry) {
+        text.lines.truncate(start);
+        for address in
+            std::iter::once(entry).chain(blocks.keys().copied().filter(|&address| address != entry))
+        {
+            render_label(&mut text, &blocks, address);
+        }
+    }
+    let recovery_start = text.lines.len();
+    if !recovered.is_empty() {
+        text.line(None, "");
+        text.indented(
+            1,
+            None,
+            "/* Recovered code. Incoming machine state is unknown. */",
+        );
+        for &address in recovered.keys() {
+            render_label(&mut text, &recovered, address);
+        }
+    }
+    let recovery_end = text.lines.len();
+    let uses_goto = text
+        .lines
+        .iter()
+        .any(|line| line.text.contains("goto loc_"));
+    text.line(None, "}");
+    Some(DecompiledFunction {
+        name,
+        lines: text.lines,
+        source_aliases: printer.aliases,
+        recovered_lines: (recovery_start + 1).min(recovery_end)..recovery_end,
+        opaque_instructions: printer.opaque,
+        unresolved_conditions: printer.unresolved_conditions,
+        uses_goto,
+        parameters: printer.parameters,
+        locals,
+        debug_format: signature.and(symbols.map(|symbols| symbols.format)),
+    })
+}
+
+fn render_label(text: &mut Writer, blocks: &BTreeMap<u64, Block>, address: u64) {
+    let block = &blocks[&address];
+    text.line(Some(address), format!("loc_{address:x}:"));
+    text.body(block, 1);
+    text.exit(block, blocks, 1);
+}
+
+fn scalar(ty: Option<&DebugType>, mode: Mode) -> bool {
+    ty.is_some_and(|ty| {
+        ty.representation.is_some()
+            && ty
+                .size
+                .is_some_and(|size| size > 0 && size <= u64::from(mode.bitness() / 8))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultKind {
+    Void,
+    Integer,
+    Unknown,
+}
+
+struct SwitchInput {
+    name: String,
+    signed: bool,
+    register: u32,
+    width: u32,
+}
+
+struct Printer<'a> {
+    report: &'a Analysis,
+    mode: Mode,
+    result: ResultKind,
+    signature: Option<&'a DebugFunction>,
+    parameters: Vec<Variable>,
+    register_parameters: BTreeMap<u32, usize>,
+    stack_reads: BTreeMap<u64, usize>,
+    register_names: BTreeMap<u32, String>,
+    selectors: BTreeMap<u64, SwitchInput>,
+    snapshots: BTreeMap<u64, Vec<u64>>,
+    aliases: BTreeMap<u64, u64>,
+    opaque: usize,
+    unresolved_conditions: usize,
+}
+
+impl<'a> Printer<'a> {
+    fn new(
+        report: &'a Analysis,
+        mode: Mode,
+        ir: &IrFunction,
+        signature: Option<&'a DebugFunction>,
+        result: ResultKind,
+    ) -> Self {
+        let mut printer = Self {
+            report,
+            mode,
+            result,
+            signature,
+            parameters: Vec::new(),
+            register_parameters: BTreeMap::new(),
+            stack_reads: BTreeMap::new(),
+            register_names: BTreeMap::new(),
+            selectors: BTreeMap::new(),
+            snapshots: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+            opaque: 0,
+            unresolved_conditions: 0,
+        };
+        if let Some(debug) = signature {
+            let mut used = BTreeSet::new();
+            for (index, parameter) in debug.parameters.iter().enumerate() {
+                // Reserve machine register and generated names for the pseudocode body.
+                let source = &parameter.name;
+                let name = if is_c_identifier(source)
+                    && !source.starts_with("arg_")
+                    && !source.starts_with("__")
+                    && source != "result"
+                    && !(0..32).any(|register| riscv_gpr(register) == source)
+                    && used.insert(source.clone())
+                {
+                    source.clone()
+                } else {
+                    format!("arg_{index}")
+                };
+                let location = if index < 8 {
+                    riscv_gpr(A0 + index as u32).into()
+                } else {
+                    format!("stack[{:#x}]", (index - 8) * (mode.bitness() as usize / 8))
+                };
+                printer.parameters.push(Variable {
+                    name,
+                    value_type: ValueType::Unsigned(mode.bitness()),
+                    location,
+                    source_type: parameter.value_type.clone(),
+                    source_name: Some(source.clone()),
+                });
+                if index < 8 {
+                    printer.register_parameters.insert(A0 + index as u32, index);
+                }
+            }
+        }
+        for input in &ir.riscv_inputs {
+            match *input {
+                RiscVInput::Register { register, .. } if signature.is_none() => {
+                    let index = printer.parameter(
+                        format!("arg_{}", register - A0),
+                        mode.bitness(),
+                        riscv_gpr(register).into(),
+                    );
+                    printer.register_parameters.insert(register, index);
+                }
+                RiscVInput::Stack {
+                    offset,
+                    width,
+                    first_use,
+                } => {
+                    let word_bytes = i64::from(mode.bitness() / 8);
+                    let index = if signature.is_none() {
+                        printer.parameter(
+                            format!("arg_stack_{offset:x}_{width}"),
+                            width,
+                            format!("stack[{offset:#x}]"),
+                        )
+                    } else if offset % word_bytes == 0 {
+                        let Ok(index) = usize::try_from(offset / word_bytes + 8) else {
+                            continue;
+                        };
+                        if index >= printer.parameters.len() {
+                            continue;
+                        }
+                        index
+                    } else {
+                        continue;
+                    };
+                    printer.stack_reads.insert(first_use, index);
+                }
+                _ => {}
+            }
+        }
+        for block in &ir.blocks {
+            let jump = block.terminator.address;
+            let IrExit::Switch {
+                selector: Some(selector),
+                ..
+            } = &block.terminator.exit
+            else {
+                continue;
+            };
+            let Some(register) = (0..32).find(|&register| riscv_gpr(register) == selector.register)
+            else {
+                continue;
+            };
+            let Some(before) = report.instructions.get(&selector.before) else {
+                continue;
+            };
+            let width = match riscv::integer_effect(before, mode) {
+                Some(Effect::Binary { width, .. }) => width,
+                _ => mode.bitness(),
+            };
+            printer.selectors.insert(
+                jump,
+                SwitchInput {
+                    name: format!("__selector_{jump:x}"),
+                    register,
+                    width,
+                    signed: selector.first_case < 0,
+                },
+            );
+            printer
+                .snapshots
+                .entry(selector.before)
+                .or_default()
+                .push(jump);
+        }
+        printer
+    }
+
+    fn parameter(&mut self, name: String, width: u32, location: String) -> usize {
+        let index = self.parameters.len();
+        self.parameters.push(Variable {
+            name,
+            value_type: ValueType::Unsigned(width),
+            location,
+            source_type: None,
+            source_name: None,
+        });
+        index
+    }
+
+    fn register(&mut self, register: u32) -> String {
+        if register == 0 {
+            return "0".into();
+        }
+        self.register_names
+            .entry(register)
+            .or_insert_with(|| {
+                if self.signature.is_none() {
+                    if let Some(&parameter) = self.register_parameters.get(&register) {
+                        return self.parameters[parameter].name.clone();
+                    }
+                }
+                if register == A0 && self.result == ResultKind::Integer && self.signature.is_none()
+                {
+                    "result".into()
+                } else {
+                    riscv_gpr(register).into()
+                }
+            })
+            .clone()
+    }
+
+    fn declare<'b>(
+        &self,
+        out: &mut Writer,
+        blocks: impl Iterator<Item = &'b Block> + Clone,
+    ) -> Vec<Variable> {
+        let mut locals = Vec::new();
+        for (&register, name) in &self.register_names {
+            if !blocks.clone().any(|block| uses_name(block, name)) {
+                continue;
+            }
+            let mut initial = format!("__rv_register({register})");
+            if let Some(&parameter) = self.register_parameters.get(&register) {
+                let parameter = &self.parameters[parameter];
+                if parameter.name == *name {
+                    continue;
+                }
+                initial = format!("({}){}", self.word(), parameter.name);
+            }
+            let variable = Variable {
+                name: name.clone(),
+                value_type: ValueType::Unsigned(self.mode.bitness()),
+                location: riscv_gpr(register).into(),
+                source_type: None,
+                source_name: None,
+            };
+            out.indented(1, None, format!("{} = {initial};", variable.declaration()));
+            locals.push(variable);
+        }
+        for selector in self.selectors.values() {
+            out.indented(
+                1,
+                None,
+                format!(
+                    "{} {};",
+                    integer(selector.width, selector.signed),
+                    selector.name
+                ),
+            );
+        }
+        if !locals.is_empty() || !self.selectors.is_empty() {
+            out.line(None, "");
+        }
+        locals
+    }
+
+    fn block(&mut self, block: &super::IrBlock) -> Block {
+        let terminal = &block.terminator;
+        let fold = self.result == ResultKind::Integer
+            && terminal.riscv_result.is_some()
+            && matches!(terminal.exit, IrExit::Return { .. });
+        let mut body = Vec::new();
+        let mut result = None;
+        let mut operations = block.operations.as_slice();
+        if let Some(live) = self
+            .report
+            .instructions
+            .get(&terminal.address)
+            .filter(|instruction| riscv::is_abi_return(instruction))
+            .and_then(|_| frame::body(block, self.mode.bitness()))
+        {
+            let first = operations
+                .get(live.start)
+                .filter(|_| live.len() > usize::from(fold))
+                .map_or(terminal.address, |operation| operation.address);
+            for operation in &operations[..live.start] {
+                self.aliases.insert(operation.address, first);
+            }
+            for operation in &operations[live.end..] {
+                self.aliases.insert(operation.address, terminal.address);
+            }
+            operations = &operations[live];
+        }
+        for (index, operation) in operations.iter().enumerate() {
+            self.snapshot(&mut body, operation.address);
+            if let Some((destination, expression)) = self.assignment(operation) {
+                if fold && destination == A0 && index + 1 == operations.len() {
+                    result = Some(self.fold_previous(&mut body, expression, terminal.address));
+                    self.aliases.insert(operation.address, terminal.address);
+                } else {
+                    let statement = if destination == 0 {
+                        if matches!(operation.riscv_effect, Some(Effect::Load { .. })) {
+                            format!("{expression};")
+                        } else {
+                            "/* nop */".into()
+                        }
+                    } else {
+                        format!("{} = {expression};", self.register(destination))
+                    };
+                    body.push(line(operation.address, statement));
+                }
+            } else {
+                let statement = self.statement(operation);
+                body.push(line(operation.address, statement));
+            }
+        }
+        if operations
+            .last()
+            .is_none_or(|operation| operation.address != terminal.address)
+        {
+            self.snapshot(&mut body, terminal.address);
+        }
+        Block {
+            body,
+            exit: self.exit(terminal, result),
+            exit_address: terminal.address,
+        }
+    }
+
+    fn synchronize<'b>(&self, blocks: impl Iterator<Item = &'b mut Block>) {
+        let binding = |is_call: bool| {
+            let bindings = self
+                .register_names
+                .iter()
+                .filter(|(register, _)| {
+                    !is_call || matches!(**register, 1 | 5..=7 | 10..=17 | 28..=31)
+                })
+                .map(|(register, name)| format!("{register}, &{name}"))
+                .collect::<Vec<_>>();
+            (!bindings.is_empty()).then(|| format!("__rv_read_registers({});", bindings.join(", ")))
+        };
+        let sync_call = binding(true);
+        let sync_assembly = binding(false);
+        for block in blocks {
+            let before = std::mem::take(&mut block.body);
+            block.body.reserve(before.len());
+            for operation in before {
+                let effect = if operation.text.starts_with("__call") {
+                    sync_call.as_ref()
+                } else if operation.text.starts_with("__asm(") {
+                    sync_assembly.as_ref()
+                } else {
+                    None
+                };
+                let address = operation.address;
+                block.body.push(operation);
+                // Expose unresolved changes of machine registers to later C expressions.
+                if let (Some(effect), Some(address)) = (effect, address) {
+                    block.body.push(line(address, effect.clone()));
+                }
+            }
+        }
+    }
+
+    fn fold_previous(&mut self, body: &mut Vec<Line>, expression: String, terminal: u64) -> String {
+        let Some(name) = self.register_names.get(&A0) else {
+            return expression;
+        };
+        let Some(previous) = body.last() else {
+            return expression;
+        };
+        let Some(value) = previous
+            .text
+            .strip_prefix(&format!("{name} = "))
+            .and_then(|value| value.strip_suffix(';'))
+        else {
+            return expression;
+        };
+        let value = if is_c_identifier(value) {
+            value.to_owned()
+        } else {
+            format!("({value})")
+        };
+        let Some(folded) = replace_word_once(&expression, name, &value) else {
+            return expression;
+        };
+        if let Some(address) = previous.address {
+            for alias in self.aliases.values_mut().filter(|alias| **alias == address) {
+                *alias = terminal;
+            }
+            self.aliases.insert(address, terminal);
+        }
+        body.pop();
+        folded
+    }
+
+    fn snapshot(&mut self, body: &mut Vec<Line>, address: u64) {
+        let Some(jumps) = self.snapshots.get(&address).cloned() else {
+            return;
+        };
+        for jump in jumps {
+            let selector = &self.selectors[&jump];
+            let (name, register, ty) = (
+                selector.name.clone(),
+                selector.register,
+                integer(selector.width, selector.signed),
+            );
+            body.push(line(
+                address,
+                format!("{name} = ({ty}){};", self.register(register)),
+            ));
+        }
+    }
+
+    fn assignment(&mut self, operation: &IrOperation) -> Option<(u32, String)> {
+        let effect = operation.riscv_effect?;
+        match effect {
+            Effect::Constant { destination, value } => {
+                Some((destination, literal(value, self.mode.bitness())))
+            }
+            Effect::Address {
+                destination,
+                address,
+            } => Some((destination, format!("__image_address({address:#x})"))),
+            Effect::Binary {
+                destination,
+                operator,
+                left,
+                right,
+                width,
+            } => Some((destination, self.binary(operator, left, right, width))),
+            Effect::Load {
+                destination,
+                base,
+                offset,
+                width,
+                signed,
+            } => {
+                let expression = if let Some(&index) = self.stack_reads.get(&operation.address) {
+                    let parameter = &self.parameters[index];
+                    if parameter.source_type.is_some() {
+                        format!("({}){}", integer(width, false), parameter.name)
+                    } else {
+                        parameter.name.clone()
+                    }
+                } else {
+                    format!("__read{width}({})", self.address(operation, base, offset))
+                };
+                let expression = if signed && width < self.mode.bitness() {
+                    format!(
+                        "({})({}){expression}",
+                        integer(self.mode.bitness(), true),
+                        integer(width, true)
+                    )
+                } else {
+                    expression
+                };
+                Some((destination, expression))
+            }
+            Effect::Store { .. } => None,
+        }
+    }
+
+    fn address(&mut self, operation: &IrOperation, base: u32, offset: i64) -> String {
+        if let Some(access) = operation.stack_access {
+            return format!("__stack_address({})", displacement(access.offset));
+        }
+        self.offset(base, offset)
+    }
+
+    fn offset(&mut self, base: u32, offset: i64) -> String {
+        let base = self.register(base);
+        if offset < 0 {
+            format!("{base} - {:#x}", offset.unsigned_abs())
+        } else if offset > 0 {
+            format!("{base} + {offset:#x}")
+        } else {
+            base
+        }
+    }
+
+    fn statement(&mut self, operation: &IrOperation) -> String {
+        if let Some(Effect::Store {
+            source,
+            base,
+            offset,
+            width,
+        }) = operation.riscv_effect
+        {
+            return format!(
+                "__write{width}({}, {});",
+                self.address(operation, base, offset),
+                self.register(source)
+            );
+        }
+        let instruction = &self.report.instructions[&operation.address];
+        self.opaque += 1;
+        if let Flow::Call { target } = instruction.flow {
+            if let Some((_, import)) = self.report.import_at_transfer(operation.address) {
+                return format!("__call_import({:?});", import.display_name());
+            }
+            if let Some(target) = target {
+                return format!("__call({});", self.target(target));
+            }
+            if let Some((base, offset)) = riscv::indirect_register(instruction) {
+                return format!(
+                    "__call_indirect(({}) & ~1{});",
+                    self.offset(base, offset),
+                    suffix(self.mode.bitness())
+                );
+            }
+        }
+        format!("__asm({:?});", instruction.text)
+    }
+
+    fn binary(&mut self, operator: Operator, left: u32, right: Operand, width: u32) -> String {
+        let narrow = width < self.mode.bitness();
+        let left_text = self.register(left);
+        let right_text = match right {
+            Operand::Register(register) => self.register(register),
+            Operand::Immediate(value) => literal(value as u64, width),
+        };
+        let operand = |value: &str| {
+            if narrow {
+                format!("({}){value}", integer(width, false))
+            } else {
+                value.into()
+            }
+        };
+        let lhs = operand(&left_text);
+        let rhs = operand(&right_text);
+        let expression = match operator {
+            Operator::Add if left == 0 => rhs,
+            Operator::Add if matches!(right, Operand::Register(0) | Operand::Immediate(0)) => lhs,
+            Operator::Add if matches!(right, Operand::Immediate(value) if value < 0) => {
+                let Operand::Immediate(value) = right else {
+                    unreachable!()
+                };
+                format!("{lhs} - {}", literal(value.unsigned_abs(), width))
+            }
+            Operator::Add
+            | Operator::Sub
+            | Operator::And
+            | Operator::Or
+            | Operator::Xor
+            | Operator::Mul
+            | Operator::Ult => {
+                let sign = match operator {
+                    Operator::Add => "+",
+                    Operator::Sub => "-",
+                    Operator::And => "&",
+                    Operator::Or => "|",
+                    Operator::Xor => "^",
+                    Operator::Mul => "*",
+                    _ => "<",
+                };
+                format!("{lhs} {sign} {rhs}")
+            }
+            Operator::Slt => format!(
+                "({}){left_text} < ({}){right_text}",
+                integer(width, true),
+                integer(width, true)
+            ),
+            Operator::Shl | Operator::Lshr | Operator::Ashr => {
+                let amount = match right {
+                    Operand::Register(_) => format!("({right_text} & {})", width - 1),
+                    Operand::Immediate(amount) => amount.to_string(),
+                };
+                let lhs = if operator == Operator::Ashr {
+                    format!("({}){left_text}", integer(width, true))
+                } else {
+                    lhs
+                };
+                format!(
+                    "{lhs} {} {amount}",
+                    if operator == Operator::Shl {
+                        "<<"
+                    } else {
+                        ">>"
+                    }
+                )
+            }
+            _ => {
+                let name = match operator {
+                    Operator::Mulh => "mulh",
+                    Operator::Mulhu => "mulhu",
+                    Operator::Mulhsu => "mulhsu",
+                    Operator::Sdiv => "div",
+                    Operator::Udiv => "divu",
+                    Operator::Srem => "rem",
+                    Operator::Urem => "remu",
+                    _ => unreachable!(),
+                };
+                format!("__rv_{name}{width}({lhs}, {rhs})")
+            }
+        };
+        if narrow {
+            format!("(int64_t)(int32_t)({expression})")
+        } else {
+            expression
+        }
+    }
+
+    fn target(&self, address: u64) -> String {
+        self.report.functions.get(&address).map_or_else(
+            || format!("{address:#x}"),
+            |function| identifier(&function.name, address),
+        )
+    }
+
+    fn exit(&mut self, terminal: &super::IrTerminator, result: Option<String>) -> Exit {
+        let address = terminal.address;
+        match &terminal.exit {
+            IrExit::Return { .. } => {
+                if self
+                    .report
+                    .instructions
+                    .get(&address)
+                    .is_some_and(|instruction| !riscv::is_abi_return(instruction))
+                {
+                    self.opaque += 1;
+                    return Exit::Stop(format!(
+                        "__asm({:?});",
+                        self.report.instructions[&address].text
+                    ));
+                }
+                let result = match self.result {
+                    ResultKind::Void => String::new(),
+                    ResultKind::Unknown => "__rv_unknown_result()".into(),
+                    ResultKind::Integer => {
+                        let value = result.unwrap_or_else(|| self.register(A0));
+                        self.signature
+                            .and_then(|function| function.return_type.as_ref())
+                            .map_or(value.clone(), |ty| format!("({})({value})", ty.name()))
+                    }
+                };
+                Exit::Return(result)
+            }
+            IrExit::Jump { target } => Exit::Goto(*target),
+            IrExit::Branch { taken, other, .. } => {
+                let comparison = self
+                    .report
+                    .instructions
+                    .get(&address)
+                    .and_then(riscv::branch_comparison);
+                let condition = if let Some((left, right, comparison)) = comparison {
+                    let lhs = self.register(left);
+                    let rhs = self.register(right);
+                    match comparison {
+                        Comparison::Equal => format!("{lhs} == {rhs}"),
+                        Comparison::NotEqual => format!("{lhs} != {rhs}"),
+                        Comparison::LessUnsigned => format!("{lhs} < {rhs}"),
+                        Comparison::GreaterEqualUnsigned => format!("{lhs} >= {rhs}"),
+                        Comparison::LessSigned | Comparison::GreaterEqualSigned => {
+                            let ty = integer(self.mode.bitness(), true);
+                            let comparison = if matches!(comparison, Comparison::LessSigned) {
+                                "<"
+                            } else {
+                                ">="
+                            };
+                            format!("({ty}){lhs} {comparison} ({ty}){rhs}")
+                        }
+                    }
+                } else {
+                    self.unresolved_conditions += 1;
+                    format!("__machine_condition({address:#x})")
+                };
+                Exit::Branch {
+                    condition,
+                    taken: *taken,
+                    other: *other,
+                }
+            }
+            IrExit::Switch { .. } => {
+                if let (Some(selector), Some(table)) = (
+                    self.selectors.get(&address),
+                    self.report.jump_tables.get(&address),
+                ) {
+                    let base = table.selector.as_ref().unwrap().first_case;
+                    Exit::Switch(switches::Switch {
+                        selector: selector.name.clone(),
+                        arms: switches::arms(table, base as u64, selector.width, selector.signed),
+                        default: table.default_target,
+                    })
+                } else {
+                    self.opaque += 1;
+                    Exit::Stop(format!("__jump_table({address:#x});"))
+                }
+            }
+            IrExit::ImportJump { name, .. } => Exit::Stop(format!("__tail_import({name:?});")),
+            IrExit::IndirectJump { .. } => {
+                self.opaque += 1;
+                let value = self
+                    .report
+                    .instructions
+                    .get(&address)
+                    .and_then(riscv::indirect_register)
+                    .map_or_else(
+                        || format!("__machine_target({address:#x})"),
+                        |(base, offset)| {
+                            format!(
+                                "({}) & ~1{}",
+                                self.offset(base, offset),
+                                suffix(self.mode.bitness())
+                            )
+                        },
+                    );
+                Exit::Stop(format!("__jump_indirect({value});"))
+            }
+            IrExit::DecodeGap { resume_at, method } => Exit::DecodeGap {
+                resume_at: *resume_at,
+                method: *method,
+            },
+            IrExit::Stop { effect } => {
+                self.opaque += 1;
+                Exit::Stop(format!("__stop({effect:?});"))
+            }
+        }
+    }
+
+    fn word(&self) -> &'static str {
+        integer(self.mode.bitness(), false)
+    }
+}
+
+fn line(address: u64, text: String) -> Line {
+    Line {
+        address: Some(address),
+        text,
+        decode_gap: None,
+    }
+}
+
+fn uses_name(block: &Block, name: &str) -> bool {
+    let contains = |text| word_offsets(text, name).next().is_some();
+    block.body.iter().any(|line| contains(line.text.as_str()))
+        || match &block.exit {
+            Exit::Return(value) | Exit::Stop(value) => contains(value),
+            Exit::Branch { condition, .. } => contains(condition),
+            Exit::Switch(switch) => contains(&switch.selector),
+            _ => false,
+        }
+}
+
+fn integer(width: u32, signed: bool) -> &'static str {
+    if signed {
+        ValueType::Signed(width).c_name()
+    } else {
+        ValueType::Unsigned(width).c_name()
+    }
+}
+
+fn suffix(width: u32) -> &'static str {
+    if width == 64 { "ULL" } else { "U" }
+}
+
+fn literal(value: u64, width: u32) -> String {
+    let value = if width == 32 {
+        u64::from(value as u32)
+    } else {
+        value
+    };
+    format!("{value:#x}{}", suffix(width))
+}
+
+fn displacement(offset: i64) -> String {
+    if offset < 0 {
+        format!("-{:#x}", offset.unsigned_abs())
+    } else {
+        format!("{offset:#x}")
+    }
+}

@@ -128,6 +128,16 @@ fn recovers_riscv_switches_with_and_without_compressed_instructions() {
                 26
             );
         }
+        let c = decompile_with_abi(&report, mode, entry, Abi::Unknown).unwrap();
+        let text = c.to_string();
+        let selector = format!("__selector_{jump:x}");
+        let snapshot = text.find(&format!("{selector} =")).unwrap();
+        let normalization = text.find("arg_0 = arg_0 - 0x9").unwrap();
+        assert!(snapshot < normalization);
+        for label in ["case 9:", "case 11:", "case 34:", "default:"] {
+            assert!(text.contains(label), "missing {label} on {mode:?}");
+        }
+        assert!(!text.contains("case 14:")); // The hole shares the default destination.
     }
 }
 

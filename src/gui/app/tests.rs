@@ -1701,7 +1701,33 @@ fn aarch64_listing_renders_named_targets_and_explains_pseudocode_scope() {
     assert!(text_center(&output, "bl #0x1008  ; sub_1008", 300.0).is_some());
     let tab = text_center(&output, "C Pseudocode", 300.0).unwrap();
     let output = click(&mut app, &context, tab);
-    assert!(text_center(&output, "C pseudocode for x86 and x86-64", 300.0).is_some());
+    assert!(text_center(&output, "C pseudocode for x86, x86-64 and RISC-V", 300.0).is_some());
+}
+
+#[test]
+fn riscv_pseudocode_tab_displays_a_folded_return() {
+    let bytes = [0x1d, 0x45, 0x82, 0x80]; // c.li a0, 7; c.jr ra
+    let image = Image::raw(&bytes, Mode::RiscV64, 0x1000).unwrap();
+    let mut app = App {
+        workspace: Some(
+            Workspace::from_image(PathBuf::from("fixture.bin"), image)
+                .unwrap()
+                .into(),
+        ),
+        ..App::default()
+    };
+    app.explorer.reset(app.workspace.as_ref().unwrap());
+    app.set_location(Location {
+        function: 0x1000,
+        address: 0x1000,
+    });
+    let context = Context::default();
+    frame(&mut app, &context, Vec::new());
+    let output = frame(&mut app, &context, Vec::new());
+    let tab = text_center(&output, "C Pseudocode", 300.0).unwrap();
+    let output = click(&mut app, &context, tab);
+    assert!(matches!(app.pane, Pane::Pseudocode));
+    wait_for_text(&mut app, &context, output, "    return 0x7ULL;", 350.0);
 }
 
 #[test]

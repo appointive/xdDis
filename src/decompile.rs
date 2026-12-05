@@ -4,6 +4,7 @@ mod lift;
 mod presentation;
 mod recover;
 mod riscv_abi;
+mod riscv_c;
 mod riscv_ir;
 mod riscv_stack;
 mod structure;
@@ -155,6 +156,9 @@ pub fn decompile_with_debug(
     abi: Abi,
     symbols: Option<&DebugSymbols>,
 ) -> Option<DecompiledFunction> {
+    if mode.is_riscv() {
+        return riscv_c::decompile(report, mode, entry, symbols);
+    }
     let function = symbols.and_then(|symbols| symbols.function(entry));
     let LiftedX86 {
         mode,

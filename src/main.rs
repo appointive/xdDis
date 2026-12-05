@@ -316,8 +316,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             emit,
         } => {
             ensure!(
-                !matches!(emit, DecompileOutput::C) || image.mode.is_x86(),
-                "C pseudocode is available for x86 and x86-64 (selected {})",
+                !matches!(emit, DecompileOutput::C) || image.mode.supports_pseudocode(),
+                "C pseudocode is available for x86, x86-64 and RISC-V (selected {})",
                 image.mode.label()
             );
             let symbols = if matches!(image.format, Format::Raw) {

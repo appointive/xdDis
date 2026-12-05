@@ -4,7 +4,7 @@
 
 **A disassembler and static analysis workbench written in Rust.**
 
-Open a binary, follow a branch or cross-reference, and inspect the same address in disassembly, intermediate representation (IR), or a control-flow graph. On x86 and x86-64, you can also follow the reconstructed C pseudocode back to its instructions. Both the desktop app and the CLI use xdDis's built-in Rust decoders.
+Open a binary, follow a branch or cross-reference, and inspect the same address in disassembly, intermediate representation (IR), or a control-flow graph. On x86, x86-64, and RISC-V, you can also follow the reconstructed C pseudocode back to its instructions. Both the desktop app and the CLI use xdDis's built-in Rust decoders.
 
 [Quick start](#quick-start) · [Desktop](#desktop-workflow) · [Command line](#command-line) · [Architecture support](#architecture-support) · [Plugins](#plugins-and-project-resources)
 
@@ -39,7 +39,7 @@ target\release\xddis-gui.exe program.exe
 
 1. Choose **File → Open Binary** or drop a binary into the window. Analysis runs in the background.
 2. Select a function in **Explorer** or use **Go to Function** (`Ctrl+P`). Switch between open function tabs to restore the previous view, selection, and scroll position.
-3. Inspect the same function in **Disassembly**, **IR**, **Graph**, or **Cross-References**. For x86 and x86-64, **C Pseudocode** shows reconstructed code and **Split View** keeps the disassembly and pseudocode in sync.
+3. Inspect the same function in **Disassembly**, **IR**, **Graph**, or **Cross-References**. For x86, x86-64, and RISC-V, **C Pseudocode** shows reconstructed code and **Split View** keeps the disassembly and pseudocode in sync.
 
 ![xdDis showing a recovered switch statement and its argument types in the C Pseudocode view](docs/images/xddis-desktop.png)
 
@@ -106,7 +106,7 @@ The examples use `xddis` on your PATH. You can substitute the executable path fr
 | `xddis info program.exe` | Image layout, entry point, symbols, and imports |
 | `xddis disasm program.exe --count 24` | Instruction bytes and assembly from the entry point |
 | `xddis analyze program.exe --format json` | Versioned report with functions, blocks, references, and decode issues |
-| `xddis decompile program.exe --at main` | C pseudocode for the selected x86 or x86-64 function |
+| `xddis decompile program.exe --at main` | C pseudocode for the selected x86, x86-64, or RISC-V function |
 | `xddis decompile program.exe --emit ir` | Address-linked IR from the entry point |
 | `xddis cfg program.exe --format dot` | Control-flow graph in Graphviz DOT format |
 | `xddis xrefs program.exe --to main` | References to the specified symbol, address, or import |
@@ -132,7 +132,7 @@ Run `xddis <command> --help` for the options available to each command. Use `--e
 | --- | --- | --- | --- |
 | x86 and x86-64 | PE, ELF, Mach-O, raw | Lifted operations and control flow | Yes |
 | AArch64 | PE, ELF, Mach-O, raw | Control flow with assembly | — |
-| RISC-V 32 and 64 | ELF, raw | Control flow with assembly | — |
+| RISC-V 32 and 64 | ELF, raw | Typed integer operations and control flow | Integer operations and structured control flow |
 | LoongArch64 | ELF, raw | Control flow with assembly | — |
 | eBPF (little-endian) | Raw, linked and relocatable ELF | Control flow with assembly | — |
 
@@ -149,6 +149,8 @@ For ELF images without section headers, xdDis maps code from `PT_LOAD`, recovers
 For RV32 and RV64, the IR lifts integer arithmetic, shifts, register moves, address calculations, and integer memory accesses, including compressed instructions. It shows extensions such as `sext.32->64` and emits the same operations as structured `riscv_effect` objects with `--emit ir-json`. Register indices are architectural numbers. Binary results and loads follow the RISC-V rules for the given width. Instructions outside this coverage appear as assembly in the IR.
 
 RISC-V IR shows stack accesses relative to the stack pointer on entry, so different base registers can identify the same location, such as `stack[-0x18]`. It retains offsets across branches when the incoming paths agree and can follow saved stack pointers through full-width stores and reloads. JSON exports the signed byte offset, access width, and original register number when the access transfers that register's entry value.
+
+RV32 and RV64 C pseudocode translates the integer IR into assignments, conditions, and structured branches, loops, and switches. It uses observed ABI locations for inferred inputs and matching DWARF names and types for supported scalar signatures. Verified leaf frame setup can be folded into the corresponding source rows. Machine effects, complex transfers, and decode gaps have explicit markers.
 
 For the standard RISC-V integer calling convention, the IR lists observed incoming argument registers and reads from proven unmodified incoming stack locations. The evidence includes the instruction address and preserves gaps between observed inputs. At a normal return, a locally defined `a0` can be shown as an integer result candidate, with its constant value when proved. The input observations and result candidates are available in the desktop IR and JSON export.
 

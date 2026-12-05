@@ -2206,10 +2206,10 @@ impl App {
                 &mut self.assembly,
             ),
             Pane::Pseudocode | Pane::Split => {
-                if !workspace.mode.is_x86() {
+                if !workspace.mode.supports_pseudocode() {
                     centered_text(
                         ui,
-                        "C pseudocode for x86 and x86-64",
+                        "C pseudocode for x86, x86-64 and RISC-V",
                         "Use Disassembly or Graph to inspect this function.",
                     );
                     return false;
