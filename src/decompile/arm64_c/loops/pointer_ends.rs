@@ -2,10 +2,11 @@ use super::{
     Arm64Effect, Arm64Operand, Block, IrBlock, IrOperation, Names, Printer, Register,
     bare_register,
     cursors::alignment,
+    displacement,
     iteration::{Iteration, LoopTest},
     push,
     ranges::{nonempty_on_edge, nonempty_pair},
-    register_mask, render_iteration, uses, writes, writes_flags,
+    register_index, register_mask, render_iteration, uses, writes, writes_flags,
 };
 use crate::decompile::Arm64Predicate;
 use std::collections::BTreeMap;
@@ -79,51 +80,60 @@ impl Printer<'_> {
         let plan = [(left, right), (right, left)]
             .into_iter()
             .find_map(|(cursor, limit)| {
-                if live_after & register_mask(cursor) != 0
-                    || iteration
-                        .order
-                        .iter()
-                        .flat_map(|block| &block.operations)
-                        .any(|op| writes(op, limit))
-                    || iteration
-                        .latch
-                        .operations
-                        .iter()
-                        .any(|op| op.address > test.address && writes(op, cursor))
+                if iteration
+                    .order
+                    .iter()
+                    .flat_map(|block| &block.operations)
+                    .any(|op| writes(op, limit))
                 {
                     return None;
                 }
                 let cursors = self.pointer_cursors(
                     iteration, blocks, live_in, live_after, &index, cursor, limit, entry, incoming,
                 )?;
-                Some((limit, cursors))
+                Some((cursor, limit, cursors))
             });
-        let Some((limit, mut plan)) = plan else {
+        let Some((cursor, limit, mut plan)) = plan else {
             return;
         };
         let Some(iteration_body) = render_iteration(iteration, blocks, &plan.cursors) else {
             return;
         };
-        let nonempty = nonempty_on_edge(iteration.preheader, iteration.header, test.registers)
-            || nonempty_pair(
-                iteration.preheader,
-                test.registers,
-                iteration.preheader.operations.len(),
-                entry,
-                incoming,
-            );
+        let pretested = plan.compare_offset == plan.advance
+            && iteration.preheader.is_some_and(|preheader| {
+                nonempty_on_edge(preheader, iteration.header, test.registers)
+                    || nonempty_pair(
+                        preheader,
+                        test.registers,
+                        preheader.operations.len(),
+                        entry,
+                        incoming,
+                    )
+            });
+        let tested_offset = if pretested { 0 } else { plan.compare_offset };
         let unit = plan.unit as u64;
-        let element_bound = nonempty
-            && plan.advance == plan.unit
+        let element_bound = plan.advance == plan.unit
             && unit > 1
             && unit.is_power_of_two()
-            && matching_residue(test.registers, iteration.preheader, entry, incoming, unit);
+            && iteration.preheader.is_some_and(|preheader| {
+                matching_residue(
+                    [(cursor, tested_offset as u64), (limit, 0)],
+                    preheader,
+                    entry,
+                    incoming,
+                    unit,
+                )
+            });
         let end = names.fresh(if plan.unit == 1 || element_bound {
             "end"
         } else {
             "end_bytes"
         });
-        let mut distance = format!("{} - ({})", self.register(limit, 64), plan.start);
+        let limit_value = self.register(limit, 64);
+        let mut distance = displacement(
+            format!("{limit_value} - ({})", plan.start),
+            tested_offset.wrapping_neg(),
+        );
         if element_bound {
             distance = format!("({distance}) / {}", plan.unit);
         }
@@ -133,10 +143,12 @@ impl Printer<'_> {
             format!("{index} * {}", plan.unit)
         };
         let step = plan.advance / plan.unit;
-        let condition = if nonempty {
+        let condition = if pretested {
             format!("{offset} != {end}")
+        } else if element_bound {
+            // A post-tested loop includes the iteration whose cursor equals the limit.
+            format!("{index} <= {end}")
         } else {
-            distance.push_str(&format!(" - {}", plan.advance));
             String::new()
         };
         let mut body = Vec::new();
@@ -149,7 +161,7 @@ impl Printer<'_> {
         );
         body.extend(iteration_body);
         let origin = latch.exit_address;
-        if !nonempty {
+        if !pretested && !element_bound {
             push(
                 &mut body,
                 origin,
@@ -157,6 +169,12 @@ impl Printer<'_> {
             );
         }
         push(&mut body, origin, "}".into());
+        if live_after & register_mask(cursor) != 0 {
+            let name = self.register_name(register_index(cursor).unwrap());
+            let final_value =
+                displacement(limit_value, plan.advance.wrapping_sub(plan.compare_offset));
+            push(&mut body, origin, format!("{name} = {final_value};"));
+        }
         let captures = plan
             .cursors
             .iter_mut()
@@ -175,14 +193,14 @@ impl Printer<'_> {
 }
 
 fn matching_residue(
-    registers: [Register; 2],
+    values: [(Register, u64); 2],
     preheader: &IrBlock,
     entry: u64,
     incoming: &BTreeMap<u64, Vec<&IrBlock>>,
     unit: u64,
 ) -> bool {
     let mut budget = 64;
-    let mut pending = vec![(preheader, registers.map(|register| (register, 0)))];
+    let mut pending = vec![(preheader, values)];
     while let Some((block, values)) = pending.pop() {
         if budget == 0 || block.recovered || block.terminator.arm64_call.is_some() {
             return false;

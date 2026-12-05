@@ -19,6 +19,7 @@ pub(super) struct PointerCursors {
     pub(super) start: String,
     pub(super) unit: i64,
     pub(super) advance: i64,
+    pub(super) compare_offset: i64,
     pub(super) cursors: Vec<Cursor>,
     pub(super) omitted: BTreeSet<u64>,
 }
@@ -64,7 +65,9 @@ impl Printer<'_> {
         let limit = general_index(limit)?;
         // A guarded preheader may have another use of the original pointer on
         // its bypass edge. Do not remove or repurpose address assignments there.
-        let editable_setup = matches!(iteration.preheader.terminator.exit, IrExit::Jump { .. });
+        let editable_setup = iteration
+            .preheader
+            .is_some_and(|block| matches!(block.terminator.exit, IrExit::Jump { .. }));
         let names = std::array::from_fn(|index| self.register_name(index));
         let live_on_boundary =
             live_in.get(&iteration.header).copied().unwrap_or(u128::MAX) | live_after;
@@ -86,6 +89,7 @@ impl Printer<'_> {
             |pointer| displacement(pointer.base.clone(), pointer.bias),
         );
         let advance = proof.advance;
+        let compare_offset = proof.compare_offset?;
         let unit = pointer
             .as_ref()
             .and_then(|pointer| pointer.element_size)
@@ -132,6 +136,7 @@ impl Printer<'_> {
             start,
             unit,
             advance,
+            compare_offset,
             cursors,
             omitted,
         })
@@ -139,13 +144,16 @@ impl Printer<'_> {
 
     fn pointer_seed<'a>(
         &'a self,
-        preheader: &IrBlock,
+        preheader: Option<&IrBlock>,
         blocks: &BTreeMap<u64, Block>,
         base: usize,
         name: &str,
         entry: u64,
         incoming: &BTreeMap<u64, Vec<&IrBlock>>,
     ) -> Option<Pointer<'a>> {
+        let Some(preheader) = preheader else {
+            return self.argument_pointer(base);
+        };
         let reg = Register::General { index: base as u8 };
         if let Some(pointer) =
             self.initial_cursor(preheader, &blocks[&preheader.address], reg, name, true)
@@ -166,6 +174,10 @@ impl Printer<'_> {
         if !unchanged_on_entry(preheader, reg, entry, incoming) {
             return None;
         }
+        self.argument_pointer(base)
+    }
+
+    fn argument_pointer(&self, base: usize) -> Option<Pointer<'_>> {
         let parameter = self.parameter(base)?;
         Some(Pointer {
             name: &parameter.name,
@@ -197,6 +209,9 @@ impl Printer<'_> {
         let LoopTest::Counted(counter) = &iteration.test else {
             return Vec::new();
         };
+        let Some(preheader) = iteration.preheader else {
+            return Vec::new();
+        };
         if counter.width != 64 {
             return Vec::new();
         }
@@ -212,8 +227,8 @@ impl Printer<'_> {
                 let mut pointer = (!uses(index.span, &name))
                     .then(|| {
                         self.initial_cursor(
-                            iteration.preheader,
-                            &blocks[&iteration.preheader.address],
+                            preheader,
+                            &blocks[&preheader.address],
                             reg,
                             &name,
                             index.absolute_start.is_some(),
@@ -222,7 +237,7 @@ impl Printer<'_> {
                             if index.absolute_start.is_some() {
                                 return None;
                             }
-                            self.parameter_cursor(iteration.preheader, base, entry, incoming)
+                            self.parameter_cursor(preheader, base, entry, incoming)
                                 .filter(|pointer| pointer.element_size.is_some())
                         })
                     })
@@ -557,6 +572,7 @@ struct CursorProof {
     updates: Vec<u64>,
     accesses: Vec<Access>,
     advance: i64,
+    compare_offset: Option<i64>,
 }
 
 impl CursorProof {
@@ -575,6 +591,7 @@ impl CursorProof {
         let mut updates = Vec::new();
         let mut accesses = Vec::new();
         let mut last_delta = None;
+        let mut compare_offset = None;
         for ir in &iteration.order {
             let block = &blocks[&ir.address];
             let mut phases = incoming.remove(&ir.address)?;
@@ -586,7 +603,8 @@ impl CursorProof {
                 start = end;
                 if matches!(&iteration.test, LoopTest::Pointer(test) if test.address == op.address)
                 {
-                    // This compare is emitted by the loop header or the final break.
+                    // The loop test observes the cursor before subsequent updates.
+                    compare_offset = phases[root];
                     continue;
                 }
                 let copy =
@@ -720,6 +738,7 @@ impl CursorProof {
             updates,
             accesses,
             advance,
+            compare_offset,
         })
     }
 

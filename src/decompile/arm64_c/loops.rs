@@ -253,14 +253,15 @@ impl Printer<'_> {
         let incoming = iteration::predecessors(&ir.blocks);
         let mut names = Names::new(self, blocks);
         for iteration in iteration::discover(&ir.blocks, ir.entry, &incoming) {
-            let preheader = iteration.preheader;
             let header = iteration.header;
             let latch_address = iteration.latch.address;
             let live_after = live_in.get(&iteration.follow).copied().unwrap_or(u128::MAX);
             let live_at_header = live_in.get(&header).copied().unwrap_or(u128::MAX);
             if (iteration.test.sets_flags() && (live_after | live_at_header) & FLAGS != 0)
-                || !blocks.contains_key(&preheader.address)
-                || collapsed.contains_key(&preheader.address)
+                || iteration.preheader.is_some_and(|preheader| {
+                    !blocks.contains_key(&preheader.address)
+                        || collapsed.contains_key(&preheader.address)
+                })
                 || iteration.order.iter().any(|block| {
                     collapsed.contains_key(&block.address) || !blocks.contains_key(&block.address)
                 })
@@ -283,6 +284,9 @@ impl Printer<'_> {
                     &mut names,
                     &mut collapsed,
                 );
+                continue;
+            };
+            let Some(preheader) = iteration.preheader else {
                 continue;
             };
             if live_after & register_mask(counter.register) != 0
@@ -475,19 +479,21 @@ impl Printer<'_> {
         for &address in omit_before {
             self.aliases.insert(address, header);
         }
-        blocks
-            .get_mut(&iteration.preheader.address)
-            .unwrap()
-            .body
-            .retain_mut(|line| {
-                let Some(address) = line.address else {
-                    return true;
-                };
-                if let Some(replacement) = captures.remove(&address) {
-                    line.text = replacement;
-                }
-                !omit_before.contains(&address)
-            });
+        if let Some(preheader) = iteration.preheader {
+            blocks
+                .get_mut(&preheader.address)
+                .unwrap()
+                .body
+                .retain_mut(|line| {
+                    let Some(address) = line.address else {
+                        return true;
+                    };
+                    if let Some(replacement) = captures.remove(&address) {
+                        line.text = replacement;
+                    }
+                    !omit_before.contains(&address)
+                });
+        }
         for block in &iteration.order {
             if block.address != header {
                 blocks.remove(&block.address);

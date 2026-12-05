@@ -531,8 +531,8 @@ mod tests {
             0x54ff_ff61,    // b.ne ldr
             0xd65f_03c0,    // ret
         ];
-        let render = |words: [u32; 13]| {
-            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let render = |words: &[u32]| {
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
             let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
             let report = analyze(&image, &[], Options::default()).unwrap();
             decompile_with_debug(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&debug))
@@ -540,7 +540,7 @@ mod tests {
                 .to_string()
         };
 
-        let code = render(instructions);
+        let code = render(&instructions);
         assert!(
             code.contains("end = (x10 - ((uintptr_t)src)) / 4; i != end; i += 1"),
             "{code}"
@@ -556,9 +556,31 @@ mod tests {
         );
 
         instructions[1] = 0x9100_054a; // add x10, x10, #1
-        let code = render(instructions);
+        let code = render(&instructions);
         assert!(
             code.contains("end_bytes = x10 - ((uintptr_t)src); i * 4 != end_bytes; i += 1"),
+            "{code}"
+        );
+
+        let inclusive = [
+            0x8b02_080a, // add x10, x0, x2, lsl #2
+            0xaa00_03e9, // mov x9, x0
+            0xeb0a_013f, // cmp x9, x10
+            0x5400_00c0, // b.eq ret
+            0xb940_012c, // ldr w12, [x9]
+            0xeb0a_013f, // cmp x9, x10
+            0x9100_1129, // add x9, x9, #4
+            0xb800_442c, // str w12, [x1], #4
+            0x54ff_ff81, // b.ne ldr
+            0xd65f_03c0, // ret
+        ];
+        let code = render(&inclusive);
+        assert!(
+            code.contains("end = (x10 - ((uintptr_t)src)) / 4; i <= end; i += 1"),
+            "{code}"
+        );
+        assert!(
+            code.contains("__read32((uintptr_t)&src[i])") && !code.contains("if (i == end)"),
             "{code}"
         );
     }

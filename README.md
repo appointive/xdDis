@@ -183,7 +183,7 @@ The AArch64 C view also recovers element indices from fixed counter steps and me
 
 When a shorter vector loop or a scalar tail starts at a computed element offset, the C view can continue indexing from that element. It checks which register value formed the address and whether the stride uses the same units as the counter. When every supported entry path guarantees a nonempty interval, the test moves into the `for` header.
 
-The C view can also turn a fixed-stride cursor compared with an end pointer into an indexed `for` loop. Matching debug types give accesses such as `src[i]` and `dst[i]`. A single-element stride gets an element bound when the two addresses have provably matching low bits at entry and a guard excludes the empty interval. Other recovered forms keep the unsigned byte-distance test and preserve a post-tested loop's first iteration.
+The C view can also turn a fixed-stride cursor compared with an end pointer into an indexed `for` loop, even when the loop starts at the function entry. Matching debug types give accesses such as `src[i]` and `dst[i]`. It uses the cursor's offset at the comparison to distinguish inclusive and exclusive bounds and reconstructs the final cursor when later code reads it. A single-element stride can use an element bound when the compared addresses have matching low bits. Other recovered forms keep the unsigned byte-distance test.
 
 For 64-bit countdowns initialized by shifting a count into bytes, the C view uses an iteration index when the decrement divides every possible initial value. Streams with different element widths can share that index. The bound preserves unsigned wraparound, including the full cycle when the shifted counter starts at zero and the machine still enters the loop.
 

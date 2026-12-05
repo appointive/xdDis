@@ -366,7 +366,8 @@ fn aarch64_pointer_end_loops_preserve_observable_cursor_values() {
     ])
     .to_string();
     assert!(
-        code.contains("do {") && code.contains("x9 = x9 + 4;") && code.contains("return x9;"),
+        code.contains("end = arg_1 - (x9) - 4; ; i += 4")
+            && code.contains("x9 = arg_1;\n    return x9;"),
         "{code}"
     );
 
@@ -381,11 +382,36 @@ fn aarch64_pointer_end_loops_preserve_observable_cursor_values() {
     ])
     .to_string();
     assert!(
-        code.contains("do {") && code.contains("while (__nzcv_ne(nzcv))"),
+        code.contains("end = arg_1 - (arg_0); ; i += 4") && code.contains("if (i == end) break;"),
         "{code}"
     );
+    assert!(!code.contains("nzcv"), "{code}");
+}
+
+#[test]
+fn aarch64_pointer_end_loops_capture_compare_offset_at_function_entry() {
+    let words = [
+        0xeb02_003f, // cmp x1, x2
+        0xb840_4428, // ldr w8, [x1], #4
+        0x1100_0d08, // add w8, w8, #3
+        0xb800_4408, // str w8, [x0], #4
+        0x54ff_ff81, // b.ne cmp
+        0xaa01_03e0, // mov x0, x1
+        0xd65f_03c0, // ret
+    ];
+    let code = arm64_c(&words).to_string();
+    assert!(code.contains("end = arg_2 - (arg_1); ; i += 4"), "{code}");
     assert!(
-        code.find("__sub_flags64(x9, arg_1)").unwrap() < code.find("x9 = x9 + 4;").unwrap(),
+        code.contains("__read32(arg_1 + i)") && code.contains("__write32(arg_0 + i,"),
+        "{code}"
+    );
+    assert!(code.contains("x1 = arg_2 + 4;\n    return x1;"), "{code}");
+
+    let mut flags = words;
+    flags[5] = 0x1a9f_37e0; // cset w0, hs
+    let code = arm64_c(&flags).to_string();
+    assert!(
+        code.contains("while (__nzcv_ne(nzcv))") && code.contains("__nzcv_lo(nzcv)"),
         "{code}"
     );
 }

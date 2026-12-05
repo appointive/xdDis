@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub(super) struct Iteration<'a> {
     pub(super) header: u64,
     pub(super) follow: u64,
-    pub(super) preheader: &'a IrBlock,
+    pub(super) preheader: Option<&'a IrBlock>,
     pub(super) latch: &'a IrBlock,
     pub(super) test: LoopTest,
     // Topological order after removing the latch's back edge and exit.
@@ -59,17 +59,7 @@ pub(super) fn discover<'a>(
             continue;
         }
         for (header, follow, repeats_on_taken) in [(taken, other, true), (other, taken, false)] {
-            if header == entry || follow == latch.address {
-                continue;
-            }
-            let Some([first, second]) = incoming.get(&header).map(Vec::as_slice) else {
-                continue;
-            };
-            let preheader = if first.address == latch.address {
-                second
-            } else if second.address == latch.address {
-                first
-            } else {
+            if follow == latch.address {
                 continue;
             };
             let Some(test) = Counter::discover(latch, repeats_on_taken)
@@ -78,16 +68,27 @@ pub(super) fn discover<'a>(
             else {
                 continue;
             };
-            let enters = match preheader.terminator.exit {
-                IrExit::Jump { target } => target == header,
-                IrExit::Branch { taken, other, .. } => {
-                    matches!(test, LoopTest::Pointer(_))
-                        && taken != other
-                        && (taken == header || other == header)
+            let pointer = matches!(test, LoopTest::Pointer(_));
+            let preheader = match incoming.get(&header).map(Vec::as_slice) {
+                Some([back]) if header == entry && pointer && back.address == latch.address => None,
+                Some([first, second]) if header != entry && first.address == latch.address => {
+                    Some(*second)
                 }
-                _ => false,
+                Some([first, second]) if header != entry && second.address == latch.address => {
+                    Some(*first)
+                }
+                _ => continue,
             };
-            if !enters || preheader.terminator.arm64_call.is_some() {
+            if preheader.is_some_and(|block| {
+                block.terminator.arm64_call.is_some()
+                    || match block.terminator.exit {
+                        IrExit::Jump { target } => target != header,
+                        IrExit::Branch { taken, other, .. } => {
+                            !pointer || taken == other || (taken != header && other != header)
+                        }
+                        _ => true,
+                    }
+            }) {
                 continue;
             }
             if let Some(order) = order(
@@ -95,7 +96,7 @@ pub(super) fn discover<'a>(
                 latch.address,
                 follow,
                 entry,
-                preheader.address,
+                preheader.map(|block| block.address),
                 &by_address,
                 incoming,
                 &mut budget,
@@ -122,7 +123,7 @@ fn order<'a>(
     latch: u64,
     follow: u64,
     entry: u64,
-    preheader: u64,
+    preheader: Option<u64>,
     by_address: &BTreeMap<u64, &'a IrBlock>,
     incoming: &BTreeMap<u64, Vec<&'a IrBlock>>,
     budget: &mut usize,
@@ -134,7 +135,10 @@ fn order<'a>(
             continue;
         }
         *budget = budget.checked_sub(1)?;
-        if address == follow || address == entry || address == preheader {
+        if address == follow
+            || (address == entry && address != header)
+            || Some(address) == preheader
+        {
             return None;
         }
         let block = by_address.get(&address)?;
