@@ -296,7 +296,7 @@ fn assembly_table(
                 let destination = target_address(insn);
                 let target =
                     destination.and_then(|address| workspace.location(address, Some(view)));
-                let symbol = destination.and_then(|address| workspace.function_name(address));
+                let symbol = destination.and_then(|address| workspace.target_name(address));
                 let comment = workspace
                     .comment(address)
                     .map(|note| annotations::one_line(&note));
@@ -428,7 +428,7 @@ fn inspector(
             ui.add_space(4.0);
             ui.label(muted("Target").size(12.0));
             let label = workspace
-                .function_name(address)
+                .target_name(address)
                 .map_or_else(|| format!("{address:#x}"), |name| name.into_owned());
             if let Some(location) = workspace.location(address, Some(view)) {
                 if ui

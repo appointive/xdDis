@@ -259,6 +259,15 @@ impl Workspace {
             .map(|function| Cow::Borrowed(function.name.as_str()))
     }
 
+    pub fn target_name(&self, address: u64) -> Option<Cow<'_, str>> {
+        self.function_name(address).or_else(|| {
+            self.report
+                .import_slots
+                .get(&address)
+                .map(|import| Cow::Owned(import.display_name()))
+        })
+    }
+
     pub fn comment(&self, address: u64) -> Option<String> {
         self.annotations
             .read()

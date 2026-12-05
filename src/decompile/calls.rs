@@ -2,10 +2,7 @@ use super::{Abi, Pointee, ValueType, X86Mode, identifier};
 use crate::{
     analysis::Analysis,
     debug::{DebugFunction, DebugSymbols, DebugType, Storage},
-    decode::{
-        Flow, Instruction,
-        x86::{Decoder, DecoderOptions, Mnemonic, OpKind},
-    },
+    decode::{Flow, x86_import_operand},
     image::Import,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -56,15 +53,17 @@ pub(super) fn resolve(
                                 .flatten(),
                         }
                     } else {
-                        let thunk = report.instructions.get(&address).filter(|instruction| {
-                            matches!(instruction.flow, Flow::Jump { target: None })
-                        })?;
-                        imported_call(report, thunk, mode, abi)?
+                        imported_call(report, *report.import_thunks.get(&address)?, abi)?
                     }
                 }
-                Flow::Call { target: None } | Flow::Jump { target: None } => {
-                    imported_call(report, instruction, mode, abi)?
-                }
+                Flow::Jump {
+                    target: Some(address),
+                } => imported_call(report, *report.import_thunks.get(&address)?, abi)?,
+                Flow::Call { target: None } | Flow::Jump { target: None } => imported_call(
+                    report,
+                    x86_import_operand(instruction, mode.architecture())?,
+                    abi,
+                )?,
                 _ => return None,
             };
             Some((instruction.address, call))
@@ -72,27 +71,11 @@ pub(super) fn resolve(
         .collect()
 }
 
-fn imported_call(
-    report: &Analysis,
-    instruction: &Instruction,
-    mode: X86Mode,
-    abi: Abi,
-) -> Option<Call> {
-    let slot = instruction.memory_target?;
-    let import = report.import_slots.get(&slot)?;
-    let machine = Decoder::with_ip(
-        mode.bitness(),
-        &instruction.bytes,
-        instruction.address,
-        DecoderOptions::NONE,
-    )
-    .decode();
-    if !matches!(machine.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
-        || machine.op0_kind() != OpKind::Memory
-        || machine.memory_size().size() * 8 != mode.bitness() as usize
-    {
-        return None;
-    }
+fn imported_call(report: &Analysis, slot: u64, abi: Abi) -> Option<Call> {
+    let import = report
+        .import_slots
+        .get(&slot)
+        .filter(|import| import.function != Some(false))?;
     Some(Call {
         name: identifier(&import.name, slot),
         signature: crt_signature(import, abi),
@@ -139,15 +122,25 @@ fn integer_class(ty: &DebugType) -> Option<ValueType> {
 
 fn crt_signature(import: &Import, abi: Abi) -> Option<Signature> {
     use ValueType::{Pointer, Signed, TypedPointer, Unsigned};
-    if abi != Abi::WindowsX64 {
-        return None;
-    }
-    let library = import.library.to_ascii_lowercase();
-    if !matches!(
-        library.as_str(),
-        "msvcrt.dll" | "ucrtbase.dll" | "ucrtbased.dll"
-    ) && !(library.starts_with("api-ms-win-crt-") && library.ends_with(".dll"))
-    {
+    let trusted = match abi {
+        Abi::WindowsX64 => {
+            let library = import.library.to_ascii_lowercase();
+            matches!(
+                library.as_str(),
+                "msvcrt.dll" | "ucrtbase.dll" | "ucrtbased.dll"
+            ) || library.starts_with("api-ms-win-crt-") && library.ends_with(".dll")
+        }
+        Abi::SystemV64 => {
+            import.function == Some(true)
+                && import.library == "libc.so.6"
+                && import
+                    .version
+                    .as_deref()
+                    .is_some_and(|version| version.starts_with("GLIBC_"))
+        }
+        _ => false,
+    };
+    if !trusted {
         return None;
     }
     const SIZE: (ValueType, &str) = (Unsigned(64), "size_t");

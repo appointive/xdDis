@@ -35,6 +35,8 @@ pub(super) fn read<Pe: ImageNtHeaders>(
             let import = Import {
                 library: library.clone(),
                 name,
+                version: None,
+                function: None,
             };
             let address = iat
                 .checked_add(offset)

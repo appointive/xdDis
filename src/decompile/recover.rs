@@ -583,7 +583,7 @@ impl Recovery {
                         saved_slots.insert(offset);
                     }
                 }
-                let tail = signature.filter(|_| matches!(fact.flow, Flow::Jump { target: None }));
+                let tail = signature.filter(|_| matches!(fact.flow, Flow::Jump { .. }));
                 if matches!(fact.flow, Flow::Return) || tail.is_some() {
                     let value = tail.map_or(state.acc_value, |signature| signature.result);
                     saw_void_return |= tail.is_some_and(|signature| signature.result.is_none());

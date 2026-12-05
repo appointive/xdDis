@@ -129,6 +129,21 @@ fn decode_x86(
     })
 }
 
+pub(crate) fn x86_import_operand(instruction: &Instruction, mode: Mode) -> Option<u64> {
+    let slot = instruction.memory_target?;
+    if !matches!(
+        instruction.flow,
+        Flow::Call { target: None } | Flow::Jump { target: None }
+    ) {
+        return None;
+    }
+    let machine = x86::decode(mode, &instruction.bytes, instruction.address)?;
+    (matches!(machine.mnemonic(), Mnemonic::Call | Mnemonic::Jmp)
+        && machine.op0_kind() == OpKind::Memory
+        && machine.memory_size().size() * 8 == mode.bitness() as usize)
+        .then_some(slot)
+}
+
 pub(crate) use native::MemoryReferences;
 
 pub(crate) fn paired_transfer(

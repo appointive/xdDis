@@ -128,34 +128,34 @@ pub(super) fn block(
                 }
                 Some(Exit::Return(value))
             }
+            Flow::Jump { target } if instruction.mnemonic() == Mnemonic::Jmp && plain => Some(
+                if let Some((expression, result)) =
+                    callee.and_then(|call| call_expression(call, mode, site))
+                {
+                    if result.is_some() && !recovery.return_void {
+                        Exit::Return(expression)
+                    } else {
+                        body.push(Line {
+                            address: origin,
+                            decode_gap: None,
+                            text: format!("{expression};"),
+                        });
+                        Exit::Return(String::new())
+                    }
+                } else if let Some(callee) = callee {
+                    Exit::Stop(format!("__jump({});", callee.name))
+                } else if let Some(target) = target {
+                    Exit::Goto(target)
+                } else if let Some(target) = operand(&instruction, 0, mode, site) {
+                    Exit::Stop(format!("__jump({});", target.read(mode)))
+                } else {
+                    coverage.opaque += 1;
+                    Exit::Stop(opaque())
+                },
+            ),
             Flow::Jump {
                 target: Some(target),
             } => Some(Exit::Goto(target)),
-            Flow::Jump { target: None } if instruction.mnemonic() == Mnemonic::Jmp && plain => {
-                Some(
-                    if let Some((expression, result)) =
-                        callee.and_then(|call| call_expression(call, mode, site))
-                    {
-                        if result.is_some() && !recovery.return_void {
-                            Exit::Return(expression)
-                        } else {
-                            body.push(Line {
-                                address: origin,
-                                decode_gap: None,
-                                text: format!("{expression};"),
-                            });
-                            Exit::Return(String::new())
-                        }
-                    } else if let Some(callee) = callee {
-                        Exit::Stop(format!("__jump({});", callee.name))
-                    } else if let Some(target) = operand(&instruction, 0, mode, site) {
-                        Exit::Stop(format!("__jump({});", target.read(mode)))
-                    } else {
-                        coverage.opaque += 1;
-                        Exit::Stop(opaque())
-                    },
-                )
-            }
             Flow::Conditional { target } => {
                 let folded = match previous_flags.as_ref() {
                     Some(Flags::Compare(compare))

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use crate::architecture::Mode;
 
 mod ebpf;
+mod elf_imports;
 mod metadata;
 mod pe_imports;
 
@@ -59,6 +60,19 @@ pub struct Symbol {
 pub struct Import {
     pub library: String,
     pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<bool>,
+}
+
+impl Import {
+    pub fn display_name(&self) -> String {
+        self.version.as_ref().map_or_else(
+            || self.name.clone(),
+            |version| format!("{}@{version}", self.name),
+        )
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -283,6 +297,7 @@ impl<'a> Image<'a> {
         let imports = match file {
             object::File::Pe32(file) => pe_imports::read(self, file),
             object::File::Pe64(file) => pe_imports::read(self, file),
+            object::File::Elf64(file) if self.mode == Mode::X64 => elf_imports::read(self, file),
             _ => file
                 .imports()
                 .map(|imports| {
@@ -291,6 +306,8 @@ impl<'a> Image<'a> {
                         .map(|import| Import {
                             library: lossy_name(import.library()),
                             name: lossy_name(import.name()),
+                            version: None,
+                            function: None,
                         })
                         .collect();
                     (names, BTreeMap::new())

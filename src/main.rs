@@ -525,7 +525,7 @@ fn show_image(out: &mut impl Write, image: &Image<'_>) -> Result<()> {
             out,
             "  {:<24} {}",
             printable(&import.library),
-            printable(&import.name)
+            printable(&import.display_name())
         )?;
     }
     if !image.unwind_starts.is_empty() {

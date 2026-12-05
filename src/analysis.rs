@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 
 mod checkpoint_delta;
+mod imports;
 mod jump_table;
 mod resync;
 
@@ -67,6 +68,7 @@ pub enum FunctionSource {
     MachOFunctionStarts,
     DirectCall,
     Fallback,
+    ImportThunk,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +148,7 @@ pub enum ReferenceKind {
     Call,
     Branch,
     Memory,
+    Import,
 }
 
 impl ReferenceKind {
@@ -154,6 +157,7 @@ impl ReferenceKind {
             Self::Call => "call",
             Self::Branch => "branch",
             Self::Memory => "memory",
+            Self::Import => "import",
         }
     }
 }
@@ -218,6 +222,8 @@ pub struct Analysis {
     pub references: Vec<Reference>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub import_slots: BTreeMap<u64, crate::image::Import>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub import_thunks: BTreeMap<u64, u64>,
     pub issues: BTreeMap<u64, DecodeIssue>,
     pub instruction_limit_reached: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -530,6 +536,7 @@ fn run_analysis(
     if !image.mode.is_x86() {
         add_native_references(image.mode, &mut analyzer.report);
     }
+    imports::resolve_thunks(image, &mut analyzer.report);
     analyzer.report.references.sort_unstable();
     analyzer.report.references.dedup();
     Ok((analyzer.report, saved))

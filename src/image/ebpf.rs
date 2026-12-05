@@ -254,6 +254,8 @@ fn read_relocations(
         .map(|name| Import {
             library: String::new(),
             name,
+            version: None,
+            function: None,
         })
         .collect();
     image.ebpf_relocations = Some(relocations);

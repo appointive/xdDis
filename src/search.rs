@@ -1,4 +1,8 @@
-use crate::{analysis::Analysis, image::Image};
+use crate::{
+    analysis::Analysis,
+    image::{Image, Import},
+};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -39,12 +43,31 @@ impl SearchIndex {
             collect_strings(data, region.address, 1, 2, &mut entries);
             entries[first..].sort_unstable_by_key(|hit| hit.address);
         }
-        entries.extend(image.imports.iter().map(|import| Hit {
+        let import_hit = |import: &Import, address| Hit {
             kind: Kind::Import,
-            text: import.name.clone(),
-            address: None,
+            text: import.display_name(),
+            address,
             library: (!import.library.is_empty()).then(|| import.library.clone()),
-        }));
+        };
+        fn identity(import: &Import) -> (&str, &str, Option<&str>) {
+            (
+                import.name.as_str(),
+                import.library.as_str(),
+                import.version.as_deref(),
+            )
+        }
+        let mut addressed = BTreeSet::new();
+        for (&address, import) in &image.import_slots {
+            addressed.insert(identity(import));
+            entries.push(import_hit(import, Some(address)));
+        }
+        entries.extend(
+            image
+                .imports
+                .iter()
+                .filter(|import| !addressed.contains(&identity(import)))
+                .map(|import| import_hit(import, None)),
+        );
         entries.extend(image.exports().iter().map(|export| Hit {
             kind: Kind::Export,
             text: export.name.clone(),
