@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::architecture::Mode;
 
+mod arm64_data;
 mod ebpf;
 mod elf_dynamic;
 mod elf_imports;
@@ -192,10 +193,23 @@ impl<'a> Image<'a> {
         image.index_code()?;
         image.entry = entry.filter(|&address| image.code_at(address).is_some());
         image.load_metadata(&file);
+        if mode == Mode::Arm64 {
+            let readonly = match &file {
+                object::File::Elf64(file) => Ok(elf_dynamic::arm64_readonly_ranges(file)),
+                object::File::Pe64(file) => arm64_data::pe_readonly(file, image.base),
+                object::File::MachO64(file) => arm64_data::macho_readonly(file),
+                _ => Ok(Vec::new()),
+            };
+            match readonly {
+                Ok(ranges) => image.arm64_readonly_ranges = ranges,
+                Err(error) => image.warnings.push(format!(
+                    "could not validate AArch64 read-only data: {error}"
+                )),
+            }
+        }
         if let object::File::Elf64(file) = &file {
             image.runtime_main = elf_startup::find_main(&image, file);
             if image.mode == Mode::Arm64 {
-                image.arm64_readonly_ranges = elf_dynamic::arm64_readonly_ranges(file);
                 match elf_dynamic::arm64_code_pointers(&image, file) {
                     Ok(pointers) => image.arm64_code_pointers = pointers,
                     Err(error) => image

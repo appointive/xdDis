@@ -20,6 +20,14 @@ const ARM64_STACK: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-sta
 // zig cc -target aarch64-linux-gnu -c switch-arm64-loop.S -o loop.o
 // zig ld.lld -shared -s --no-relax loop.o -o switch-arm64-loop.so
 const ARM64_LOOP: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-loop.so");
+// Compile elf-imports/switch-arm64.c and arm64-switch/handlers.c separately
+// using zig cc -target aarch64-windows-msvc -nostdlib -O2 -ffreestanding -c.
+// zig lld-link /machine:arm64 /dll /noentry /nodefaultlib /export:dispatch_event ...
+const ARM64_PE: &[u8] = include_bytes!("fixtures/arm64-switch/switch-arm64.dll");
+// Compile the same sources using zig cc -target aarch64-macos -nostdlib
+// -mmacosx-version-min=11.0 -O2 -ffreestanding -c. Link again with the same
+// target and deployment version, using -nostdlib -dynamiclib -s.
+const ARM64_MACHO: &[u8] = include_bytes!("fixtures/arm64-switch/switch-arm64.dylib");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -88,6 +96,165 @@ fn recovers_clang_aarch64_switch_labels_and_repeated_destinations() {
                 .contains(&format!("34:bb_{:x}", table.case_targets[25]))
         );
     }
+}
+
+#[test]
+fn recovers_clang_aarch64_switches_in_windows_and_macos_images() {
+    let slice_offset = 16_384;
+    let mut universal = vec![0; slice_offset];
+    for (field, value) in [
+        0xcafe_babe,
+        1,
+        object::macho::CPU_TYPE_ARM64,
+        0,
+        slice_offset as u32,
+        ARM64_MACHO.len() as u32,
+        14,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        universal[field * 4..field * 4 + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    universal.extend_from_slice(ARM64_MACHO);
+    for (bytes, entry) in [
+        (ARM64_PE, "dispatch_event"),
+        (ARM64_MACHO, "_dispatch_event"),
+        (universal.as_slice(), "_dispatch_event"),
+    ] {
+        let image = Image::parse_as(bytes, Some(Mode::Arm64)).unwrap();
+        let entry = image.resolve(entry).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        assert_eq!(report.jump_tables.len(), 1);
+        let (&jump, table) = report.jump_tables.first_key_value().unwrap();
+        assert_eq!(table.case_targets.len(), 26);
+        assert_eq!(table.case_targets[0], table.case_targets[2]);
+        assert_eq!(table.case_targets[5], table.default_target);
+        let selector = table.selector.as_ref().unwrap();
+        assert_eq!(
+            (
+                selector.register.as_str(),
+                selector.before,
+                selector.first_case
+            ),
+            ("w0", entry, 9)
+        );
+        let block = report.blocks.range(..=jump).next_back().unwrap().1;
+        assert!(
+            block
+                .successors
+                .iter()
+                .all(|edge| edge.kind == EdgeKind::Case)
+        );
+        assert!(
+            report
+                .reachable_blocks(entry)
+                .contains(&table.case_targets[25])
+        );
+        assert!(report.references_to(table.address).iter().any(|reference| {
+            reference.source == jump && reference.kind == ReferenceKind::Memory
+        }));
+        let ir = lift_ir(&report, Mode::Arm64, entry, Abi::SystemV64, None).unwrap();
+        let branch = ir
+            .blocks
+            .iter()
+            .find(|block| block.terminator.address == jump)
+            .unwrap();
+        assert!(
+            matches!(&branch.terminator.exit, IrExit::Switch { selector: Some(selector), case_targets, .. }
+                if selector.first_case == 9 && case_targets.len() == 26)
+        );
+
+        let (_, checkpoint) = analyze_incremental(
+            &image,
+            &[],
+            Options {
+                max_instructions: report.instructions.len() - 1,
+                ..Options::default()
+            },
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let (resumed, next) =
+            analyze_incremental(&image, &[], Options::default(), checkpoint.as_ref(), |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert!(checkpoint.is_some() && next.is_none());
+        assert_eq!(
+            serde_json::to_value(resumed).unwrap(),
+            serde_json::to_value(report).unwrap()
+        );
+    }
+}
+
+#[test]
+fn aarch64_pe_rejects_tables_in_writable_or_relocated_data() {
+    use object::pe;
+    let image = Image::parse(ARM64_PE).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let table = report.jump_tables.values().next().unwrap();
+    let pe_offset = u32::from_le_bytes(ARM64_PE[0x3c..0x40].try_into().unwrap()) as usize;
+    let optional = pe_offset + 24;
+    let optional_size =
+        u16::from_le_bytes(ARM64_PE[pe_offset + 20..pe_offset + 22].try_into().unwrap());
+    let section_table = optional + usize::from(optional_size);
+    let rdata_characteristics = ARM64_PE[section_table..]
+        .chunks_exact(40)
+        .position(|section| section.starts_with(b".rdata\0"))
+        .map(|index| section_table + index * 40 + 36)
+        .unwrap();
+    let mut writable = ARM64_PE.to_vec();
+    let flags = u32::from_le_bytes(
+        writable[rdata_characteristics..rdata_characteristics + 4]
+            .try_into()
+            .unwrap(),
+    );
+    writable[rdata_characteristics..rdata_characteristics + 4]
+        .copy_from_slice(&(flags | pe::IMAGE_SCN_MEM_WRITE).to_le_bytes());
+
+    // Redirect the fixture's legitimate pointer relocation into a table slot.
+    let reloc_dir = optional + 112 + pe::IMAGE_DIRECTORY_ENTRY_BASERELOC * 8;
+    let reloc_rva = u32::from_le_bytes(ARM64_PE[reloc_dir..reloc_dir + 4].try_into().unwrap());
+    let offset = file_offset(&image, image.base + u64::from(reloc_rva));
+    let mut relocated = ARM64_PE.to_vec();
+    let table_rva = u32::try_from(table.address - image.base).unwrap();
+    let slot = table_rva + 8;
+    relocated[offset..offset + 4].copy_from_slice(&(slot & !0xfff).to_le_bytes());
+    let relocation = pe::IMAGE_REL_BASED_DIR64 << 12 | (slot & 0xfff) as u16;
+    relocated[offset + 8..offset + 10].copy_from_slice(&relocation.to_le_bytes());
+
+    let iat_dir = optional + 112 + pe::IMAGE_DIRECTORY_ENTRY_IAT * 8;
+    let mut imported = ARM64_PE.to_vec();
+    imported[iat_dir..iat_dir + 4].copy_from_slice(&table_rva.to_le_bytes());
+    imported[iat_dir + 4..iat_dir + 8].copy_from_slice(&8_u32.to_le_bytes());
+
+    let mut malformed = ARM64_PE.to_vec();
+    malformed[offset + 4..offset + 8].copy_from_slice(&7_u32.to_le_bytes());
+    for bytes in [writable, relocated, imported, malformed] {
+        let image = Image::parse(&bytes).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        assert!(report.jump_tables.is_empty());
+    }
+}
+
+#[test]
+fn aarch64_macho_rejects_tables_in_segments_that_can_be_written() {
+    use object::macho;
+    let mut bytes = ARM64_MACHO.to_vec();
+    // The Zig fixture places __TEXT in its first segment command.
+    assert_eq!(
+        u32::from_le_bytes(bytes[32..36].try_into().unwrap()),
+        macho::LC_SEGMENT_64
+    );
+    assert_eq!(&bytes[40..47], b"__TEXT\0");
+    let maxprot = 32 + 56;
+    let flags = u32::from_le_bytes(bytes[maxprot..maxprot + 4].try_into().unwrap());
+    bytes[maxprot..maxprot + 4].copy_from_slice(&(flags | macho::VM_PROT_WRITE).to_le_bytes());
+    let image = Image::parse(&bytes).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    assert!(report.jump_tables.is_empty());
 }
 
 #[test]

@@ -237,9 +237,10 @@ impl Control<'_, '_> {
         let size = count * usize::from(entry.bytes);
         let end = table.checked_add(size as u64)?;
         let bytes = match self.image.format {
-            Format::Elf => self.image.arm64_readonly_data(table, size)?,
+            Format::Elf | Format::Pe | Format::MachO => {
+                self.image.arm64_readonly_data(table, size)?
+            }
             Format::Raw => self.image.file_data_at(table, size)?,
-            _ => return None,
         };
         if self
             .report
