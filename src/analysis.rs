@@ -216,6 +216,8 @@ pub struct Analysis {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub jump_tables: BTreeMap<u64, JumpTable>,
     pub references: Vec<Reference>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub import_slots: BTreeMap<u64, crate::image::Import>,
     pub issues: BTreeMap<u64, DecodeIssue>,
     pub instruction_limit_reached: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -443,7 +445,10 @@ fn run_analysis(
 
     let mut analyzer = Analyzer {
         image,
-        report: Analysis::default(),
+        report: Analysis {
+            import_slots: image.import_slots.clone(),
+            ..Analysis::default()
+        },
         pending: VecDeque::new(),
         gaps: VecDeque::new(),
         attempts: 0,

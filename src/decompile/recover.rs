@@ -8,7 +8,10 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use super::{Abi, X86Mode as Mode};
+use super::{
+    Abi, X86Mode as Mode,
+    calls::{CallSites, Signature},
+};
 use crate::debug::DebugType;
 
 mod debug_bind;
@@ -25,6 +28,9 @@ pub enum ValueType {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pointee {
+    Void,
+    Char,
+    Wchar,
     Float,
     Double,
     Signed32,
@@ -36,6 +42,13 @@ pub enum Pointee {
 }
 
 impl ValueType {
+    pub(super) fn bits(self, native: u32) -> u32 {
+        match self {
+            Self::Signed(bits) | Self::Unsigned(bits) => bits,
+            Self::Pointer | Self::TypedPointer { .. } => native,
+        }
+    }
+
     pub fn c_name(self) -> &'static str {
         match self {
             Self::Signed(8) => "int8_t",
@@ -48,6 +61,12 @@ impl ValueType {
             Self::Unsigned(64) => "uint64_t",
             Self::Pointer => "void *",
             Self::TypedPointer { pointee, read_only } => match (pointee, read_only) {
+                (Pointee::Void, false) => "void *",
+                (Pointee::Void, true) => "const void *",
+                (Pointee::Char, false) => "char *",
+                (Pointee::Char, true) => "const char *",
+                (Pointee::Wchar, false) => "wchar_t *",
+                (Pointee::Wchar, true) => "const wchar_t *",
                 (Pointee::Float, false) => "float *",
                 (Pointee::Float, true) => "const float *",
                 (Pointee::Double, false) => "double *",
@@ -145,6 +164,10 @@ impl Evidence {
 
     fn memory(&mut self, instruction: &Instruction, pointee: Option<Pointee>) {
         self.memory_written |= instruction.op0_kind() == OpKind::Memory;
+        self.add_pointee(pointee);
+    }
+
+    fn add_pointee(&mut self, pointee: Option<Pointee>) {
         self.mixed_pointee |= pointee.is_none()
             || self
                 .pointee
@@ -225,6 +248,7 @@ pub(super) struct Recovery {
     pub has_inferred_return: bool,
     pub return_void: bool,
     pub enabled: bool,
+    pub calls: CallSites,
     slots: BTreeMap<i64, (bool, usize)>,
     sites: BTreeMap<u64, SiteFacts>,
     reg_params: [Option<usize>; 6],
@@ -240,6 +264,10 @@ pub(super) struct Site<'a> {
 }
 
 impl<'a> Site<'a> {
+    pub fn argument_registers(self) -> &'static [Register] {
+        self.recovery.abi.registers()
+    }
+
     pub fn simd_move_lane(self) -> Option<SimdLane> {
         self.facts?.simd_move_lane
     }
@@ -309,6 +337,7 @@ impl Recovery {
         abi: Abi,
         entry: u64,
         blocks: &BTreeSet<u64>,
+        calls: CallSites,
     ) -> Self {
         let mut result = Self {
             params: Vec::new(),
@@ -317,6 +346,7 @@ impl Recovery {
             has_inferred_return: false,
             return_void: false,
             enabled: abi != Abi::Unknown,
+            calls,
             slots: BTreeMap::new(),
             sites: BTreeMap::new(),
             reg_params: [None; 6],
@@ -366,7 +396,18 @@ impl Recovery {
                             DecoderOptions::NONE,
                         )
                         .decode();
-                        Fact::new(instruction, decoded.flow, mode, regs, &mut factory)
+                        let signature = self
+                            .calls
+                            .get(&decoded.address)
+                            .and_then(|call| call.signature.as_ref());
+                        Fact::new(
+                            instruction,
+                            decoded.flow,
+                            mode,
+                            regs,
+                            signature,
+                            &mut factory,
+                        )
                     })
                     .collect();
                 simd_moves::infer(&mut instructions);
@@ -380,7 +421,8 @@ impl Recovery {
         let mut slots = BTreeMap::<i64, SlotEvidence>::new();
         let mut saved_slots = BTreeSet::new();
         let mut spills = BTreeMap::new();
-        let mut return_width = None;
+        let mut return_type = None;
+        let mut saw_void_return = false;
         let mut all_returns_known = true;
         let mut frame_is_self_contained = true;
         for (&address, instructions) in &machine {
@@ -405,6 +447,10 @@ impl Recovery {
             }
             for (index, fact) in instructions.iter().enumerate() {
                 let insn = &fact.instruction;
+                let signature = self
+                    .calls
+                    .get(&insn.ip())
+                    .and_then(|call| call.signature.as_ref());
                 let sign = if insn
                     .simd_conversion()
                     .is_some_and(|conversion| conversion.form == ConversionForm::FromGpr)
@@ -442,10 +488,18 @@ impl Recovery {
                     if read_bits == 0 {
                         continue;
                     }
-                    let pointer = insn.memory_base().full_register() == regs[index]
-                        && insn.mnemonic() != Mnemonic::Lea;
+                    let argument = signature.and_then(|signature| signature.params.get(index));
+                    let pointer = argument.is_some_and(|argument| argument.ty.is_pointer())
+                        || insn.memory_base().full_register() == regs[index]
+                            && insn.mnemonic() != Mnemonic::Lea;
                     if state.maybe_written & (1 << index) == 0 {
-                        let sign = if explicit_register(regs[index]) {
+                        let sign = if let Some(argument) = argument {
+                            match argument.ty {
+                                ValueType::Signed(_) => Some(true),
+                                ValueType::Unsigned(_) => Some(false),
+                                _ => None,
+                            }
+                        } else if explicit_register(regs[index]) {
                             sign
                         } else {
                             None
@@ -458,6 +512,17 @@ impl Recovery {
                             read_bits
                         };
                         reg_evidence[index].record(width, sign, pointer);
+                        if let Some(argument) = argument {
+                            let hint = &mut reg_evidence[index];
+                            match argument.ty {
+                                ValueType::TypedPointer { pointee, read_only } => {
+                                    hint.add_pointee(Some(pointee));
+                                    hint.memory_written |= !read_only;
+                                }
+                                ValueType::Pointer => hint.memory_written = true,
+                                _ => {}
+                            }
+                        }
                     } else if state.written & (1 << index) == 0 {
                         self.reg_copies |= 1 << index;
                         // The first iteration may still read the argument even
@@ -518,14 +583,20 @@ impl Recovery {
                         saved_slots.insert(offset);
                     }
                 }
-                if matches!(fact.flow, Flow::Return) {
-                    all_returns_known &=
-                        state.acc_width.is_some() && fact.instruction.mnemonic() == Mnemonic::Ret;
-                    return_width = match (return_width, state.acc_width) {
-                        (Some(previous), Some(bits)) if previous != bits => Some(mode.bitness()),
-                        (None, Some(bits)) => Some(bits),
-                        (known, _) => known,
-                    };
+                let tail = signature.filter(|_| matches!(fact.flow, Flow::Jump { target: None }));
+                if matches!(fact.flow, Flow::Return) || tail.is_some() {
+                    let value = tail.map_or(state.acc_value, |signature| signature.result);
+                    saw_void_return |= tail.is_some_and(|signature| signature.result.is_none());
+                    all_returns_known &= tail.is_some()
+                        || value.is_some() && fact.instruction.mnemonic() == Mnemonic::Ret;
+                    if let Some(value) = value {
+                        return_type = match return_type {
+                            Some(previous) if value != previous => {
+                                Some(ValueType::Unsigned(mode.bitness()))
+                            }
+                            _ => Some(value),
+                        };
+                    }
                     frame_is_self_contained &= state.sp == Some(0);
                 }
                 frame_is_self_contained &= !matches!(fact.flow, Flow::Call { .. });
@@ -552,9 +623,13 @@ impl Recovery {
             }
         }
         if all_returns_known {
-            if let Some(bits) = return_width {
-                self.return_type = ValueType::Unsigned(bits);
-                self.has_inferred_return = true;
+            match return_type {
+                Some(ty) if !saw_void_return => {
+                    self.return_type = ty;
+                    self.has_inferred_return = true;
+                }
+                None if saw_void_return => self.return_void = true,
+                _ => {}
             }
         }
 
@@ -678,7 +753,7 @@ enum ArgumentSource {
 }
 
 impl Abi {
-    fn registers(self) -> &'static [Register] {
+    pub(super) fn registers(self) -> &'static [Register] {
         use Register::*;
         match self {
             Self::WindowsX64 => &[RCX, RDX, R8, R9],
@@ -703,7 +778,7 @@ struct State {
     bp: Option<i64>,
     maybe_written: u8,
     written: u8,
-    acc_width: Option<u32>,
+    acc_value: Option<ValueType>,
 }
 
 impl State {
@@ -712,7 +787,7 @@ impl State {
         bp: None,
         maybe_written: 0,
         written: 0,
-        acc_width: None,
+        acc_value: None,
     };
 
     fn merge(&mut self, incoming: Self) {
@@ -722,8 +797,8 @@ impl State {
         if self.bp != incoming.bp {
             self.bp = None;
         }
-        if self.acc_width != incoming.acc_width {
-            self.acc_width = None;
+        if self.acc_value != incoming.acc_value {
+            self.acc_value = None;
         }
         self.maybe_written |= incoming.maybe_written;
         self.written &= incoming.written;
@@ -741,13 +816,13 @@ impl State {
         if matches!(fact.flow, Flow::Call { .. }) {
             self.maybe_written |= fact.call_clobbers;
             self.written |= fact.call_clobbers;
-            self.acc_width = None;
+            self.acc_value = fact.acc_write;
             return;
         }
         self.maybe_written |= fact.maybe_writes;
         self.written |= fact.writes;
         if fact.acc_modified {
-            self.acc_width = fact.acc_write;
+            self.acc_value = fact.acc_write;
         }
         let original = *self;
         if fact.sp_written {
@@ -902,7 +977,7 @@ struct Fact {
     sp_written: bool,
     bp_written: bool,
     acc_modified: bool,
-    acc_write: Option<u32>,
+    acc_write: Option<ValueType>,
     stack_effect: StackEffect,
     stack: Option<StackAccess>,
     frame_operation: bool,
@@ -929,6 +1004,7 @@ impl Fact {
         flow: Flow,
         mode: Mode,
         arg_regs: &[Register],
+        signature: Option<&Signature>,
         factory: &mut InstructionInfoFactory,
     ) -> Self {
         let info = factory.info(&instruction);
@@ -1010,7 +1086,15 @@ impl Fact {
         {
             let bits = instruction.op0_register().size() as u32 * 8;
             if matches!(bits, 32 | 64) {
-                acc_write = Some(bits);
+                acc_write = Some(ValueType::Unsigned(bits));
+            }
+        }
+        if let Some(signature) = signature {
+            for (reads, argument) in reads.iter_mut().zip(&signature.params) {
+                *reads = (*reads).max(argument.ty.bits(mode.bitness()));
+            }
+            if matches!(flow, Flow::Call { .. }) {
+                acc_write = signature.result;
             }
         }
         Self {

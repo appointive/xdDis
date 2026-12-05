@@ -1,0 +1,6 @@
+LIBRARY msvcrt.dll
+EXPORTS
+ strlen
+ memcmp
+ free
+ puts

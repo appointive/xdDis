@@ -62,7 +62,9 @@ cargo test --locked --release --features gui --bin xddis-gui checkpoint_formats_
 
 ## Analysis and decompilation
 
-- [ ] **Improve type recovery without symbols.** Propagate types across assignments and call sites. Use known import signatures to infer parameter and return types, and mark uncertain results in the inspector.
+- [ ] **Improve type recovery without symbols.** Follow copies back through assignments and extend inference to untyped callees. Mark uncertain results in the inspector.
+- [x] **Recover named calls with scalar prototypes.** Resolve Windows imports through their address table, use selected CRT prototypes on x64, and carry type evidence to unchanged forwarded registers and return values. Render direct calls with fixed integer and pointer signatures from PDB or DWARF.
+- [ ] **Extend call recovery.** Track stack arguments, vector register arguments, and variadic call sites. On ELF, associate PLT and GOT entries with imported symbols and library versions.
 - [ ] **Support more optimized debug info.** Handle additional DWARF location expressions and PDB live ranges. Show when a variable moves between a register and the stack or is optimized out.
 - [x] **Analyze guarded x86-64 jump tables.** Recover per-slot destinations for common relative and absolute tables in the graph, cross-references, and IR.
 - [x] **Render guarded jump tables as C switches.** Recover adjacent selector offsets, group case labels and use `break` at structured joins.

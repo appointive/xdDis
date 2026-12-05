@@ -5,7 +5,9 @@ use comparisons::{Comparison, Effects};
 pub(super) use simd::Registers as SimdRegisters;
 
 use super::{
-    Block, Exit, Line, ValueType, X86Mode as Mode, identifier,
+    Block, Exit, Line, ValueType, X86Mode as Mode,
+    calls::Call,
+    identifier,
     recover::{Recovery, Site},
 };
 use crate::decode::x86::{
@@ -75,6 +77,7 @@ pub(super) fn block(
         let origin = Some(last);
         let instruction = machine(mode, decoded);
         let site = recovery.site(last);
+        let callee = recovery.calls.get(&last);
         let opaque = || format!("__asm({:?});", decoded.text);
         let plain = !instruction.has_lock_prefix()
             && !instruction.has_rep_prefix()
@@ -129,12 +132,29 @@ pub(super) fn block(
                 target: Some(target),
             } => Some(Exit::Goto(target)),
             Flow::Jump { target: None } if instruction.mnemonic() == Mnemonic::Jmp && plain => {
-                Some(if let Some(target) = operand(&instruction, 0, mode, site) {
-                    Exit::Stop(format!("__jump({});", target.read(mode)))
-                } else {
-                    coverage.opaque += 1;
-                    Exit::Stop(opaque())
-                })
+                Some(
+                    if let Some((expression, result)) =
+                        callee.and_then(|call| call_expression(call, mode, site))
+                    {
+                        if result.is_some() && !recovery.return_void {
+                            Exit::Return(expression)
+                        } else {
+                            body.push(Line {
+                                address: origin,
+                                decode_gap: None,
+                                text: format!("{expression};"),
+                            });
+                            Exit::Return(String::new())
+                        }
+                    } else if let Some(callee) = callee {
+                        Exit::Stop(format!("__jump({});", callee.name))
+                    } else if let Some(target) = operand(&instruction, 0, mode, site) {
+                        Exit::Stop(format!("__jump({});", target.read(mode)))
+                    } else {
+                        coverage.opaque += 1;
+                        Exit::Stop(opaque())
+                    },
+                )
             }
             Flow::Conditional { target } => {
                 let folded = match previous_flags.as_ref() {
@@ -249,7 +269,15 @@ pub(super) fn block(
         let statement = if !plain {
             None
         } else if let Flow::Call { target } = decoded.flow {
-            call(report, &instruction, target, mode, site)
+            call(
+                report,
+                &instruction,
+                target,
+                mode,
+                site,
+                callee,
+                &mut returned,
+            )
         } else if let Some(test) = mask_test {
             flags = Some(Flags::Mask(test));
             flags.as_ref().map(Flags::expression)
@@ -510,9 +538,27 @@ fn call(
     target: Option<u64>,
     mode: Mode,
     site: Site<'_>,
+    resolved: Option<&Call>,
+    returned: &mut Option<String>,
 ) -> Option<String> {
     if instruction.mnemonic() != Mnemonic::Call {
         return None;
+    }
+    if let Some(call) = resolved {
+        if let Some((expression, result)) = call_expression(call, mode, site) {
+            if let Some(ty) = result {
+                let register_type = if ty.is_pointer() {
+                    "uintptr_t"
+                } else {
+                    unsigned(ty.bits(mode.bitness()))
+                };
+                let value = cast(register_type, &expression);
+                *returned = Some(expression);
+                return Some(format!("rax = {value};"));
+            }
+            return Some(format!("{expression};"));
+        }
+        return Some(format!("__call({});", call.name));
     }
     let callee = match target {
         Some(address) => report
@@ -523,6 +569,33 @@ fn call(
         None => operand(instruction, 0, mode, site)?.read(mode),
     };
     Some(format!("__call({callee});"))
+}
+
+fn call_expression(call: &Call, mode: Mode, site: Site<'_>) -> Option<(String, Option<ValueType>)> {
+    let signature = call.signature.as_ref()?;
+    let mut args = Vec::with_capacity(signature.params.len());
+    for (argument, &register) in signature.params.iter().zip(site.argument_registers()) {
+        let binding = site.register(register);
+        let named = binding.filter(|variable| {
+            variable.type_name() == argument.spelling
+                || variable.value_type == argument.ty && !argument.ty.is_pointer()
+        });
+        let value = if let Some(variable) = named {
+            variable.name.clone()
+        } else if let Some(variable) =
+            binding.filter(|variable| variable.value_type.is_pointer() && argument.ty.is_pointer())
+        {
+            cast(&argument.spelling, &variable.name)
+        } else {
+            let value = Operand::Register(register, binding).read(mode);
+            cast(&argument.spelling, &value)
+        };
+        args.push(value);
+    }
+    Some((
+        format!("{}({})", call.name, args.join(", ")),
+        signature.result,
+    ))
 }
 
 fn lower_bit_operation(

@@ -1,4 +1,4 @@
-use super::{DebugFunction, DebugLocation, DebugType, DebugVariable, Storage, integer};
+use super::{DebugEntry, DebugFunction, DebugLocation, DebugType, DebugVariable, Storage, integer};
 use crate::decode::x86::Register;
 use anyhow::Result;
 use gimli::{
@@ -12,7 +12,7 @@ use std::ops::Range;
 type Data<'a> = EndianSlice<'a, gimli::LittleEndian>;
 type Reference = (usize, UnitOffset);
 
-pub(super) fn read(image: &object::File<'_>) -> Result<Option<BTreeMap<u64, DebugFunction>>> {
+pub(super) fn read(image: &object::File<'_>) -> Result<Option<BTreeMap<u64, DebugEntry>>> {
     let section = |id: gimli::SectionId| {
         let name = id.name();
         image
@@ -56,7 +56,7 @@ struct Reader<'a, 'd> {
 }
 
 impl<'a> Reader<'a, '_> {
-    fn functions(&self) -> Result<BTreeMap<u64, DebugFunction>> {
+    fn functions(&self) -> Result<BTreeMap<u64, DebugEntry>> {
         let mut functions = BTreeMap::new();
         for (index, unit) in self.units.iter().enumerate() {
             let mut entries = unit.entries();
@@ -114,9 +114,19 @@ impl<'a> Reader<'a, '_> {
                     |function: &DebugFunction| function.parameters.len() + function.locals.len();
                 if functions
                     .get(&address)
-                    .is_none_or(|other| score(other) < score(&function))
+                    .is_none_or(|other: &DebugEntry| score(&other.function) < score(&function))
                 {
-                    functions.insert(address, function);
+                    let default_calling_convention = matches!(
+                        self.attr(key, gimli::DW_AT_calling_convention, 0)?,
+                        None | Some((_, AttributeValue::CallingConvention(gimli::DW_CC_normal)))
+                    );
+                    functions.insert(
+                        address,
+                        DebugEntry {
+                            function,
+                            default_calling_convention,
+                        },
+                    );
                 }
             }
         }

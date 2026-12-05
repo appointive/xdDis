@@ -1,3 +1,4 @@
+mod calls;
 mod ir;
 mod lift;
 mod presentation;
@@ -194,7 +195,14 @@ pub fn decompile_with_debug(
     let signature = function
         .and_then(|function| function.return_type.as_ref())
         .map_or_else(
-            || format!("{} {declarator}", recovered.return_type.c_name()),
+            || {
+                let result = if recovered.return_void {
+                    "void"
+                } else {
+                    recovered.return_type.c_name()
+                };
+                format!("{result} {declarator}")
+            },
             |ty| ty.declaration(&declarator),
         );
     text.line(None, format!("{signature} {{"));
@@ -373,7 +381,12 @@ fn lift_x86(
         (X86Mode::X64, Abi::WindowsX64 | Abi::SystemV64) | (X86Mode::X86, Abi::X86Stack) => abi,
         _ => Abi::Unknown,
     };
-    let mut recovered = recover::Recovery::new(report, mode, abi, entry, &reachable);
+    let calls = if view == lift::View::Pseudocode {
+        calls::resolve(report, mode, abi, &reachable, symbols)
+    } else {
+        Default::default()
+    };
+    let mut recovered = recover::Recovery::new(report, mode, abi, entry, &reachable, calls);
     if let Some(debug) = symbols.and_then(|symbols| symbols.function(entry)) {
         recovered.apply_debug(debug, mode, entry);
     }
@@ -407,7 +420,14 @@ fn lift_x86(
     let recovered_blocks = if after_gaps.is_empty() {
         BTreeMap::new()
     } else {
-        let mut unknown = recover::Recovery::new(report, mode, Abi::Unknown, entry, &after_gaps);
+        let mut unknown = recover::Recovery::new(
+            report,
+            mode,
+            Abi::Unknown,
+            entry,
+            &after_gaps,
+            Default::default(),
+        );
         unknown.return_void = symbols
             .and_then(|symbols| symbols.function(entry))
             .and_then(|function| function.return_type.as_ref())

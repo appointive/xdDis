@@ -1,4 +1,4 @@
-use super::{DebugFunction, DebugLocation, DebugType, DebugVariable, Storage, integer};
+use super::{DebugEntry, DebugFunction, DebugLocation, DebugType, DebugVariable, Storage, integer};
 use crate::decode::x86::Register;
 use anyhow::{Result, ensure};
 use object::Architecture;
@@ -20,7 +20,7 @@ pub(super) fn read(
     architecture: Architecture,
     base: u64,
     codeview: object::CodeView<'_>,
-) -> Result<BTreeMap<u64, DebugFunction>> {
+) -> Result<BTreeMap<u64, DebugEntry>> {
     let mut pdb = pdb::PDB::open(std::fs::File::open(path)?)?;
     let info = pdb.pdb_information()?;
     let dbi = pdb.debug_information()?;
@@ -93,6 +93,7 @@ struct Signature {
     arguments: Vec<Option<DebugType>>,
     variadic: bool,
     known: bool,
+    default_calling_convention: bool,
 }
 
 #[derive(Default)]
@@ -106,7 +107,7 @@ impl Reader<'_, '_, '_, '_> {
     fn functions(
         &self,
         mut symbols: pdb::SymbolIter<'_>,
-        output: &mut BTreeMap<u64, DebugFunction>,
+        output: &mut BTreeMap<u64, DebugEntry>,
     ) -> Result<()> {
         let mut procedure: Option<Procedure> = None;
         let mut skip_inline = None;
@@ -286,7 +287,7 @@ impl Reader<'_, '_, '_, '_> {
         }
     }
 
-    fn finish(&self, mut proc: Procedure, output: &mut BTreeMap<u64, DebugFunction>) {
+    fn finish(&self, mut proc: Procedure, output: &mut BTreeMap<u64, DebugEntry>) {
         let x64 = self.architecture == Architecture::X86_64;
         let mut legacy_parameters = BTreeMap::new();
         for variable in proc.legacy {
@@ -336,9 +337,15 @@ impl Reader<'_, '_, '_, '_> {
         let score = |function: &DebugFunction| function.parameters.len() + function.locals.len();
         if output
             .get(&proc.range.start)
-            .is_none_or(|other| score(other) < score(&proc.function))
+            .is_none_or(|other| score(&other.function) < score(&proc.function))
         {
-            output.insert(proc.range.start, proc.function);
+            output.insert(
+                proc.range.start,
+                DebugEntry {
+                    function: proc.function,
+                    default_calling_convention: proc.signature.default_calling_convention,
+                },
+            );
         }
     }
 
@@ -485,15 +492,22 @@ impl Reader<'_, '_, '_, '_> {
     }
 
     fn function_type(&self, index: TypeIndex, depth: usize) -> Option<Signature> {
-        let (result, argument_list, this) = match self.types.find(index).ok()?.parse().ok()? {
-            TypeData::Procedure(proc) => (proc.return_type, proc.argument_list, None),
-            TypeData::MemberFunction(proc) => (
-                Some(proc.return_type),
-                proc.argument_list,
-                proc.this_pointer_type,
-            ),
-            _ => return None,
-        };
+        let (result, argument_list, this, convention) =
+            match self.types.find(index).ok()?.parse().ok()? {
+                TypeData::Procedure(proc) => (
+                    proc.return_type,
+                    proc.argument_list,
+                    None,
+                    proc.attributes.calling_convention(),
+                ),
+                TypeData::MemberFunction(proc) => (
+                    Some(proc.return_type),
+                    proc.argument_list,
+                    proc.this_pointer_type,
+                    proc.attributes.calling_convention(),
+                ),
+                _ => return None,
+            };
         let TypeData::ArgumentList(arguments) =
             self.types.find(argument_list).ok()?.parse().ok()?
         else {
@@ -515,6 +529,8 @@ impl Reader<'_, '_, '_, '_> {
             arguments,
             variadic,
             known: true,
+            // CodeView CV_CALL_NEAR_C covers ordinary Windows x64 scalar calls.
+            default_calling_convention: convention == 0,
         })
     }
 

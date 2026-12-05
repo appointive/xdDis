@@ -95,6 +95,7 @@ pub(super) fn read<'a>(file: &object::File<'a>) -> Result<Image<'a>> {
         symbols: symbols(file, &sections),
         exports: Vec::new(),
         imports: Vec::new(),
+        import_slots: BTreeMap::new(),
         unwind_starts: Vec::new(),
         function_starts: Vec::new(),
         warnings: Vec::new(),

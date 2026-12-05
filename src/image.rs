@@ -6,12 +6,13 @@ use object::{
     ObjectSymbol, SectionFlags, SegmentFlags, SymbolKind, elf, macho, pe,
 };
 use serde::Serialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub use crate::architecture::Mode;
 
 mod ebpf;
 mod metadata;
+mod pe_imports;
 
 const MACHO_MODES: [Mode; 3] = [Mode::X64, Mode::X86, Mode::Arm64];
 
@@ -54,7 +55,7 @@ pub struct Symbol {
     pub function: bool,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 pub struct Import {
     pub library: String,
     pub name: String,
@@ -71,6 +72,8 @@ pub struct Image<'a> {
     #[serde(skip)]
     exports: Vec<Symbol>,
     pub imports: Vec<Import>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub import_slots: BTreeMap<u64, Import>,
     pub unwind_starts: Vec<u64>,
     pub function_starts: Vec<u64>,
     pub warnings: Vec<String>,
@@ -148,6 +151,7 @@ impl<'a> Image<'a> {
             symbols: Vec::new(),
             exports: Vec::new(),
             imports: Vec::new(),
+            import_slots: BTreeMap::new(),
             unwind_starts: Vec::new(),
             function_starts: Vec::new(),
             warnings: Vec::new(),
@@ -195,6 +199,7 @@ impl<'a> Image<'a> {
             symbols: Vec::new(),
             exports: Vec::new(),
             imports: Vec::new(),
+            import_slots: BTreeMap::new(),
             unwind_starts: Vec::new(),
             function_starts: Vec::new(),
             warnings: Vec::new(),
@@ -275,17 +280,29 @@ impl<'a> Image<'a> {
         self.symbols.sort_unstable();
         self.symbols.dedup();
 
-        match file.imports() {
-            Ok(imports) => {
-                self.imports = imports
-                    .into_iter()
-                    .map(|import| Import {
-                        library: lossy_name(import.library()),
-                        name: lossy_name(import.name()),
-                    })
-                    .collect();
-                self.imports.sort_unstable();
-                self.imports.dedup();
+        let imports = match file {
+            object::File::Pe32(file) => pe_imports::read(self, file),
+            object::File::Pe64(file) => pe_imports::read(self, file),
+            _ => file
+                .imports()
+                .map(|imports| {
+                    let names = imports
+                        .into_iter()
+                        .map(|import| Import {
+                            library: lossy_name(import.library()),
+                            name: lossy_name(import.name()),
+                        })
+                        .collect();
+                    (names, BTreeMap::new())
+                })
+                .map_err(Into::into),
+        };
+        match imports {
+            Ok((mut names, slots)) => {
+                names.sort_unstable();
+                names.dedup();
+                self.imports = names;
+                self.import_slots = slots;
             }
             Err(error) => self
                 .warnings

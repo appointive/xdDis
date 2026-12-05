@@ -33,7 +33,13 @@ impl fmt::Display for DebugFormat {
 pub struct DebugSymbols {
     pub format: DebugFormat,
     pub path: PathBuf,
-    functions: BTreeMap<u64, DebugFunction>,
+    functions: BTreeMap<u64, DebugEntry>,
+}
+
+#[derive(Debug)]
+struct DebugEntry {
+    function: DebugFunction,
+    default_calling_convention: bool,
 }
 
 impl DebugSymbols {
@@ -182,19 +188,25 @@ impl DebugSymbols {
         image.add_debug_functions(
             self.functions
                 .iter()
-                .map(|(&address, function)| (address, function.name.as_str())),
+                .map(|(&address, entry)| (address, entry.function.name.as_str())),
         );
     }
 
     pub fn function(&self, address: u64) -> Option<&DebugFunction> {
-        self.functions.get(&address)
+        self.functions.get(&address).map(|entry| &entry.function)
+    }
+
+    pub(crate) fn has_default_calling_convention(&self, address: u64) -> bool {
+        self.functions
+            .get(&address)
+            .is_some_and(|entry| entry.default_calling_convention)
     }
 
     pub fn address(&self, name: &str) -> Result<Option<u64>> {
         let mut matches = self
             .functions
             .iter()
-            .filter(|(_, function)| function.name == name);
+            .filter(|(_, entry)| entry.function.name == name);
         let Some((&address, _)) = matches.next() else {
             return Ok(None);
         };
@@ -341,6 +353,69 @@ mod tests {
     };
 
     #[test]
+    fn a_fixed_debug_signature_recovers_direct_call_arguments() {
+        let bytes = [
+            0x48, 0x83, 0xec, 0x28, // sub rsp, 40
+            0xe8, 5, 0, 0, 0, // call combine
+            0x48, 0x83, 0xc4, 0x28, 0xc3, // add rsp, 40; ret
+            0x89, 0xc8, 0x01, 0xd0, 0xc3, // combine: mov eax, ecx; add eax, edx; ret
+        ];
+        let image = Image::raw(&bytes, Mode::X64, 0x1000).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let integer_type = DebugType::named("int", integer(4, true), Some(4));
+        let unsigned_type = DebugType::named("unsigned int", integer(4, false), Some(4));
+        let callee = DebugFunction {
+            name: "combine".into(),
+            return_type: Some(integer_type.clone()),
+            parameters: vec![
+                DebugVariable {
+                    name: "left".into(),
+                    value_type: Some(integer_type),
+                    locations: Vec::new(),
+                },
+                DebugVariable {
+                    name: "right".into(),
+                    value_type: Some(unsigned_type),
+                    locations: Vec::new(),
+                },
+            ],
+            locals: Vec::new(),
+            variadic: false,
+            parameters_known: true,
+        };
+        let mut debug = DebugSymbols {
+            format: DebugFormat::Pdb,
+            path: "fixture.pdb".into(),
+            functions: BTreeMap::from([(
+                0x100e,
+                DebugEntry {
+                    function: callee,
+                    default_calling_convention: true,
+                },
+            )]),
+        };
+        let render = |debug: &DebugSymbols| {
+            decompile_with_debug(&report, Mode::X64, 0x1000, Abi::WindowsX64, Some(debug)).unwrap()
+        };
+        let result = render(&debug);
+        let text = result.to_string();
+        assert!(
+            text.starts_with("int32_t entry(int32_t arg1, uint32_t arg2)"),
+            "{text}"
+        );
+        assert!(text.contains("combine(arg1, arg2)"), "{text}");
+        assert!(!text.contains("__call"), "{text}");
+
+        debug
+            .functions
+            .get_mut(&0x100e)
+            .unwrap()
+            .default_calling_convention = false;
+        let opaque = render(&debug).to_string();
+        assert!(opaque.contains("__call(combine);"), "{opaque}");
+    }
+
+    #[test]
     fn source_names_replace_abi_arguments_and_matching_stack_slots() {
         let bytes = [
             0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10, 0x89, 0x4d, 0xfc, 0x8b, 0x45, 0xfc,
@@ -371,7 +446,13 @@ mod tests {
         let debug = DebugSymbols {
             format: DebugFormat::Pdb,
             path: PathBuf::from("fixture.pdb"),
-            functions: BTreeMap::from([(0x1000, fixture)]),
+            functions: BTreeMap::from([(
+                0x1000,
+                DebugEntry {
+                    function: fixture,
+                    default_calling_convention: true,
+                },
+            )]),
         };
         let result =
             decompile_with_debug(&report, Mode::X64, 0x1000, Abi::WindowsX64, Some(&debug))
