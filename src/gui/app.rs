@@ -210,7 +210,7 @@ impl App {
     pub fn new(creation: &eframe::CreationContext<'_>, initial_file: Option<PathBuf>) -> Self {
         install(creation);
         let mut app = Self {
-            discord: Discord::start(&creation.egui_ctx),
+            discord: Discord::load(),
             recovery_store: super::settings::data_directory().map(RecoveryStore::new),
             ..Self::default()
         };

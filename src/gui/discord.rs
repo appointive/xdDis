@@ -136,7 +136,13 @@ impl Presence {
             let platform = binary.platform.map_or_else(String::new, |(format, arch)| {
                 format!(" · {format} · {arch}")
             });
-            output = output.state(activity_text(&binary.name, &platform, "Unknown file"));
+            let state = activity_text(&binary.name, &platform, "Unknown file");
+            // Discord rejects activity fields shorter than two characters.
+            output = output.state(if state.chars().nth(1).is_none() {
+                format!("File {state}")
+            } else {
+                state
+            });
         }
         output
     }
@@ -176,13 +182,11 @@ pub struct Discord {
 }
 
 impl Discord {
-    pub fn start(context: &Context) -> Self {
-        let mut discord = Self {
+    pub fn load() -> Self {
+        Self {
             preferences: Preferences::load(),
             ..Self::default()
-        };
-        discord.update(Presence::IDLE, context);
-        discord
+        }
     }
 
     pub fn open_settings(&mut self) {
@@ -307,32 +311,44 @@ fn run<Client: DiscordIpc>(
         .unwrap_or_default()
         .as_secs() as i64;
     let mut connection = None;
-    let mut last_sent = None;
+    let mut last_sent: Option<(Presence, Instant)> = None;
+    let mut reconnect_at = Instant::now();
+    let mut current = Status::Waiting;
     loop {
-        if connection.is_none() {
+        if connection.is_none() && Instant::now() >= reconnect_at {
             connection = connect();
             last_sent = None;
+            if connection.is_none() {
+                reconnect_at = Instant::now() + CONNECT_RETRY;
+                current = Status::Waiting;
+            }
         }
         // The current view may have changed while waiting for Discord's handshake.
         if let Some(latest) = updates.try_iter().last() {
             desired = latest;
         }
-        let mut current = Status::Waiting;
+        let mut deadline = reconnect_at;
         if let Some(client) = &mut connection {
-            let due = last_sent
-                .as_ref()
-                .is_none_or(|(last, time): &(Presence, Instant)| {
-                    last != &desired || time.elapsed() >= REFRESH_INTERVAL
-                });
-            current = if due {
-                publish(client, &desired, start)
-            } else {
-                Status::Active
-            };
-            if current != Status::Active {
-                connection = None;
-            } else if due {
-                last_sent = Some((desired.clone(), Instant::now()));
+            let now = Instant::now();
+            deadline = last_sent.as_ref().map_or(now, |(last, sent_at)| {
+                let delay = if last == &desired {
+                    REFRESH_INTERVAL
+                } else {
+                    UPDATE_INTERVAL
+                };
+                *sent_at + delay
+            });
+            if now >= deadline {
+                current = publish(client, &desired, start);
+                let now = Instant::now();
+                if current == Status::Active {
+                    last_sent = Some((desired.clone(), now));
+                    deadline = now + REFRESH_INTERVAL;
+                } else {
+                    connection = None;
+                    reconnect_at = now + CONNECT_RETRY;
+                    deadline = reconnect_at;
+                }
             }
         }
         {
@@ -342,26 +358,15 @@ fn run<Client: DiscordIpc>(
                 context.request_repaint();
             }
         }
-        let delay = if connection.is_some() {
-            UPDATE_INTERVAL
-        } else {
-            CONNECT_RETRY
-        };
-        let deadline = Instant::now() + delay;
-        loop {
-            match updates.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                Ok(presence) => desired = presence,
-                Err(RecvTimeoutError::Timeout) => break,
-                Err(RecvTimeoutError::Disconnected) => {
-                    if let Some(mut client) = connection {
-                        let _ = client.clear_activity();
-                        let _ = client.close();
-                    }
-                    return;
+        match updates.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(presence) => desired = presence,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Some(mut client) = connection {
+                    let _ = client.clear_activity();
+                    let _ = client.close();
                 }
-            }
-            if Instant::now() >= deadline {
-                break;
+                return;
             }
         }
     }
@@ -540,6 +545,12 @@ mod tests {
         let payload = serde_json::to_value(presence.activity(123)).unwrap();
         assert_eq!(payload["status_display_type"], 1);
         assert_eq!(payload["state"], "sample.exe · PE · x86-64");
+
+        let binary = presence.binary.as_mut().unwrap();
+        binary.name = " 界 ".into();
+        binary.platform = None;
+        let payload = serde_json::to_value(presence.activity(123)).unwrap();
+        assert_eq!(payload["state"], "File 界");
     }
 
     #[test]
