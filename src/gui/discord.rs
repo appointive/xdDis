@@ -4,6 +4,7 @@ use discord_rich_presence::{DiscordIpc, DiscordIpcClient, activity};
 use eframe::egui::{self, Context, Id, Modal, TextEdit};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     sync::{
         Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
@@ -15,9 +16,11 @@ const OFFICIAL_APPLICATION_ID: &str = "1578471680974528622";
 const LOGO_ASSET: &str = "xddis";
 const GITHUB_URL: &str = "https://github.com/appointive/xdDis";
 const CONNECT_RETRY: Duration = Duration::from_secs(1);
-const FIRST_BINARY_INTERVAL: Duration = Duration::from_millis(750);
+const NAVIGATION_INTERVAL: Duration = Duration::from_millis(750);
 const UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const UPDATE_WINDOW: Duration = Duration::from_secs(20);
+const MAX_UPDATES_PER_WINDOW: usize = 5;
 const MAX_ACTIVITY_TEXT: usize = 128;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +105,13 @@ impl Presence {
         binary: None,
         function: None,
     };
+
+    fn same_selection(&self, other: &Self) -> bool {
+        // Loading can add platform metadata without changing the open file.
+        self.binary.as_ref().map(|binary| &binary.name)
+            == other.binary.as_ref().map(|binary| &binary.name)
+            && self.function == other.function
+    }
 
     fn activity(&self, start: i64) -> activity::Activity<'static> {
         use activity::StatusDisplayType;
@@ -337,6 +347,7 @@ fn run<Client: DiscordIpc>(
         .as_secs() as i64;
     let mut connection = None;
     let mut last_sent: Option<(Presence, Instant)> = None;
+    let mut attempts = VecDeque::with_capacity(MAX_UPDATES_PER_WINDOW);
     let mut reconnect_at = Instant::now();
     let mut current = Status::Waiting;
     loop {
@@ -355,17 +366,15 @@ fn run<Client: DiscordIpc>(
         let mut deadline = reconnect_at;
         if let Some(client) = &mut connection {
             let now = Instant::now();
-            deadline = last_sent.as_ref().map_or(now, |(last, sent_at)| {
-                let delay = if last == &desired {
-                    REFRESH_INTERVAL
-                } else if last == &Presence::IDLE && desired.binary.is_some() {
-                    FIRST_BINARY_INTERVAL
-                } else {
-                    UPDATE_INTERVAL
-                };
-                *sent_at + delay
-            });
+            while attempts
+                .front()
+                .is_some_and(|sent_at| now >= *sent_at + UPDATE_WINDOW)
+            {
+                attempts.pop_front();
+            }
+            deadline = activity_deadline(last_sent.as_ref(), &desired, &attempts, now);
             if now >= deadline {
+                attempts.push_back(now);
                 current = publish(client, &desired, start);
                 let now = Instant::now();
                 if current == Status::Active {
@@ -399,6 +408,29 @@ fn run<Client: DiscordIpc>(
     }
 }
 
+fn activity_deadline(
+    last_sent: Option<&(Presence, Instant)>,
+    desired: &Presence,
+    attempts: &VecDeque<Instant>,
+    now: Instant,
+) -> Instant {
+    let next_update = last_sent.map_or(now, |(last, sent_at)| {
+        let delay = if last == desired {
+            REFRESH_INTERVAL
+        } else if last.same_selection(desired) {
+            UPDATE_INTERVAL
+        } else {
+            NAVIGATION_INTERVAL
+        };
+        *sent_at + delay
+    });
+    if attempts.len() == MAX_UPDATES_PER_WINDOW {
+        next_update.max(attempts[0] + UPDATE_WINDOW)
+    } else {
+        next_update
+    }
+}
+
 fn publish(client: &mut impl DiscordIpc, presence: &Presence, start: i64) -> Status {
     if client.set_activity(presence.activity(start)).is_err() {
         return Status::Waiting;
@@ -427,7 +459,6 @@ mod tests {
     use super::*;
     use discord_rich_presence::error::Error;
     use serde_json::{Value, json};
-    use std::collections::VecDeque;
 
     #[derive(Default)]
     struct MockIpc {
@@ -515,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn publishes_the_first_binary_promptly_and_keeps_the_latest_selection() {
+    fn publishes_new_binaries_promptly_and_keeps_the_latest_selection() {
         let (updates, receiver) = mpsc::channel();
         let (observed, activities) = mpsc::channel();
         updates.send(Presence::IDLE).unwrap();
@@ -523,7 +554,7 @@ mod tests {
             run(
                 || {
                     Some(MockIpc {
-                        replies: (0..3)
+                        replies: (0..4)
                             .map(|_| (1, json!({"cmd": "SET_ACTIVITY"})))
                             .collect(),
                         observed: Some(observed.clone()),
@@ -563,17 +594,36 @@ mod tests {
             address: 0x401020,
             name: "dispatch_event".into(),
         });
-        updates.send(presence).unwrap();
+        updates.send(presence.clone()).unwrap();
 
-        let selected = activities
-            .recv_timeout(UPDATE_INTERVAL + Duration::from_secs(3))
-            .unwrap();
+        let selected = activities.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(
             selected["args"]["activity"]["details"],
             "dispatch_event · 0x401020 · sample.exe"
         );
+
+        presence.details = "Analyzing a binary";
+        presence.binary.as_mut().unwrap().name = "second.elf".into();
+        presence.function = None;
+        updates.send(presence).unwrap();
+        let reopened = activities.recv_timeout(Duration::from_secs(3)).unwrap();
+        let activity = &reopened["args"]["activity"];
+        assert_eq!(activity["details"], "Analyzing a binary");
+        assert_eq!(activity["state"], "second.elf");
+        assert_eq!(activity["status_display_type"], 1);
         drop(updates);
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn navigation_updates_respect_the_rolling_send_limit_after_reconnect() {
+        let start = Instant::now();
+        let attempts: VecDeque<_> = (0..MAX_UPDATES_PER_WINDOW)
+            .map(|index| start + Duration::from_secs(index as u64))
+            .collect();
+        let now = start + Duration::from_secs(5);
+        let deadline = activity_deadline(None, &Presence::IDLE, &attempts, now);
+        assert_eq!(deadline, start + UPDATE_WINDOW);
     }
 
     #[test]
