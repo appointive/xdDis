@@ -315,6 +315,81 @@ fn aarch64_counted_loops_keep_pointer_aliases_live_on_exit() {
 }
 
 #[test]
+fn aarch64_multiblock_counted_loop_merges_only_agreeing_cursor_phases() {
+    let words = [
+        0xb400_0242, // cbz x2, ret
+        0xaa02_03e8, // mov x8, x2
+        0xaa00_03e9, // mov x9, x0
+        0xaa01_03ea, // mov x10, x1
+        0xaa03_03eb, // mov x11, x3
+        0x3840_856c, // ldrb w12, [x11], #8
+        0x3cc1_0540, // ldr q0, [x10], #16
+        0x3400_00cc, // cbz w12, second arm
+        0xaa09_03ed, // mov x13, x9
+        0x4f07_e7e1, // movi v1.16b, #255
+        0x6e21_1c00, // eor v0.16b, v0.16b, v1.16b
+        0x9100_4129, // add x9, x9, #16
+        0x1400_0003, // b latch
+        0xaa09_03ed, // mov x13, x9
+        0x9100_4129, // add x9, x9, #16
+        0x3d80_01a0, // str q0, [x13]
+        0xf100_2108, // subs x8, x8, #8
+        0x54ff_fe81, // b.ne loop
+        0xd65f_03c0, // ret
+    ];
+    let rendered = arm64_c(&words);
+    let code = rendered.to_string();
+    assert!(
+        code.contains("for (uint64_t i = 0, end = arg_2; i != end; i += 8)"),
+        "{code}"
+    );
+    assert!(
+        code.contains("if (w12 != 0)") && code.contains("__neon_eor_b8x16(v0, v1)"),
+        "{code}"
+    );
+    assert!(
+        code.contains("__neon_store128(x9 + i * 2, v0);") && !code.contains("x13 ="),
+        "{code}"
+    );
+    assert_eq!(rendered.source_aliases[&(BASE + 52)], BASE + 20);
+    let ir = arm64_ir(&words);
+    assert!(ir.blocks.iter().any(|block| block.address == BASE + 52));
+
+    for (position, variant) in [(13, 0x9100_412d), (14, 0x9100_8129)] {
+        let mut words = words;
+        words[position] = variant;
+        let code = arm64_c(&words).to_string();
+        assert!(code.contains("__neon_load128(x10 + i * 2)"), "{code}");
+        assert!(
+            code.contains("__neon_store128(x13, v0);") && code.contains("x13 = x9;"),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn aarch64_multiblock_counted_loops_preserve_earlier_exits() {
+    let words = [
+        0xb400_0122, // cbz x2, ret
+        0xaa02_03e8, // mov x8, x2
+        0xaa00_03e9, // mov x9, x0
+        0xaa01_03ea, // mov x10, x1
+        0x3840_154c, // ldrb w12, [x10], #1
+        0x3400_008c, // cbz w12, ret
+        0x3800_152c, // strb w12, [x9], #1
+        0xf100_0508, // subs x8, x8, #1
+        0x54ff_ff81, // b.ne ldrb
+        0xd65f_03c0, // ret
+    ];
+    let code = arm64_c(&words).to_string();
+    assert!(
+        code.contains("if (w12 == 0) break;") && code.contains("__write8(x9,"),
+        "{code}"
+    );
+    assert!(!code.contains("end = arg_2"), "{code}");
+}
+
+#[test]
 fn aarch64_decodes_and_lifts_half_precision_scalars() {
     use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
 

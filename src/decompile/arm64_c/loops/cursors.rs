@@ -1,12 +1,13 @@
 use super::{
-    Arm64Effect, Arm64Operand, Block, Counter, IrBlock, IrOperation, Printer, Register, assignment,
-    bare_register, displacement, memory, register_index, register_mask, uses, word_offsets, writes,
+    Arm64Effect, Arm64Operand, Block, Exit, IrBlock, IrOperation, Printer, Register, assignment,
+    bare_register, displacement, iteration::Iteration, memory, register_index, register_mask,
+    targets, uses, word_offsets, writes,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 pub(super) struct Cursor {
-    pub(super) lines: BTreeMap<usize, Option<String>>,
+    pub(super) lines: BTreeMap<(u64, usize), Option<String>>,
     pub(super) updates: Vec<u64>,
     pub(super) capture: Option<(u64, String)>,
 }
@@ -28,26 +29,23 @@ struct OffsetCapture {
 impl Printer<'_> {
     pub(super) fn loop_cursors(
         &self,
-        ir: &IrBlock,
-        preheader: &IrBlock,
-        code: &Block,
-        before: &Block,
-        counter: &Counter,
-        live_at_header: u128,
+        iteration: &Iteration<'_>,
+        blocks: &BTreeMap<u64, Block>,
+        live_in: &BTreeMap<u64, u128>,
         live_after: u128,
         index: &str,
         span: &str,
         omitted: &mut BTreeSet<u64>,
     ) -> Vec<Cursor> {
-        if counter.width != 64 {
+        if iteration.counter.width != 64 {
             return Vec::new();
         }
-        let bases: BTreeSet<_> = ir
-            .operations
-            .iter()
+        let operations = iteration.order.iter().flat_map(|block| &block.operations);
+        let bases: BTreeSet<_> = operations
+            .clone()
             .filter_map(memory)
             .filter_map(|mem| general_index(mem.base))
-            .chain(ir.operations.iter().filter_map(|op| {
+            .chain(operations.filter_map(|op| {
                 let update = AffineCopy::from_operation(op)?;
                 (update.destination == update.source).then_some(update.source)
             }))
@@ -58,21 +56,28 @@ impl Printer<'_> {
             .filter_map(|base| {
                 let reg = Register::General { index: base as u8 };
                 let name = self.register_name(base);
-                if live_after & register_mask(reg) != 0 || reg == counter.register {
+                if live_after & register_mask(reg) != 0 || reg == iteration.counter.register {
                     return None;
                 }
                 let pointer = (!uses(span, &name))
-                    .then(|| self.typed_cursor(preheader, before, reg, &name))
+                    .then(|| {
+                        self.typed_cursor(
+                            iteration.preheader,
+                            &blocks[&iteration.preheader.address],
+                            reg,
+                            &name,
+                        )
+                    })
                     .flatten();
                 let mut cursor = Cursor::build(
-                    ir,
-                    code,
+                    iteration,
+                    blocks,
                     base,
                     &names,
-                    counter.step,
                     index,
                     pointer.as_ref(),
-                    live_at_header | live_after,
+                    live_in,
+                    live_in.get(&iteration.header).copied().unwrap_or(u128::MAX) | live_after,
                 )?;
                 if let Some(pointer) = pointer {
                     omitted.extend(pointer.omitted);
@@ -317,6 +322,7 @@ impl AffineCopy {
 }
 
 struct Access {
+    block: u64,
     row: usize,
     argument: Range<usize>,
     offset: i64,
@@ -324,129 +330,164 @@ struct Access {
 
 impl Cursor {
     fn build(
-        ir: &IrBlock,
-        block: &Block,
+        iteration: &Iteration<'_>,
+        blocks: &BTreeMap<u64, Block>,
         root: usize,
         names: &[String; 31],
-        step: u64,
         index: &str,
         pointer: Option<&Pointer<'_>>,
+        live_in: &BTreeMap<u64, u128>,
         live_on_boundary: u128,
     ) -> Option<Self> {
         let mut phases = [None; 31];
         phases[root] = Some(0i64);
+        let mut incoming = BTreeMap::from([(iteration.header, phases)]);
         let mut lines = BTreeMap::new();
         let mut updates = Vec::new();
         let mut accesses = Vec::new();
-        let mut start = 0;
-        for op in &ir.operations {
-            let end = start
-                + block.body[start..].partition_point(|line| line.address <= Some(op.address));
-            let rows = start..end;
-            start = end;
-            let copy = AffineCopy::from_operation(op).filter(|copy| phases[copy.source].is_some());
-            let transfer = memory(op).and_then(|memory| {
-                let base = general_index(memory.base)?;
-                Some((memory, base, phases[base]?))
-            });
-            let update = if let Some(copy) = copy {
-                if copy.destination != root && live_on_boundary & (1 << copy.destination) != 0 {
-                    return None;
-                }
-                let phase = phases[copy.source]?.checked_add(copy.offset)?;
-                Some((copy.destination, phase, copy.assignment(names)))
-            } else if let Some((memory, base, phase)) = transfer {
-                if memory.indexed
-                    || memory.register_post_index
-                    || matches!(op.arm64_effect, Some(Arm64Effect::Load { destination, second, .. })
+        let mut last_delta = None;
+        for ir in &iteration.order {
+            let block = &blocks[&ir.address];
+            let mut phases = incoming.remove(&ir.address)?;
+            let mut start = 0;
+            for op in &ir.operations {
+                let end = start
+                    + block.body[start..].partition_point(|line| line.address <= Some(op.address));
+                let rows = start..end;
+                start = end;
+                let copy =
+                    AffineCopy::from_operation(op).filter(|copy| phases[copy.source].is_some());
+                let transfer = memory(op).and_then(|memory| {
+                    let base = general_index(memory.base)?;
+                    Some((memory, base, phases[base]?))
+                });
+                let update = if let Some(copy) = copy {
+                    if copy.destination != root && live_on_boundary & (1 << copy.destination) != 0 {
+                        return None;
+                    }
+                    let phase = phases[copy.source]?.checked_add(copy.offset)?;
+                    Some((copy.destination, phase, copy.assignment(names)))
+                } else if let Some((memory, base, phase)) = transfer {
+                    if memory.indexed
+                        || memory.register_post_index
+                        || matches!(op.arm64_effect, Some(Arm64Effect::Load { destination, second, .. })
                         if destination == memory.base || second == Some(memory.base))
-                {
-                    return None;
-                }
-                if let Some(delta) = memory.writeback {
-                    let name = &names[base];
-                    Some((
-                        base,
-                        phase.checked_add(delta)?,
-                        format!("{name} = {};", displacement(name.clone(), delta)),
-                    ))
+                    {
+                        return None;
+                    }
+                    if let Some(delta) = memory.writeback {
+                        let name = &names[base];
+                        Some((
+                            base,
+                            phase.checked_add(delta)?,
+                            format!("{name} = {};", displacement(name.clone(), delta)),
+                        ))
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
-            let mut found_update = false;
-            for row in rows {
-                let line = &block.body[row];
-                if line.address != Some(op.address) {
-                    return None;
-                }
-                if update
-                    .as_ref()
-                    .is_some_and(|(_, _, expected)| line.text == *expected)
-                {
-                    if std::mem::replace(&mut found_update, true) {
+                };
+                let mut found_update = false;
+                for row in rows {
+                    let line = &block.body[row];
+                    if line.address != Some(op.address) {
                         return None;
                     }
-                    lines.insert(row, None);
-                    updates.push(op.address);
-                    continue;
+                    if update
+                        .as_ref()
+                        .is_some_and(|(_, _, expected)| line.text == *expected)
+                    {
+                        if std::mem::replace(&mut found_update, true) {
+                            return None;
+                        }
+                        lines.insert((ir.address, row), None);
+                        updates.push(op.address);
+                        continue;
+                    }
+                    let rhs_start = line.text.find(" = ").map_or(0, |position| position + 3);
+                    let mut references = phases
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, phase)| phase.is_some())
+                        .flat_map(|(reg, _)| {
+                            word_offsets(&line.text[rhs_start..], &names[reg])
+                                .map(move |start| (reg, rhs_start + start))
+                        });
+                    if let Some((reg, location)) = references.next() {
+                        let (memory, base, phase) = transfer?;
+                        if base != reg || references.next().is_some() {
+                            return None;
+                        }
+                        accesses.push(Access::identify(
+                            ir.address,
+                            row,
+                            &line.text,
+                            location,
+                            &names[reg],
+                            phase,
+                            memory.offset,
+                        )?);
+                    }
                 }
-                let rhs_start = line.text.find(" = ").map_or(0, |position| position + 3);
-                let mut references = phases
-                    .iter()
+                // Kill an older alias when the register is reused, then apply the
+                // assignment using the source phase captured before this instruction.
+                for (reg, phase) in phases
+                    .iter_mut()
                     .enumerate()
                     .filter(|(_, phase)| phase.is_some())
-                    .flat_map(|(reg, _)| {
-                        word_offsets(&line.text[rhs_start..], &names[reg])
-                            .map(move |start| (reg, rhs_start + start))
-                    });
-                if let Some((reg, location)) = references.next() {
-                    let (memory, base, phase) = transfer?;
-                    if base != reg || references.next().is_some() {
+                {
+                    if writes(op, Register::General { index: reg as u8 }) {
+                        *phase = None;
+                    }
+                }
+                if let Some((destination, phase, _)) = update {
+                    if !found_update {
                         return None;
                     }
-                    accesses.push(Access::identify(
-                        row,
-                        &line.text,
-                        location,
-                        &names[reg],
-                        phase,
-                        memory.offset,
-                    )?);
+                    phases[destination] = Some(phase);
                 }
+                phases[root]?;
             }
-            // Kill an older alias when the register is reused, then apply the
-            // assignment using the source phase captured before this instruction.
-            for (reg, phase) in phases
-                .iter_mut()
-                .enumerate()
-                .filter(|(_, phase)| phase.is_some())
+            if start != block.body.len() {
+                return None;
+            }
+            if ir.address == iteration.latch.address {
+                last_delta = phases[root];
+                continue;
+            }
+            if let Exit::Branch { condition, .. } = &block.exit
+                && phases
+                    .iter()
+                    .enumerate()
+                    .any(|(reg, phase)| phase.is_some() && uses(condition, &names[reg]))
             {
-                if writes(op, Register::General { index: reg as u8 }) {
-                    *phase = None;
+                return None;
+            }
+            for target in targets(&ir.terminator.exit) {
+                let saved = incoming.entry(target).or_insert(phases);
+                let live = live_in.get(&target).copied().unwrap_or(u128::MAX);
+                for (reg, (existing, next)) in saved.iter_mut().zip(phases).enumerate() {
+                    if *existing != next {
+                        if reg == root || live & (1 << reg) != 0 {
+                            return None;
+                        }
+                        *existing = None;
+                    }
                 }
             }
-            if let Some((destination, phase, _)) = update {
-                if !found_update {
-                    return None;
-                }
-                phases[destination] = Some(phase);
-            }
-            phases[root]?;
         }
-        let delta = phases[root]?;
-        let step = i64::try_from(step).ok()?;
-        if start != block.body.len() || accesses.is_empty() || delta <= 0 || delta % step != 0 {
+        let delta = last_delta?;
+        let step = i64::try_from(iteration.counter.step).ok()?;
+        if accesses.is_empty() || delta <= 0 || delta % step != 0 {
             return None;
         }
         for access in accesses {
             let address =
                 render_address(&names[root], index, delta / step, access.offset, pointer)?;
-            let mut text = block.body[access.row].text.clone();
+            let mut text = blocks[&access.block].body[access.row].text.clone();
             text.replace_range(access.argument, &address);
-            lines.insert(access.row, Some(text));
+            lines.insert((access.block, access.row), Some(text));
         }
         Some(Self {
             lines,
@@ -458,6 +499,7 @@ impl Cursor {
 
 impl Access {
     fn identify(
+        block: u64,
         row: usize,
         text: &str,
         start: usize,
@@ -478,6 +520,7 @@ impl Access {
             _ => return None,
         };
         (offset >= base_offset).then_some(Self {
+            block,
             row,
             argument: start..end,
             offset: offset.checked_add(phase)?,

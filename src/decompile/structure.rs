@@ -3,7 +3,7 @@ mod induction;
 mod loops;
 mod unroll;
 
-use super::{Block, Exit, Writer, X86Mode, recover::Recovery};
+use super::{Block, Exit, Line, Writer, X86Mode, recover::Recovery};
 use crate::analysis::Analysis;
 use crate::decode::x86::SimdLane;
 use flow::FlowGraph;
@@ -33,19 +33,46 @@ pub(super) fn render(
             ))
         })
         .collect();
-    render_graph(text, &graph, entry, &loops, &unrolled)
+    render_graph(text, &graph, entry, None, &loops, &unrolled)
 }
 
 pub(super) fn render_native(text: &mut Writer, blocks: &BTreeMap<u64, Block>, entry: u64) -> bool {
     let graph = FlowGraph::new(blocks, entry, &text.resume_points);
     let loops = loops::discover(&graph, entry);
-    render_graph(text, &graph, entry, &loops, &BTreeMap::new()).is_some()
+    render_graph(text, &graph, entry, None, &loops, &BTreeMap::new()).is_some()
+}
+
+/// Render one acyclic pass through a native loop. The caller has cut the latch's
+/// edges and will render the condition and control transfer around the body.
+pub(super) fn render_iteration(
+    blocks: &BTreeMap<u64, Block>,
+    entry: u64,
+    latch: u64,
+) -> Option<Vec<Line>> {
+    let mut text = Writer {
+        lines: Vec::new(),
+        resume_points: BTreeSet::new(),
+    };
+    let graph = FlowGraph::new(blocks, entry, &text.resume_points);
+    if entry != latch {
+        render_graph(
+            &mut text,
+            &graph,
+            entry,
+            Some(latch),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        )?;
+    }
+    text.body(&blocks[&latch], 1);
+    Some(text.lines)
 }
 
 fn render_graph(
     text: &mut Writer,
     graph: &FlowGraph<'_>,
     entry: u64,
+    stop: Option<u64>,
     loops: &BTreeMap<u64, NaturalLoop>,
     unrolled: &BTreeMap<u64, UnrolledLoop>,
 ) -> Option<Vec<Index>> {
@@ -82,8 +109,9 @@ fn render_graph(
         symbols,
         line_limit: text_line_limit(graph.blocks),
     };
-    (renderer.region(entry, None, 1, None, None) && renderer.used.len() == graph.len())
-        .then_some(renderer.indices)
+    (renderer.region(entry, stop, 1, None, None)
+        && renderer.used.len() + usize::from(stop.is_some()) == graph.len())
+    .then_some(renderer.indices)
 }
 
 struct Renderer<'a> {

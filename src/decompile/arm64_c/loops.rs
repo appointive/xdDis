@@ -1,4 +1,5 @@
 mod cursors;
+mod iteration;
 
 use super::{
     Arm64Address, Arm64Effect, Arm64Operand, Block, Exit, IrBlock, IrExit, IrFunction, Line,
@@ -6,17 +7,11 @@ use super::{
     word_offsets,
 };
 use crate::decompile::{Arm64FloatEffect, Arm64Predicate, Arm64VectorEffect};
+use iteration::Iteration;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn backedge(block: &IrBlock) -> Option<(u64, bool)> {
-    let IrExit::Branch { taken, other, .. } = block.terminator.exit else {
-        return None;
-    };
-    match (taken == block.address, other == block.address) {
-        (true, false) => Some((other, true)),
-        (false, true) => Some((taken, false)),
-        _ => None,
-    }
+pub(super) fn may_have_loops(block: &IrBlock) -> bool {
+    targets(&block.terminator.exit).any(|target| target <= block.address)
 }
 
 struct Counter {
@@ -222,69 +217,58 @@ impl Printer<'_> {
         ir: &IrFunction,
         blocks: &mut BTreeMap<u64, Block>,
         live_in: &BTreeMap<u64, u128>,
-    ) {
+    ) -> BTreeMap<u64, u64> {
+        let mut collapsed = BTreeMap::new();
         if live_in.is_empty() {
-            return;
+            return collapsed;
         }
-        let mut incoming = BTreeMap::<u64, Vec<&IrBlock>>::new();
-        for block in &ir.blocks {
-            for target in targets(&block.terminator.exit).collect::<BTreeSet<_>>() {
-                if target != block.address {
-                    incoming.entry(target).or_default().push(block);
-                }
-            }
-        }
+        let incoming = iteration::predecessors(&ir.blocks);
         let mut names = Names::new(self, blocks);
-        for loop_ir in &ir.blocks {
-            if loop_ir.address == ir.entry {
-                continue;
-            }
-            let Some((follow, repeats_on_taken)) = backedge(loop_ir) else {
-                continue;
-            };
-            let Some(counter) = Counter::discover(loop_ir, repeats_on_taken) else {
-                continue;
-            };
-            let Some([preheader]) = incoming.get(&loop_ir.address).map(Vec::as_slice) else {
-                continue;
-            };
-            let live_after = live_in.get(&follow).copied().unwrap_or(u128::MAX);
-            if live_after
-                & (register_mask(counter.register) | if counter.flags { FLAGS } else { 0 })
-                != 0
-                || !matches!(preheader.terminator.exit, IrExit::Jump { target } if target == loop_ir.address)
-                || preheader.terminator.arm64_call.is_some()
-                || loop_ir.operations.iter().any(|op| {
-                    !known(op) || op.address != counter.address && writes(op, counter.register)
+        for iteration in iteration::discover(&ir.blocks, ir.entry, &incoming) {
+            let preheader = iteration.preheader;
+            let counter = &iteration.counter;
+            let header = iteration.header;
+            let latch_address = iteration.latch.address;
+            let live_after = live_in.get(&iteration.follow).copied().unwrap_or(u128::MAX);
+            if live_after & register_mask(counter.register) != 0
+                || (counter.flags
+                    && (live_after | live_in.get(&header).copied().unwrap_or(u128::MAX)) & FLAGS
+                        != 0)
+                || !blocks.contains_key(&preheader.address)
+                || iteration.order.iter().any(|block| {
+                    collapsed.contains_key(&block.address) || !blocks.contains_key(&block.address)
                 })
+                || iteration
+                    .order
+                    .iter()
+                    .flat_map(|block| &block.operations)
+                    .any(|op| {
+                        !known(op) || op.address != counter.address && writes(op, counter.register)
+                    })
             {
                 continue;
             }
             let count_name = self.register_name(register_index(counter.register).unwrap());
             let before = &blocks[&preheader.address];
-            let block = &blocks[&loop_ir.address];
-            if assignment(block, counter.address, &count_name).is_none()
-                || block.body.iter().any(|line| {
-                    line.address != Some(counter.address) && uses(&line.text, &count_name)
+            let latch = &blocks[&latch_address];
+            if assignment(latch, counter.address, &count_name).is_none()
+                || iteration.order.iter().any(|block| {
+                    let code = &blocks[&block.address];
+                    (block.address != latch_address && matches!(&code.exit, Exit::Branch { condition, .. } if uses(condition, &count_name)))
+                        || code.body.iter().any(|line| line.address != Some(counter.address) && uses(&line.text, &count_name))
                 })
-                || (counter.flags
-                    && block.body.iter().any(|line| {
-                        uses(&line.text, "nzcv")
-                            && !(line.address == Some(counter.address)
-                                || line.text.starts_with("nzcv = "))
-                    }))
             {
                 continue;
             }
-            // A flag read on an assignment RHS (for example csel after subs) also
-            // prevents moving the counter update to the loop header.
+            // The latch update must be the last use of the old counter and
+            // its flags may not be observed again before the next iteration.
             if counter.flags
-                && block.body.iter().any(|line| {
-                    line.address != Some(counter.address)
-                        && line
-                            .text
-                            .split_once(" = ")
-                            .is_some_and(|(_, rhs)| uses(rhs, "nzcv"))
+                && latch.body.iter().any(|line| {
+                    line.address > Some(counter.address)
+                        && uses(
+                            line.text.strip_prefix("nzcv = ").unwrap_or(&line.text),
+                            "nzcv",
+                        )
                 })
             {
                 continue;
@@ -293,19 +277,16 @@ impl Printer<'_> {
             let index = names.fresh("i");
             let end = names.fresh("end");
             let mut omit_before = BTreeSet::new();
-            let span = self.loop_span(preheader, before, &counter, &count_name, &mut omit_before);
+            let span = self.loop_span(preheader, before, counter, &count_name, &mut omit_before);
             let pred = match incoming.get(&preheader.address).map(Vec::as_slice) {
                 Some([block]) if preheader.address != ir.entry => Some(*block),
                 _ => None,
             };
-            let has_nonzero_span = nonzero_count(preheader, pred, &counter);
+            let has_nonzero_span = nonzero_count(preheader, pred, counter);
             let cursors = self.loop_cursors(
-                loop_ir,
-                preheader,
-                block,
-                before,
-                &counter,
-                live_in.get(&loop_ir.address).copied().unwrap_or(u128::MAX),
+                &iteration,
+                blocks,
+                live_in,
                 live_after,
                 &index,
                 &span,
@@ -321,44 +302,34 @@ impl Printer<'_> {
             let mut body = Vec::new();
             push(
                 &mut body,
-                loop_ir.address,
+                header,
                 format!(
                     "for ({ty} {index} = 0, {end} = {limit}; {condition}; {index} += {step}) {{"
                 ),
             );
-            for (row, line) in block.body.iter().enumerate() {
-                if line.address == Some(counter.address) {
-                    continue;
-                }
-                let rewritten = cursors.iter().find_map(|cursor| cursor.lines.get(&row));
-                if let Some(text) =
-                    rewritten.map_or(Some(line.text.as_str()), |text| text.as_deref())
-                {
-                    body.push(Line {
-                        address: line.address,
-                        text: format!("    {text}"),
-                        decode_gap: None,
-                    });
-                }
-            }
+            let Some(iteration_body) = render_iteration(&iteration, blocks, &cursors) else {
+                continue;
+            };
+            body.extend(iteration_body);
+            let origin = latch.exit_address;
             if !has_nonzero_span {
                 push(
                     &mut body,
-                    block.exit_address,
+                    origin,
                     format!("    if ({index} == {end}) break;"),
                 );
             }
-            push(&mut body, block.exit_address, "}".into());
-            self.aliases.insert(counter.address, loop_ir.address);
+            push(&mut body, origin, "}".into());
+            self.aliases.insert(counter.address, header);
             for cursor in &cursors {
                 for &address in &cursor.updates {
                     if !body.iter().any(|line| line.address == Some(address)) {
-                        self.aliases.insert(address, loop_ir.address);
+                        self.aliases.insert(address, header);
                     }
                 }
             }
             for &address in &omit_before {
-                self.aliases.insert(address, loop_ir.address);
+                self.aliases.insert(address, header);
             }
             let mut captures: BTreeMap<_, _> = cursors
                 .into_iter()
@@ -377,10 +348,22 @@ impl Printer<'_> {
                     }
                     !omit_before.contains(&address)
                 });
-            let block = blocks.get_mut(&loop_ir.address).unwrap();
-            block.body = body;
-            block.exit = Exit::Goto(follow);
+            for block in &iteration.order {
+                if block.address != header {
+                    blocks.remove(&block.address);
+                }
+                collapsed.insert(block.address, header);
+            }
+            blocks.insert(
+                header,
+                Block {
+                    body,
+                    exit: Exit::Goto(iteration.follow),
+                    exit_address: origin,
+                },
+            );
         }
+        collapsed
     }
 
     fn loop_span(
@@ -465,6 +448,66 @@ impl Printer<'_> {
             format!("0 - ({expression})")
         }
     }
+}
+
+fn render_iteration(
+    iteration: &Iteration<'_>,
+    blocks: &BTreeMap<u64, Block>,
+    cursors: &[cursors::Cursor],
+) -> Option<Vec<Line>> {
+    let region = iteration
+        .order
+        .iter()
+        .map(|ir| {
+            let code = &blocks[&ir.address];
+            let exit = if ir.address == iteration.latch.address {
+                Exit::Return(String::new())
+            } else {
+                match &code.exit {
+                    Exit::Branch {
+                        condition,
+                        taken,
+                        other,
+                    } => Exit::Branch {
+                        condition: condition.clone(),
+                        taken: *taken,
+                        other: *other,
+                    },
+                    Exit::Goto(target) => Exit::Goto(*target),
+                    _ => return None,
+                }
+            };
+            let body = code
+                .body
+                .iter()
+                .enumerate()
+                .filter_map(|(row, line)| {
+                    if line.address == Some(iteration.counter.address) {
+                        return None;
+                    }
+                    let rewritten = cursors
+                        .iter()
+                        .find_map(|cursor| cursor.lines.get(&(ir.address, row)));
+                    let text =
+                        rewritten.map_or(Some(line.text.as_str()), |text| text.as_deref())?;
+                    Some(Line {
+                        address: line.address,
+                        text: text.to_owned(),
+                        decode_gap: None,
+                    })
+                })
+                .collect();
+            Some((
+                ir.address,
+                Block {
+                    body,
+                    exit,
+                    exit_address: code.exit_address,
+                },
+            ))
+        })
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    super::super::structure::render_iteration(&region, iteration.header, iteration.latch.address)
 }
 
 fn nonzero_count(preheader: &IrBlock, guard: Option<&IrBlock>, counter: &Counter) -> bool {

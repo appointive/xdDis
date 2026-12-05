@@ -95,11 +95,7 @@ pub(super) fn decompile(
         destination.insert(block.address, printer.block(block, ir.blocks.len() == 1));
     }
     let disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
-    let track_loops = recovered.is_empty()
-        && ir
-            .blocks
-            .iter()
-            .any(|block| loops::backedge(block).is_some());
+    let track_loops = recovered.is_empty() && ir.blocks.iter().any(loops::may_have_loops);
     let (incoming_reads, live_in) =
         printer.prune_machine_reads(&mut blocks, &disposable, entry, track_loops);
     printer.prune_machine_reads(&mut recovered, &disposable, entry, false);
@@ -116,8 +112,8 @@ pub(super) fn decompile(
             printer.fold_vector_return(&mut block.body, value, straight_line);
         }
     }
-    printer.render_counted_loops(&ir, &mut blocks, &live_in);
-    printer.link_addresses(&ir, &blocks, &recovered);
+    let collapsed = printer.render_counted_loops(&ir, &mut blocks, &live_in);
+    printer.link_addresses(&ir, &blocks, &recovered, &collapsed);
     let name = identifier(&ir.name, entry);
     let mut arguments: Vec<_> = printer
         .parameters
@@ -798,8 +794,39 @@ impl<'a> Printer<'a> {
         ir: &IrFunction,
         blocks: &BTreeMap<u64, Block>,
         recovered: &BTreeMap<u64, Block>,
+        collapsed: &BTreeMap<u64, u64>,
     ) {
+        let loop_origins: BTreeMap<_, BTreeSet<_>> = collapsed
+            .iter()
+            .filter(|&(&source, &header)| source == header)
+            .map(|(_, &header)| {
+                (
+                    header,
+                    blocks[&header]
+                        .body
+                        .iter()
+                        .filter_map(|line| line.address)
+                        .collect(),
+                )
+            })
+            .collect();
         for source in &ir.blocks {
+            if let Some(&header) = collapsed.get(&source.address) {
+                // Structured arms may be displayed in a different order than
+                // their instructions. Look up addresses without relying on row order.
+                for operation in &source.operations {
+                    let address = operation.address;
+                    let next = loop_origins[&header]
+                        .range(address..=source.terminator.address)
+                        .next()
+                        .copied()
+                        .unwrap_or(header);
+                    if address != next {
+                        self.aliases.entry(address).or_insert(next);
+                    }
+                }
+                continue;
+            }
             let block = if source.recovered {
                 &recovered[&source.address]
             } else {
