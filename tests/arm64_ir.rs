@@ -29,6 +29,115 @@ fn with_arm64<T>(words: &[u32], render: impl FnOnce(&Analysis) -> T) -> T {
 }
 
 #[test]
+fn aarch64_lifts_scalar_fused_arithmetic_and_float_arguments() {
+    use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
+
+    let words = [
+        0x1f01_0800, // fmadd s0, s0, s1, s2
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    assert_eq!(ir.blocks[0].operations[0].text, "s0 = fmadd.f32 s0, s1, s2");
+    assert!(matches!(
+        ir.blocks[0].operations[0].arm64_float,
+        Some(Arm64FloatEffect::Fused {
+            operator: "fmadd",
+            destination,
+            addend,
+            ..
+        }) if destination.index == 0 && addend.index == 2 && addend.width == Arm64FloatWidth::F32
+    ));
+    assert_eq!(
+        ir.blocks[0].terminator.arm64_float_result,
+        Some(Arm64FloatWidth::F32)
+    );
+    assert_eq!(ir.arm64_inputs.len(), 3);
+    assert!(matches!(
+        ir.arm64_inputs[2],
+        Arm64Input::FloatRegister {
+            register: 2,
+            width: Arm64FloatWidth::F32,
+            first_use: BASE,
+        }
+    ));
+    let c = arm64_c(&words);
+    let text = c.to_string();
+    assert!(text.contains("float fp_arg_2"), "{text}");
+    assert!(
+        text.contains("return fmaf(fp_arg_0, fp_arg_1, fp_arg_2);"),
+        "{text}"
+    );
+    assert_eq!(c.display_address(BASE), BASE + 4);
+    assert_eq!(c.opaque_instructions, 0);
+}
+
+#[test]
+fn aarch64_preserves_unordered_float_conditions_and_scalar_memory_operands() {
+    let words = [
+        0x1e61_2000, // fcmp d0, d1
+        0x1e61_cc00, // fcsel d0, d0, d1, gt
+        0xd65f_03c0, // ret
+    ];
+    let text = arm64_c(&words).to_string();
+    assert!(
+        text.contains("return fp_arg_0 > fp_arg_1 ? fp_arg_0 : fp_arg_1;"),
+        "{text}"
+    );
+    assert!(!text.contains("nzcv"), "{text}");
+
+    let words = [
+        0x1e61_2000, // fcmp d0, d1
+        0x1e61_8c00, // fcsel d0, d0, d1, hi
+        0xd65f_03c0, // ret
+    ];
+    let text = arm64_c(&words).to_string();
+    assert!(
+        text.contains("return !(fp_arg_0 <= fp_arg_1) ? fp_arg_0 : fp_arg_1;"),
+        "{text}"
+    );
+    let words = [
+        0x1e61_2000, // fcmp d0, d1
+        0x1e61_2802, // fadd d2, d0, d1
+        0x1e61_4c40, // fcsel d0, d2, d1, mi
+        0xd65f_03c0, // ret
+    ];
+    let text = arm64_c(&words).to_string();
+    assert!(
+        text.contains("return fp_arg_0 < fp_arg_1 ? d2 : fp_arg_1;"),
+        "{text}"
+    );
+    assert!(!text.contains("nzcv"), "{text}");
+
+    let words = [
+        0x1e61_2000, // fcmp d0, d1
+        0x1e61_2800, // fadd d0, d0, d1
+        0x1e61_4c00, // fcsel d0, d0, d1, mi
+        0xd65f_03c0, // ret
+    ];
+    let text = arm64_c(&words).to_string();
+    assert!(
+        text.contains("nzcv = __arm64_fcmp64(d0, fp_arg_1);"),
+        "{text}"
+    );
+    assert!(
+        text.contains("return __nzcv_mi(nzcv) ? d0 : fp_arg_1;"),
+        "{text}"
+    );
+
+    with_arm64(
+        &[
+            0xfc40_0c00, // ldr d0, [x0, #0]!
+            0xfc40_0401, // ldr d1, [x0], #0
+            0xd65f_03c0, // ret
+        ],
+        |report| {
+            assert_eq!(report.instructions[&BASE].text, "ldr d0, [x0, #0]!");
+            assert_eq!(report.instructions[&(BASE + 4)].text, "ldr d1, [x0], #0");
+        },
+    );
+}
+
+#[test]
 fn aarch64_c_structures_scalar_conditions_and_loops() {
     let c = arm64_c(&[
         0x6b01_001f, // cmp w0, w1

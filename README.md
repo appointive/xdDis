@@ -131,7 +131,7 @@ Run `xddis <command> --help` for the options available to each command. Use `--e
 | Architecture | Binary formats | IR | C pseudocode |
 | --- | --- | --- | --- |
 | x86 and x86-64 | PE, ELF, Mach-O, raw | Lifted operations and control flow | Yes |
-| AArch64 | PE, ELF, Mach-O, raw | Typed scalar integer operations, memory access, and control flow | Scalar integer operations and structured control flow |
+| AArch64 | PE, ELF, Mach-O, raw | Typed scalar integer and floating-point operations, memory access, and control flow | Scalar integer and floating-point operations with structured control flow |
 | RISC-V 32 and 64 | ELF, raw | Typed integer operations and control flow | Integer operations and structured control flow |
 | LoongArch64 | ELF, raw | Control flow with assembly | — |
 | eBPF (little-endian) | Raw, linked and relocatable ELF | Control flow with assembly | — |
@@ -172,6 +172,8 @@ AArch64 IR describes scalar arithmetic, logical operations, bitfields, register 
 AArch64 IR also reports observed integer inputs in `x0`–`x7` and on the incoming stack, together with the width of each observed access. It resolves fixed stack and frame-pointer references relative to entry `sp`, including paired transfers, and marks candidates for an integer result in `w0` or `x0` at ordinary returns. These observations can be partial. For example, a call can invalidate an incoming register before its next read, and a load from a slot overwritten on one incoming path supplies no evidence for a stack argument.
 
 AArch64 C pseudocode uses those observations to show integer arguments, return expressions, and independent stack slots in leaf functions. Matching debug information provides parameter names and types for supported register-only scalar signatures. The C view renders regular branches, loops, and recovered switches with their original case values and default target. Intrinsics and assembly mark machine effects that still need lifting, and decode gaps remain navigable in Split View.
+
+The AArch64 decoder and IR also cover scalar `float` and `double` arithmetic, fused multiply-add, comparisons, selects, conversions, and loads and stores. The C view can recover arguments in the floating-point register bank and render a `float` or `double` return. Matching DWARF or PDB data supplies declared types and argument names for supported signatures that combine integer and floating-point registers. Comparisons preserve which outcome a branch or select takes for unordered inputs. Operations with architecture-specific rounding or conversion behavior remain explicit intrinsics.
 
 AArch64 calls with fixed scalar signatures can use matching DWARF or PDB data and recognized versioned glibc imports. The IR records argument registers, outgoing stack offsets, and known constants. The C view uses those facts for ordinary and tail calls, including the packed stack slots used on macOS. An unproven signature or tail transfer keeps its machine-level representation.
 

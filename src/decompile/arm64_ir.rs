@@ -17,6 +17,14 @@ pub enum Arm64Register {
 }
 
 impl Arm64Register {
+    pub(super) fn scalar_fp_gpr(index: u8, address_base: bool) -> Self {
+        Self::general(if index == 31 && address_base {
+            SP
+        } else {
+            index
+        })
+    }
+
     fn general(index: u8) -> Self {
         match index {
             SP => Self::StackPointer,
@@ -127,6 +135,28 @@ pub enum Arm64Address {
         #[serde(skip_serializing_if = "Option::is_none")]
         writeback: Option<i64>,
     },
+}
+
+impl From<super::Arm64FloatAddress> for Arm64Address {
+    fn from(address: super::Arm64FloatAddress) -> Self {
+        match address {
+            super::Arm64FloatAddress::Literal { address } => Self::Literal { address },
+            super::Arm64FloatAddress::Base {
+                base,
+                offset,
+                index,
+                writeback,
+                ..
+            } => Self::Base {
+                base: Arm64Register::scalar_fp_gpr(base, true),
+                offset,
+                index: index.map(|index| {
+                    Arm64Operand::extended(index.register, index.extension, index.shift, 64)
+                }),
+                writeback,
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -631,6 +661,151 @@ impl Arm64Address {
             )?;
         }
         Ok(())
+    }
+}
+
+pub(super) struct FloatExpression(pub super::Arm64FloatEffect);
+
+impl fmt::Display for FloatExpression {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use super::Arm64FloatEffect::*;
+        let operator =
+            |mnemonic, width: super::Arm64FloatWidth| format!("{mnemonic}.f{}", width.bits());
+        match self.0 {
+            Unary {
+                operator: name,
+                destination,
+                source,
+            } => {
+                write!(
+                    out,
+                    "{destination} = {} {source}",
+                    operator(name, destination.width)
+                )?;
+                if destination.width != source.width {
+                    write!(out, " (from f{})", source.width.bits())?;
+                }
+                Ok(())
+            }
+            Binary {
+                operator: name,
+                destination,
+                left,
+                right,
+            } => {
+                write!(
+                    out,
+                    "{destination} = {} {left}, {right}",
+                    operator(name, destination.width)
+                )
+            }
+            Fused {
+                operator: name,
+                destination,
+                left,
+                right,
+                addend,
+            } => {
+                write!(
+                    out,
+                    "{destination} = {} {left}, {right}, {addend}",
+                    operator(name, destination.width)
+                )
+            }
+            Immediate { destination, bits } => {
+                let value = crate::decode::arm64_float::immediate(destination.width, bits);
+                write!(
+                    out,
+                    "{destination} = const.f{} {value}",
+                    destination.width.bits()
+                )
+            }
+            Compare {
+                left,
+                right,
+                signaling,
+            } => {
+                let name = if signaling { "fcmpe" } else { "fcmp" };
+                let right = right.map_or_else(|| "0.0".to_owned(), |reg| reg.to_string());
+                write!(out, "nzcv = {} {left}, {right}", operator(name, left.width))
+            }
+            Select {
+                destination,
+                left,
+                right,
+                condition,
+            } => {
+                write!(
+                    out,
+                    "{destination} = select_nzcv.f{} {condition}, {left}, {right}",
+                    destination.width.bits()
+                )
+            }
+            FromInteger {
+                operator: name,
+                destination,
+                source,
+                integer_width,
+            } => {
+                let source = Arm64Register::scalar_fp_gpr(source, false).name(integer_width);
+                write!(
+                    out,
+                    "{destination} = {name}.{integer_width}->f{} {source}",
+                    destination.width.bits()
+                )
+            }
+            ToInteger {
+                operator: name,
+                destination,
+                integer_width,
+                source,
+            } => {
+                let destination = Arm64Register::scalar_fp_gpr(destination, false);
+                let compute = format!("{name}.f{}->{integer_width} {source}", source.width.bits());
+                match (destination, integer_width) {
+                    (Arm64Register::Zero, _) => write!(out, "discard({compute})"),
+                    (_, 32) => write!(out, "{} = zext.32->64({compute})", destination.name(64)),
+                    _ => write!(out, "{} = {compute}", destination.name(64)),
+                }
+            }
+            Load {
+                destination,
+                second,
+                address,
+                ..
+            } => {
+                let address = Arm64Address::from(address);
+                write!(out, "{destination}")?;
+                if let Some(second) = second {
+                    write!(
+                        out,
+                        ", {second} = load_pair.f{} {address}",
+                        destination.width.bits()
+                    )?;
+                } else {
+                    write!(out, " = load.f{} {address}", destination.width.bits())?;
+                }
+                address.render_writeback(out)
+            }
+            Store {
+                source,
+                second,
+                address,
+                ..
+            } => {
+                let address = Arm64Address::from(address);
+                if let Some(second) = second {
+                    write!(
+                        out,
+                        "store_pair.f{} {address}, {source}, {second}",
+                        source.width.bits()
+                    )?;
+                } else {
+                    write!(out, "store.f{} {address}, {source}", source.width.bits())?;
+                }
+                address.render_writeback(out)
+            }
+        }
     }
 }
 

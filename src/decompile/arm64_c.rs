@@ -1,4 +1,5 @@
 mod call;
+mod float;
 mod frame;
 mod machine_reads;
 
@@ -29,33 +30,50 @@ pub(super) fn decompile(
         .and_then(|symbols| symbols.function(entry));
     let debug_result = debug
         .and_then(|function| function.return_type.as_ref())
-        .filter(|ty| ty.is_void || scalar(ty).is_some());
-    let signature = debug.filter(|function| register_signature(function, &ir));
+        .filter(|ty| ty.is_void || scalar(ty).is_some() || float::width(ty).is_some());
+    let signature =
+        debug.and_then(|function| parameter_layout(function, &ir).map(|layout| (function, layout)));
+    let float_result = debug_result.map_or_else(|| float::result(&ir, report), float::width);
     let void_tail = ir.blocks.len() == 1
         && ir.blocks[0]
             .terminator
             .arm64_call
             .as_ref()
             .is_some_and(|call| call.result.is_none());
-    let result_width = debug_result
-        .and_then(scalar)
-        .map(|ty| ty.bits(64).max(32) as u8)
-        .or_else(|| {
-            ir.blocks
-                .iter()
-                .filter(|block| !block.recovered)
-                .filter_map(|block| {
-                    block
-                        .terminator
-                        .arm64_call
-                        .as_ref()
-                        .and_then(|call| call.result.as_ref())
-                        .map(|result| result.width.max(32))
-                        .or_else(|| block.terminator.arm64_result.map(|result| result.width))
+    let result_width = float_result
+        .is_none()
+        .then(|| {
+            debug_result
+                .and_then(scalar)
+                .map(|ty| ty.bits(64).max(32) as u8)
+                .or_else(|| {
+                    ir.blocks
+                        .iter()
+                        .filter(|block| !block.recovered)
+                        .filter_map(|block| {
+                            block
+                                .terminator
+                                .arm64_call
+                                .as_ref()
+                                .and_then(|call| call.result.as_ref())
+                                .map(|result| result.width.max(32))
+                                .or_else(|| {
+                                    block.terminator.arm64_result.map(|result| result.width)
+                                })
+                        })
+                        .max()
                 })
-                .max()
-        });
-    let mut printer = Printer::new(report, &ir, signature, debug_result, result_width);
+        })
+        .flatten();
+    let has_signature = signature.is_some();
+    let mut printer = Printer::new(
+        report,
+        &ir,
+        signature,
+        debug_result,
+        result_width,
+        float_result,
+    );
     let mut blocks = BTreeMap::new();
     let mut recovered = BTreeMap::new();
     for block in &ir.blocks {
@@ -64,7 +82,7 @@ pub(super) fn decompile(
         } else {
             &mut blocks
         };
-        destination.insert(block.address, printer.block(block));
+        destination.insert(block.address, printer.block(block, ir.blocks.len() == 1));
     }
     let disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
     let incoming_reads = printer.prune_machine_reads(&mut blocks, &disposable, entry);
@@ -83,7 +101,7 @@ pub(super) fn decompile(
         .collect();
     if arguments.is_empty() {
         arguments.push(
-            if signature.is_some() {
+            if has_signature {
                 "void"
             } else {
                 "/* no observed inputs */"
@@ -94,13 +112,18 @@ pub(super) fn decompile(
     let declarator = format!("{name}({})", arguments.join(", "));
     let header = debug_result.map_or_else(
         || {
-            let ty = result_width.map_or(
-                if void_tail {
-                    "void"
-                } else {
-                    "__unknown_return"
+            let ty = float_result.map_or_else(
+                || {
+                    result_width.map_or(
+                        if void_tail {
+                            "void"
+                        } else {
+                            "__unknown_return"
+                        },
+                        |width| integer(width, false),
+                    )
                 },
-                |width| integer(width, false),
+                super::Arm64FloatWidth::name,
             );
             format!("{ty} {declarator}")
         },
@@ -128,26 +151,57 @@ pub(super) fn decompile(
         uses_goto,
         parameters: printer.parameters,
         locals,
-        debug_format: (signature.is_some() || debug_result.is_some())
+        debug_format: (has_signature || debug_result.is_some())
             .then(|| symbols.map(|symbols| symbols.format))
             .flatten(),
     })
 }
 
-fn register_signature(function: &DebugFunction, ir: &IrFunction) -> bool {
-    function.parameters_known
-        && !function.variadic
-        && function.parameters.len() <= 8
-        && function
-            .parameters
-            .iter()
-            .all(|parameter| parameter.value_type.as_ref().and_then(scalar).is_some())
-        && ir.arm64_inputs.iter().all(|input| match *input {
-            Arm64Input::Register { register, .. } => {
-                usize::from(register) < function.parameters.len()
+enum ParameterRegister {
+    General { index: u8, value_type: ValueType },
+    Float(super::Arm64FloatRegister),
+}
+
+fn parameter_layout(function: &DebugFunction, ir: &IrFunction) -> Option<Vec<ParameterRegister>> {
+    if !function.parameters_known || function.variadic {
+        return None;
+    }
+    let mut general = 0;
+    let mut float = Vec::new();
+    let mut layout = Vec::new();
+    for parameter in &function.parameters {
+        let ty = parameter.value_type.as_ref()?;
+        if let Some(width) = float::width(ty) {
+            let index = float.len() as u8;
+            if index >= 8 {
+                return None;
             }
+            float.push(width);
+            layout.push(ParameterRegister::Float(super::Arm64FloatRegister {
+                index,
+                width,
+            }));
+        } else {
+            if general >= 8 {
+                return None;
+            }
+            layout.push(ParameterRegister::General {
+                index: general,
+                value_type: scalar(ty)?,
+            });
+            general += 1;
+        }
+    }
+    ir.arm64_inputs
+        .iter()
+        .all(|input| match *input {
+            Arm64Input::Register { register, .. } => register < general,
+            Arm64Input::FloatRegister {
+                register, width, ..
+            } => float.get(usize::from(register)) == Some(&width),
             Arm64Input::Stack { .. } => false,
         })
+        .then_some(layout)
 }
 
 const X0: Register = Register::General { index: 0 };
@@ -166,6 +220,8 @@ struct Printer<'a> {
     parameters: Vec<Variable>,
     register_parameters: [Option<usize>; 8],
     registers: Registers,
+    floats: float::Registers,
+    float_result: Option<super::Arm64FloatWidth>,
     result_type: Option<&'a DebugType>,
     result_width: Option<u8>,
     selectors: BTreeMap<u64, Selector>,
@@ -180,12 +236,14 @@ impl<'a> Printer<'a> {
     fn new(
         report: &'a Analysis,
         ir: &IrFunction,
-        signature: Option<&DebugFunction>,
+        signature: Option<(&DebugFunction, Vec<ParameterRegister>)>,
         result_type: Option<&'a DebugType>,
         result_width: Option<u8>,
+        float_result: Option<super::Arm64FloatWidth>,
     ) -> Self {
         let frame = Frame::from_ir(report, ir);
         let mut registers = Registers::default();
+        let mut floats = float::Registers::default();
         let mut keep_flags = false;
         let mut selectors = BTreeMap::new();
         let mut snapshots = BTreeMap::<_, Vec<_>>::new();
@@ -201,11 +259,24 @@ impl<'a> Printer<'a> {
             })
         };
         for block in &ir.blocks {
+            let mut previous = None;
             for operation in &block.operations {
                 let instruction = &report.instructions[&operation.address];
                 if !frame.omit_instructions.contains(&operation.address) {
-                    keep_flags |= registers.operation(operation, instruction, &frame);
+                    if let Some(effect) = operation.arm64_float {
+                        floats.note_effect(effect);
+                        keep_flags |=
+                            float::note_general_registers(&mut registers, effect, previous);
+                    } else {
+                        keep_flags |= registers.operation(operation, instruction, &frame);
+                        if matches!(instruction.flow, Flow::Call { .. }) {
+                            floats.written |= float::CALL_CLOBBERS;
+                        } else if operation.arm64_effect.is_none() && !special_hint(instruction) {
+                            floats.written = u32::MAX;
+                        }
+                    }
                 }
+                previous = float::advance_comparison(previous, operation);
                 if let Some(call) = &operation.arm64_call {
                     registers.note_call(call);
                 }
@@ -222,7 +293,9 @@ impl<'a> Printer<'a> {
                     registers.note(register, if bit < 32 { 32 } else { 64 })
                 }
                 Some(Arm64Predicate::Flags { condition }) => {
-                    keep_flags |= !matches!(condition, "al" | "nv") && inline_test(block).is_none();
+                    keep_flags |= !matches!(condition, "al" | "nv")
+                        && inline_test(block).is_none()
+                        && previous.is_none();
                 }
                 None => {}
             }
@@ -265,12 +338,17 @@ impl<'a> Printer<'a> {
         if let Some(width) = result_width {
             registers.note(X0, width);
         }
+        if let Some(width) = float_result {
+            floats.note(super::Arm64FloatRegister { index: 0, width });
+        }
         let mut printer = Self {
             report,
             frame,
             parameters: Vec::new(),
             register_parameters: [None; 8],
             registers,
+            floats,
+            float_result,
             result_type,
             result_width,
             selectors,
@@ -280,21 +358,27 @@ impl<'a> Printer<'a> {
             unresolved: 0,
             keep_flags,
         };
-        if let Some(signature) = signature {
-            for (index, parameter) in signature.parameters.iter().enumerate() {
+        if let Some((signature, layout)) = signature {
+            for (parameter, register) in signature.parameters.iter().zip(layout) {
                 let ty = parameter.value_type.as_ref().unwrap();
-                let value_type = scalar(ty).unwrap();
                 let name = &parameter.name;
                 let unique_name = (is_c_identifier(name)
                     && !reserved_name(name)
                     && !printer.parameters.iter().any(|prior| prior.name == *name))
                 .then_some(name.as_str());
-                printer.add_register_parameter(
-                    index as u8,
-                    value_type,
-                    unique_name,
-                    Some(ty.clone()),
-                );
+                match register {
+                    ParameterRegister::General { index, value_type } => {
+                        printer.add_register_parameter(
+                            index,
+                            value_type,
+                            unique_name,
+                            Some(ty.clone()),
+                        );
+                    }
+                    ParameterRegister::Float(register) => {
+                        printer.add_float_parameter(register, unique_name, Some(ty.clone()));
+                    }
+                }
                 if unique_name.is_none() {
                     printer.parameters.last_mut().unwrap().source_name = Some(name.clone());
                 }
@@ -319,6 +403,18 @@ impl<'a> Printer<'a> {
                         source_type: None,
                         source_name: None,
                     }),
+                    Arm64Input::FloatRegister {
+                        register, width, ..
+                    } => {
+                        printer.add_float_parameter(
+                            super::Arm64FloatRegister {
+                                index: register,
+                                width,
+                            },
+                            None,
+                            None,
+                        );
+                    }
                 }
             }
         }
@@ -455,6 +551,18 @@ impl<'a> Printer<'a> {
             };
             text.indented(1, None, format!("{} {name}{initial};", ty.c_name()));
         }
+        for index in 0..self.floats.widths.len() {
+            let Some((ty, name)) = self.floats.storage(index) else {
+                continue;
+            };
+            if uses(&name) {
+                let initial = self
+                    .floats
+                    .initializer(index, &self.parameters)
+                    .map_or_else(String::new, |value| format!(" = {value}"));
+                text.indented(1, None, format!("{ty} {name}{initial};"));
+            }
+        }
         if self.keep_flags && uses("nzcv") {
             text.indented(1, None, "uint32_t nzcv;");
         }
@@ -486,8 +594,9 @@ impl<'a> Printer<'a> {
         locals
     }
 
-    fn block(&mut self, block: &IrBlock) -> Block {
+    fn block(&mut self, block: &IrBlock, straight_line: bool) -> Block {
         let mut body = Vec::new();
+        let mut previous = None;
         for operation in &block.operations {
             if let Some(snapshots) = self.snapshots.get(&operation.address) {
                 for (target, selector) in snapshots {
@@ -504,18 +613,20 @@ impl<'a> Printer<'a> {
                     );
                 }
             }
-            self.statement(operation, &mut body);
+            self.statement(operation, &mut body, previous);
+            previous = float::advance_comparison(previous, operation);
         }
         let mut exit = if let Some(call) = &block.terminator.arm64_call {
             self.tail_call(block.terminator.address, call, &mut body)
         } else {
-            self.exit(block)
+            self.exit(block, previous)
         };
         if self.frame.hide_sp {
             self.fold_scratch_updates(&mut body);
         }
         if let Exit::Return(value) = &mut exit {
             self.fold_return(block, &mut body, value);
+            self.fold_float_return(&mut body, value, straight_line);
             if self.frame.hide_sp {
                 while body
                     .last()
@@ -561,9 +672,18 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn statement(&mut self, operation: &IrOperation, body: &mut Vec<Line>) {
+    fn statement(
+        &mut self,
+        operation: &IrOperation,
+        body: &mut Vec<Line>,
+        previous: Option<super::Arm64FloatEffect>,
+    ) {
         let address = operation.address;
         if self.frame.omit_instructions.contains(&address) {
+            return;
+        }
+        if let Some(effect) = operation.arm64_float {
+            self.float_statement(body, address, effect, previous);
             return;
         }
         match &operation.arm64_effect {
@@ -751,6 +871,23 @@ impl<'a> Printer<'a> {
                 format!("__arm64_read_registers({});", bindings.join(", ")),
             );
         }
+        let float_clobbers = if clobbers == u32::MAX {
+            u32::MAX
+        } else {
+            float::CALL_CLOBBERS
+        };
+        for (index, &widths) in self.floats.widths.iter().enumerate() {
+            if float_clobbers & (1 << index) != 0
+                && let Some((_, name)) = self.floats.storage(index)
+            {
+                let read = match widths {
+                    1 => "__arm64_read_f32",
+                    2 => "__arm64_read_f64",
+                    _ => "__arm64_read_v_bits",
+                };
+                push(body, address, format!("{name} = {read}({index});"));
+            }
+        }
         if self.keep_flags {
             push(body, address, "nzcv = __arm64_read_nzcv();".into());
         }
@@ -827,13 +964,19 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn exit(&mut self, block: &IrBlock) -> Exit {
+    fn exit(&mut self, block: &IrBlock, comparison: Option<super::Arm64FloatEffect>) -> Exit {
         let terminal = &block.terminator;
         let address = terminal.address;
         match &terminal.exit {
             IrExit::Return { .. } if ordinary_return(self.report, address) => {
                 let value = if self.result_type.is_some_and(|ty| ty.is_void) {
                     String::new()
+                } else if let Some(width) = self.float_result {
+                    if terminal.arm64_float_result == Some(width) || self.result_type.is_some() {
+                        self.float_register(super::Arm64FloatRegister { index: 0, width })
+                    } else {
+                        "__unknown_return_value()".into()
+                    }
                 } else if let Some(width) = self
                     .result_width
                     .filter(|_| terminal.arm64_result.is_some() || self.result_type.is_some())
@@ -867,7 +1010,7 @@ impl<'a> Printer<'a> {
             }
             IrExit::Jump { target } => Exit::Goto(*target),
             IrExit::Branch { taken, other, .. } => Exit::Branch {
-                condition: self.condition(block),
+                condition: self.condition(block, comparison),
                 taken: *taken,
                 other: *other,
             },
@@ -908,7 +1051,16 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn condition(&mut self, block: &IrBlock) -> String {
+    fn condition(
+        &mut self,
+        block: &IrBlock,
+        comparison: Option<super::Arm64FloatEffect>,
+    ) -> String {
+        if let Some(Arm64Predicate::Flags { condition }) = block.terminator.arm64_condition
+            && let Some(expression) = self.float_condition(comparison, condition)
+        {
+            return expression;
+        }
         match block.terminator.arm64_condition {
             Some(Arm64Predicate::Zero {
                 register,
@@ -1364,12 +1516,13 @@ fn parameter_value(parameter: &Variable, width: u8) -> String {
 fn reserved_name(name: &str) -> bool {
     matches!(name, "sp" | "result" | "nzcv")
         || name.starts_with("arg_")
+        || name.starts_with("fp_arg_")
         || name.starts_with("local_")
         || name.starts_with("switch_")
         || name.starts_with("pair_")
         || name.starts_with("__")
         || name
-            .strip_prefix(['w', 'x'])
+            .strip_prefix(['w', 'x', 's', 'd', 'v'])
             .is_some_and(|tail| tail.parse::<u8>().is_ok())
 }
 

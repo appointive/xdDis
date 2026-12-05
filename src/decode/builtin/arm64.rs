@@ -18,6 +18,16 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     let rd = bits(word, 0, 5);
     let rn = bits(word, 5, 5);
     let next = |text| Decoded::new(4, text, Flow::Next);
+    if let Some(effect) = crate::decode::arm64_float::decode(word, address) {
+        let target = match effect {
+            crate::decode::arm64_float::Arm64FloatEffect::Load {
+                address: crate::decode::arm64_float::Arm64FloatAddress::Literal { address },
+                ..
+            } => Some(address),
+            _ => None,
+        };
+        return Some(next(effect.to_string()).memory(target));
+    }
     if let Some(text) = scalable::decode(word)
         .or_else(|| system(word))
         .or_else(|| bitfield::render(word))

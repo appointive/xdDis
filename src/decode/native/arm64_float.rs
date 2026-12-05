@@ -1,0 +1,567 @@
+use super::{
+    arm64,
+    arm64_values::{self, CONDITIONS, Offset},
+};
+use serde::Serialize;
+use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Arm64FloatWidth {
+    F32,
+    F64,
+}
+
+impl Arm64FloatWidth {
+    pub fn bits(self) -> u8 {
+        match self {
+            Self::F32 => 32,
+            Self::F64 => 64,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "float",
+            Self::F64 => "double",
+        }
+    }
+    pub fn register(self, index: u8) -> String {
+        format!("{}{index}", if self == Self::F32 { 's' } else { 'd' })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Arm64FloatRegister {
+    pub index: u8,
+    pub width: Arm64FloatWidth,
+}
+
+impl Arm64FloatRegister {
+    fn new(index: u8, width: Arm64FloatWidth) -> Self {
+        Self { index, width }
+    }
+}
+
+impl fmt::Display for Arm64FloatRegister {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&self.width.register(self.index))
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Arm64FloatIndex {
+    pub register: u8,
+    pub extension: u8,
+    pub shift: u8,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Arm64FloatAddress {
+    Literal {
+        address: u64,
+    },
+    Base {
+        base: u8,
+        offset: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        index: Option<Arm64FloatIndex>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        writeback: Option<i64>,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        pre_indexed: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Arm64FloatEffect {
+    Unary {
+        operator: &'static str,
+        destination: Arm64FloatRegister,
+        source: Arm64FloatRegister,
+    },
+    Binary {
+        operator: &'static str,
+        destination: Arm64FloatRegister,
+        left: Arm64FloatRegister,
+        right: Arm64FloatRegister,
+    },
+    Fused {
+        operator: &'static str,
+        destination: Arm64FloatRegister,
+        left: Arm64FloatRegister,
+        right: Arm64FloatRegister,
+        addend: Arm64FloatRegister,
+    },
+    Immediate {
+        destination: Arm64FloatRegister,
+        bits: u64,
+    },
+    Compare {
+        left: Arm64FloatRegister,
+        right: Option<Arm64FloatRegister>,
+        signaling: bool,
+    },
+    Select {
+        destination: Arm64FloatRegister,
+        left: Arm64FloatRegister,
+        right: Arm64FloatRegister,
+        condition: &'static str,
+    },
+    FromInteger {
+        operator: &'static str,
+        destination: Arm64FloatRegister,
+        source: u8,
+        integer_width: u8,
+    },
+    ToInteger {
+        operator: &'static str,
+        destination: u8,
+        integer_width: u8,
+        source: Arm64FloatRegister,
+    },
+    Load {
+        destination: Arm64FloatRegister,
+        second: Option<Arm64FloatRegister>,
+        address: Arm64FloatAddress,
+        mnemonic: &'static str,
+    },
+    Store {
+        source: Arm64FloatRegister,
+        second: Option<Arm64FloatRegister>,
+        address: Arm64FloatAddress,
+        mnemonic: &'static str,
+    },
+}
+
+impl Arm64FloatEffect {
+    pub(crate) fn destination(self) -> Option<Arm64FloatRegister> {
+        match self {
+            Self::Unary { destination, .. }
+            | Self::Binary { destination, .. }
+            | Self::Fused { destination, .. }
+            | Self::Immediate { destination, .. }
+            | Self::Select { destination, .. }
+            | Self::FromInteger { destination, .. }
+            | Self::Load { destination, .. } => Some(destination),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn sources(self) -> [Option<Arm64FloatRegister>; 3] {
+        let some = Some;
+        match self {
+            Self::Unary { source, .. } | Self::ToInteger { source, .. } => {
+                [some(source), None, None]
+            }
+            Self::Binary { left, right, .. } | Self::Select { left, right, .. } => {
+                [some(left), some(right), None]
+            }
+            Self::Fused {
+                left,
+                right,
+                addend,
+                ..
+            } => [some(left), some(right), some(addend)],
+            Self::Compare { left, right, .. } => [some(left), right, None],
+            Self::Store { source, second, .. } => [some(source), second, None],
+            _ => [None; 3],
+        }
+    }
+}
+
+pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
+    use Arm64FloatEffect::*;
+    use Arm64FloatWidth::*;
+
+    if let Some(memory) = decode_memory(word, pc) {
+        return Some(memory);
+    }
+    let width = match (word >> 22) & 3 {
+        0 => F32,
+        1 => F64,
+        _ => return None,
+    };
+    let rd = (word & 31) as u8;
+    let rn = ((word >> 5) & 31) as u8;
+    let rm = ((word >> 16) & 31) as u8;
+    let register = |index| Arm64FloatRegister::new(index, width);
+    let destination = register(rd);
+    let source = register(rn);
+    let right = register(rm);
+    if word & 0xff20_7c00 == 0x1e20_4000 {
+        let (operator, target_width) = match (word >> 15) & 63 {
+            0 => ("fmov", width),
+            1 => ("fabs", width),
+            2 => ("fneg", width),
+            3 => ("fsqrt", width),
+            4 if width == F64 => ("fcvt", F32),
+            5 if width == F32 => ("fcvt", F64),
+            8 => ("frintn", width),
+            9 => ("frintp", width),
+            10 => ("frintm", width),
+            11 => ("frintz", width),
+            12 => ("frinta", width),
+            _ => return None,
+        };
+        return Some(Unary {
+            operator,
+            destination: Arm64FloatRegister::new(rd, target_width),
+            source,
+        });
+    }
+    if word & 0xff20_0c00 == 0x1e20_0800 {
+        let operator = [
+            "fmul", "fdiv", "fadd", "fsub", "fmax", "fmin", "fmaxnm", "fminnm", "fnmul",
+        ]
+        .get(((word >> 12) & 15) as usize)?;
+        return Some(Binary {
+            operator,
+            destination,
+            left: source,
+            right,
+        });
+    }
+    if word & 0xff00_0000 == 0x1f00_0000 {
+        let opcode = ((word >> 15) & 1) | ((word >> 20) & 2);
+        return Some(Fused {
+            operator: ["fmadd", "fmsub", "fnmadd", "fnmsub"][opcode as usize],
+            destination,
+            left: source,
+            right,
+            addend: register(((word >> 10) & 31) as u8),
+        });
+    }
+    if word & 0xff20_fc07 == 0x1e20_2000 {
+        let zero = word & 8 != 0;
+        if zero && rm != 0 {
+            return None;
+        }
+        return Some(Compare {
+            left: source,
+            right: (!zero).then_some(right),
+            signaling: word & 16 != 0,
+        });
+    }
+    if word & 0xff20_0c00 == 0x1e20_0c00 {
+        return Some(Select {
+            destination,
+            left: source,
+            right,
+            condition: CONDITIONS[((word >> 12) & 15) as usize],
+        });
+    }
+    if word & 0xff20_1fe0 == 0x1e20_1000 {
+        let imm = (word >> 13) & 255;
+        let exponent = (imm as i32 >> 4 & 3) + if imm & 64 == 0 { 1 } else { -3 };
+        let fraction = u64::from(imm & 15);
+        let sign = u64::from(imm >> 7);
+        let bits = match width {
+            F32 => sign << 31 | ((exponent + 127) as u64) << 23 | fraction << 19,
+            F64 => sign << 63 | ((exponent + 1023) as u64) << 52 | fraction << 48,
+        };
+        return Some(Immediate { destination, bits });
+    }
+    let integer_width = if word >> 31 == 0 { 32 } else { 64 };
+    match word & 0x7f3f_fc00 {
+        code @ (0x1e22_0000 | 0x1e23_0000) => Some(FromInteger {
+            operator: if code & (1 << 16) == 0 {
+                "scvtf"
+            } else {
+                "ucvtf"
+            },
+            destination,
+            source: rn,
+            integer_width,
+        }),
+        code @ (0x1e38_0000 | 0x1e39_0000) => Some(ToInteger {
+            operator: if code & (1 << 16) == 0 {
+                "fcvtzs"
+            } else {
+                "fcvtzu"
+            },
+            destination: rd,
+            source,
+            integer_width,
+        }),
+        0x1e26_0000 if integer_width == width.bits() => Some(ToInteger {
+            operator: "fmov",
+            destination: rd,
+            source,
+            integer_width,
+        }),
+        0x1e27_0000 if integer_width == width.bits() => Some(FromInteger {
+            operator: "fmov",
+            destination,
+            source: rn,
+            integer_width,
+        }),
+        _ => None,
+    }
+}
+
+fn decode_memory(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
+    use Arm64FloatAddress::*;
+    use Arm64FloatWidth::*;
+
+    if word & (1 << 26) == 0 {
+        return None;
+    }
+    let size = word >> 30;
+    let index = (word & 31) as u8;
+    let base = ((word >> 5) & 31) as u8;
+    if word & 0x3f00_0000 == 0x1c00_0000 {
+        let width = match size {
+            0 => F32,
+            1 => F64,
+            _ => return None,
+        };
+        let address = arm64::memory_target(word, pc)?;
+        return Some(Arm64FloatEffect::Load {
+            destination: Arm64FloatRegister::new(index, width),
+            second: None,
+            address: Literal { address },
+            mnemonic: "ldr",
+        });
+    }
+    let pair = word & 0x3e00_0000 == 0x2c00_0000;
+    let load = word & (1 << 22) != 0;
+    let pair_mode = (word >> 23) & 3;
+    let (width, second, offset, writeback) = if pair {
+        let width = match size {
+            0 => F32,
+            1 => F64,
+            _ => return None,
+        };
+        let second = ((word >> 10) & 31) as u8;
+        if load && second == index {
+            return None;
+        }
+        let imm7 = (((word >> 15) & 127) as i32) << 25 >> 25;
+        let displacement = i64::from(imm7) * i64::from(width.bits() / 8);
+        (
+            width,
+            Some(Arm64FloatRegister::new(second, width)),
+            Offset::Immediate(if pair_mode == 1 { 0 } else { displacement }),
+            matches!(pair_mode, 1 | 3).then_some(displacement),
+        )
+    } else {
+        let width = match size {
+            2 => F32,
+            3 => F64,
+            _ => return None,
+        };
+        if word & (1 << 23) != 0 || word & 0x3f20_0c00 == 0x3c00_0800 {
+            return None;
+        }
+        let (offset, writeback) =
+            arm64_values::memory_operand(word & !(1 << 26), width.bits() / 8)?;
+        (width, None, offset, writeback)
+    };
+    let (offset, index_register) = match offset {
+        Offset::Immediate(offset) => (offset, None),
+        Offset::Register { reg, option, shift } => (
+            0,
+            Some(Arm64FloatIndex {
+                register: reg,
+                extension: option,
+                shift,
+            }),
+        ),
+    };
+    let pre_indexed = if pair {
+        pair_mode == 3
+    } else {
+        word & 0x3f20_0c00 == 0x3c00_0c00
+    };
+    let address = Base {
+        base,
+        offset,
+        index: index_register,
+        writeback,
+        pre_indexed,
+    };
+    let register = Arm64FloatRegister::new(index, width);
+    let unscaled = word & 0x3f20_0c00 == 0x3c00_0000;
+    let mnemonic = match (load, pair, pair_mode == 0, unscaled) {
+        (true, true, true, _) => "ldnp",
+        (false, true, true, _) => "stnp",
+        (true, true, false, _) => "ldp",
+        (false, true, false, _) => "stp",
+        (true, false, _, true) => "ldur",
+        (false, false, _, true) => "stur",
+        (true, false, _, false) => "ldr",
+        (false, false, _, false) => "str",
+    };
+    Some(if load {
+        Arm64FloatEffect::Load {
+            destination: register,
+            second,
+            address,
+            mnemonic,
+        }
+    } else {
+        Arm64FloatEffect::Store {
+            source: register,
+            second,
+            address,
+            mnemonic,
+        }
+    })
+}
+
+pub(crate) fn immediate(width: Arm64FloatWidth, bits: u64) -> String {
+    match width {
+        Arm64FloatWidth::F32 => format!("{:?}", f32::from_bits(bits as u32)),
+        Arm64FloatWidth::F64 => format!("{:?}", f64::from_bits(bits)),
+    }
+}
+
+fn gpr(index: u8, width: u8) -> String {
+    match (index, width) {
+        (31, 32) => "wzr".into(),
+        (31, _) => "xzr".into(),
+        (_, 32) => format!("w{index}"),
+        _ => format!("x{index}"),
+    }
+}
+
+impl fmt::Display for Arm64FloatAddress {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self::Base {
+            base,
+            offset,
+            index,
+            writeback,
+            pre_indexed,
+        } = *self
+        else {
+            let Self::Literal { address } = *self else {
+                unreachable!()
+            };
+            return write!(out, "#{address:#x}");
+        };
+        let base = if base == 31 {
+            "sp".into()
+        } else {
+            gpr(base, 64)
+        };
+        write!(out, "[{base}")?;
+        if let Some(index) = index {
+            let width = if index.extension & 1 == 0 { 32 } else { 64 };
+            let extension = match index.extension {
+                2 => "uxtw",
+                3 => "lsl",
+                6 => "sxtw",
+                7 => "sxtx",
+                _ => unreachable!(),
+            };
+            write!(out, ", {}", gpr(index.register, width))?;
+            if index.extension != 3 || index.shift != 0 {
+                write!(out, ", {extension}")?;
+            }
+            if index.shift != 0 {
+                write!(out, " #{}", index.shift)?;
+            }
+        }
+        if let Some(displacement) = writeback {
+            return if pre_indexed {
+                write!(out, ", #{offset}]!")
+            } else {
+                write!(out, "], #{displacement}")
+            };
+        }
+        if offset != 0 {
+            write!(out, ", #{}", offset)?;
+        }
+        out.write_str("]")
+    }
+}
+
+impl fmt::Display for Arm64FloatEffect {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use Arm64FloatEffect::*;
+        match *self {
+            Unary {
+                operator,
+                destination,
+                source,
+            } => write!(out, "{operator} {destination}, {source}"),
+            Binary {
+                operator,
+                destination,
+                left,
+                right,
+            } => write!(out, "{operator} {destination}, {left}, {right}"),
+            Fused {
+                operator,
+                destination,
+                left,
+                right,
+                addend,
+            } => write!(out, "{operator} {destination}, {left}, {right}, {addend}"),
+            Immediate { destination, bits } => write!(
+                out,
+                "fmov {destination}, #{}",
+                immediate(destination.width, bits)
+            ),
+            Compare {
+                left,
+                right,
+                signaling,
+            } => {
+                write!(out, "{} {left}, ", if signaling { "fcmpe" } else { "fcmp" })?;
+                if let Some(right) = right {
+                    write!(out, "{right}")
+                } else {
+                    out.write_str("#0.0")
+                }
+            }
+            Select {
+                destination,
+                left,
+                right,
+                condition,
+            } => write!(out, "fcsel {destination}, {left}, {right}, {condition}"),
+            FromInteger {
+                operator,
+                destination,
+                source,
+                integer_width,
+            } => write!(
+                out,
+                "{operator} {destination}, {}",
+                gpr(source, integer_width)
+            ),
+            ToInteger {
+                operator,
+                destination,
+                source,
+                integer_width,
+            } => write!(
+                out,
+                "{operator} {}, {source}",
+                gpr(destination, integer_width)
+            ),
+            Load {
+                destination: first,
+                second,
+                address,
+                mnemonic,
+            }
+            | Store {
+                source: first,
+                second,
+                address,
+                mnemonic,
+            } => {
+                write!(out, "{mnemonic} {first}, ")?;
+                if let Some(second) = second {
+                    write!(out, "{second}, ")?;
+                }
+                write!(out, "{address}")
+            }
+        }
+    }
+}

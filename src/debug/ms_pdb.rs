@@ -640,6 +640,7 @@ impl Reader<'_, '_, '_, '_> {
                     representation: None,
                     size: None,
                     is_void: false,
+                    float_bits: None,
                 }
             }
             _ => return None,
@@ -680,7 +681,12 @@ fn primitive_type(primitive: pdb::PrimitiveType) -> Option<DebugType> {
         HRESULT => ("HRESULT", 4, Some(true)),
         _ => return None,
     };
-    let ty = DebugType::named(name, sign.and_then(|sign| integer(size, sign)), Some(size));
+    let mut ty = DebugType::named(name, sign.and_then(|sign| integer(size, sign)), Some(size));
+    ty.float_bits = match primitive.kind {
+        F32 | F32PP => Some(32),
+        F64 => Some(64),
+        _ => None,
+    };
     let size = match primitive.indirection {
         Some(pdb::Indirection::Near16) => 2,
         Some(pdb::Indirection::Far16 | pdb::Indirection::Huge16 | pdb::Indirection::Near32) => 4,

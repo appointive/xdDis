@@ -1,12 +1,13 @@
 use super::{
-    Abi, Arm64Call, Arm64Effect, Arm64Input, Arm64Predicate, Arm64Result, Arm64StackAccess, Exit,
-    RiscVCall, RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, arm64_abi,
-    arm64_calls, arm64_ir, lift, lift_x86, recovered_addresses, riscv_calls, riscv_ir, riscv_stack,
+    Abi, Arm64Call, Arm64Effect, Arm64FloatEffect, Arm64FloatWidth, Arm64Input, Arm64Predicate,
+    Arm64Result, Arm64StackAccess, Exit, RiscVCall, RiscVInput, RiscVIntegerEffect, RiscVResult,
+    RiscVStackAccess, arm64_abi, arm64_calls, arm64_ir, lift, lift_x86, recovered_addresses,
+    riscv_calls, riscv_ir, riscv_stack,
 };
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
     debug::DebugSymbols,
-    decode::{Flow, Instruction, riscv, riscv_gpr},
+    decode::{Flow, Instruction, arm64_float, arm64_values, riscv, riscv_gpr},
     image::Mode,
 };
 use serde::Serialize;
@@ -36,8 +37,17 @@ impl IrFunction {
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>();
+            let kind = if self
+                .arm64_inputs
+                .iter()
+                .any(|input| matches!(input, Arm64Input::FloatRegister { .. }))
+            {
+                "scalar"
+            } else {
+                "integer"
+            };
             return Some(format!(
-                "// Observed AArch64 integer inputs ({})",
+                "// Observed AArch64 {kind} inputs ({})",
                 inputs.join(", ")
             ));
         }
@@ -82,6 +92,8 @@ pub struct IrOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_effect: Option<Arm64Effect>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_float: Option<Arm64FloatEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_stack_access: Option<Arm64StackAccess>,
     #[serde(skip)]
     pub(super) arm64_sp_offset: Option<i64>,
@@ -124,6 +136,8 @@ pub struct IrTerminator {
     pub arm64_condition: Option<Arm64Predicate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_result: Option<Arm64Result>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_float_result: Option<Arm64FloatWidth>,
     /// Known displacement from entry SP at an ordinary AArch64 return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_return_sp_offset: Option<i64>,
@@ -144,6 +158,17 @@ impl IrTerminator {
         }
         if let Some(call) = &self.riscv_call {
             return format!("{}  // Tail call {} {call}", self.exit, call.name);
+        }
+        if let Some(width) = self.arm64_float_result {
+            let integer = self
+                .arm64_result
+                .map_or_else(String::new, |result| format!(" or {result}"));
+            return format!(
+                "{}  // Floating-point result candidate {} ({}){integer}",
+                self.exit,
+                width.register(0),
+                width.name()
+            );
         }
         if let Some(result) = self.arm64_result {
             return format!("{}  // Integer result candidate {result}", self.exit);
@@ -249,6 +274,7 @@ pub fn lift_ir(
                             text: format_operation(&line.text, flow),
                             indirect_call: None,
                             arm64_effect: None,
+                            arm64_float: None,
                             arm64_stack_access: None,
                             arm64_sp_offset: None,
                             arm64_frame_registers: 0,
@@ -310,6 +336,7 @@ pub fn lift_ir(
                         riscv_result: None,
                         arm64_condition: None,
                         arm64_result: None,
+                        arm64_float_result: None,
                         arm64_return_sp_offset: None,
                         arm64_restored_registers: 0,
                         arm64_call: None,
@@ -334,10 +361,17 @@ pub fn lift_ir(
     blocks.sort_unstable_by_key(|block| block.address);
     let arm64_inputs = if mode == Mode::Arm64 {
         arm64_calls::annotate(report, abi, &mut blocks, symbols);
-        let allow_integer_result = debug
-            .and_then(|function| function.return_type.as_ref())
+        let return_type = debug.and_then(|function| function.return_type.as_ref());
+        let allow_integer_result = return_type
             .is_none_or(|ty| !ty.is_void && ty.representation.is_some_and(|ty| ty.bits(64) <= 64));
-        arm64_abi::annotate(report, entry, &mut blocks, allow_integer_result)
+        let allow_float_result = return_type.is_none_or(|ty| ty.float_bits.is_some());
+        arm64_abi::annotate(
+            report,
+            entry,
+            &mut blocks,
+            allow_integer_result,
+            allow_float_result,
+        )
     } else {
         Vec::new()
     };
@@ -379,6 +413,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                 riscv_result: None,
                 arm64_condition: None,
                 arm64_result: None,
+                arm64_float_result: None,
                 arm64_return_sp_offset: None,
                 arm64_restored_registers: 0,
                 arm64_call: None,
@@ -417,13 +452,21 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             .is_riscv()
             .then(|| riscv::integer_effect(instruction, mode))
             .flatten();
-        let arm64_effect = (mode == Mode::Arm64)
+        let arm64_float = (mode == Mode::Arm64 && instruction.flow == Flow::Next)
+            .then(|| {
+                arm64_values::word(instruction)
+                    .and_then(|word| arm64_float::decode(word, instruction.address))
+            })
+            .flatten();
+        let arm64_effect = (mode == Mode::Arm64 && arm64_float.is_none())
             .then(|| arm64_ir::lift(instruction))
             .flatten();
         let text = match (instruction.flow, report.import_at_transfer(last)) {
             (Flow::Next, _) => {
                 if let Some(effect) = &arm64_effect {
                     effect.to_string()
+                } else if let Some(effect) = arm64_float {
+                    arm64_ir::FloatExpression(effect).to_string()
                 } else if let Some(effect) = &riscv_effect {
                     riscv_ir::render(effect, mode.bitness())
                 } else {
@@ -509,6 +552,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             text,
             indirect_call: indirect_call.cloned(),
             arm64_effect,
+            arm64_float,
             arm64_stack_access: None,
             arm64_sp_offset: None,
             arm64_frame_registers: 0,
@@ -532,6 +576,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             exit,
             arm64_condition,
             arm64_result: None,
+            arm64_float_result: None,
             arm64_return_sp_offset: None,
             arm64_restored_registers: 0,
             arm64_call: None,

@@ -16,6 +16,9 @@ mod stack_writes;
 mod structure;
 mod switches;
 
+pub use crate::decode::arm64_float::{
+    Arm64FloatAddress, Arm64FloatEffect, Arm64FloatIndex, Arm64FloatRegister, Arm64FloatWidth,
+};
 pub use crate::decode::riscv::{
     IntegerEffect as RiscVIntegerEffect, IntegerOperand as RiscVIntegerOperand,
     IntegerOperator as RiscVIntegerOperator,

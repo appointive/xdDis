@@ -416,7 +416,18 @@ impl<'a> Reader<'a, '_> {
                     }
                     _ => None,
                 };
-                DebugType::named(&name, repr, size)
+                let mut ty = DebugType::named(&name, repr, size);
+                if matches!(
+                    encoding,
+                    Some(AttributeValue::Encoding(gimli::DW_ATE_float))
+                ) {
+                    ty.float_bits = match size {
+                        Some(4) => Some(32),
+                        Some(8) => Some(64),
+                        _ => None,
+                    };
+                }
+                ty
             }
             gimli::DW_TAG_pointer_type
             | gimli::DW_TAG_reference_type
@@ -451,6 +462,7 @@ impl<'a> Reader<'a, '_> {
                     target.as_ref().and_then(|ty| ty.representation),
                     target.as_ref().and_then(|ty| ty.size).or(size),
                 );
+                typedef.float_bits = target.as_ref().and_then(|ty| ty.float_bits);
                 typedef.is_void = target.is_some_and(|ty| ty.is_void);
                 typedef
             }

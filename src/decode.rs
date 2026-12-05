@@ -12,6 +12,7 @@ pub(crate) use native::arm64::{
     Arm64AddressTracker, elf_plt_slot as arm64_elf_plt_slot, memory_target as arm64_memory_target,
     unsigned_guard as arm64_unsigned_guard,
 };
+pub(crate) use native::arm64_float;
 pub(crate) use native::arm64_values;
 pub(crate) use native::riscv;
 pub(crate) use render::riscv::gpr as riscv_gpr;

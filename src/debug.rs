@@ -273,6 +273,7 @@ pub struct DebugType {
     pub(crate) representation: Option<ValueType>,
     pub(crate) size: Option<u64>,
     pub(crate) is_void: bool,
+    pub(crate) float_bits: Option<u8>,
 }
 
 impl DebugType {
@@ -284,6 +285,17 @@ impl DebugType {
         self.declaration("")
     }
 
+    pub(crate) fn floating(bits: u8) -> Self {
+        let name = match bits {
+            32 => "float",
+            64 => "double",
+            _ => unreachable!("unsupported scalar floating-point width"),
+        };
+        let mut ty = Self::named(name, None, Some(u64::from(bits / 8)));
+        ty.float_bits = Some(bits);
+        ty
+    }
+
     fn named(name: &str, representation: Option<ValueType>, size: Option<u64>) -> Self {
         let name = name.replace(['$', '\r', '\n'], "_");
         Self {
@@ -291,6 +303,7 @@ impl DebugType {
             representation,
             size,
             is_void: name == "void",
+            float_bits: None,
         }
     }
 
@@ -308,6 +321,7 @@ impl DebugType {
         self.representation = Some(ValueType::Pointer);
         self.size = Some(size);
         self.is_void = false;
+        self.float_bits = None;
         self
     }
 
@@ -317,6 +331,7 @@ impl DebugType {
             &format!("$[{}]", count.map(|n| n.to_string()).unwrap_or_default()),
         );
         self.representation = None;
+        self.float_bits = None;
         self.size = self
             .size
             .zip(count)
