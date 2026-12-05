@@ -237,7 +237,8 @@ impl Effect {
 fn reads_machine(text: &str) -> Option<Option<&str>> {
     if text == READ_FLAGS
         || text.split_once(" = ").is_some_and(|(_, source)| {
-            source.starts_with("__arm64_read_f32(")
+            source.starts_with("__arm64_read_f16(")
+                || source.starts_with("__arm64_read_f32(")
                 || source.starts_with("__arm64_read_f64(")
                 || source.starts_with("__arm64_read_v_bits(")
         })

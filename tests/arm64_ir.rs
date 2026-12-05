@@ -29,6 +29,93 @@ fn with_arm64<T>(words: &[u32], render: impl FnOnce(&Analysis) -> T) -> T {
 }
 
 #[test]
+fn aarch64_decodes_and_lifts_half_precision_scalars() {
+    use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
+
+    let words = [
+        0x1ee1_2800, // fadd h0, h0, h1
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    assert_eq!(ir.blocks[0].operations[0].text, "h0 = fadd.f16 h0, h1");
+    assert_eq!(
+        ir.blocks[0].terminator.arm64_float_result,
+        Some(Arm64FloatWidth::F16)
+    );
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains("_Float16 entry(_Float16 fp_arg_0, _Float16 fp_arg_1)"),
+        "{c}"
+    );
+    assert!(c.contains("return fp_arg_0 + fp_arg_1;"), "{c}");
+    let c = arm64_c(&[0x1ee2_c000, 0xd65f_03c0]).to_string(); // fcvt d0, h0; ret
+    assert!(
+        c.contains("return (double)fp_arg_0;") && !c.contains("__f16"),
+        "{c}"
+    );
+
+    let words = [
+        0x1ee1_2000, // fcmp h0, h1
+        0x1ee3_4440, // fccmp h2, h3, #0, mi
+        0x1ee3_4c00, // fcsel h0, h0, h3, mi
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    assert!(matches!(
+        ir.blocks[0].operations[1].arm64_float,
+        Some(Arm64FloatEffect::ConditionalCompare {
+            condition: "mi",
+            else_nzcv: 0,
+            signaling: false,
+            ..
+        })
+    ));
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains(
+            "nzcv = __nzcv_mi(nzcv) ? __arm64_fcmp16(fp_arg_2, fp_arg_3) : __arm64_nzcv_bits(0x0);"
+        ),
+        "{c}"
+    );
+    assert!(c.contains("return __nzcv_mi(nzcv) ? "), "{c}");
+
+    let words = [
+        0x7c69_d907, // ldr h7, [x8, w9, sxtw #1]
+        0x1ec2_e2f6, // scvtf h22, w23, #8
+        0x1ed8_c083, // fcvtzs w3, h4, #16
+        0x9ee6_00c5, // fmov x5, h6
+        0xd65f_03c0, // ret
+    ];
+    with_arm64(&words, |report| {
+        assert_eq!(report.instructions[&BASE].text, "ldr h7, [x8, w9, sxtw #1]");
+        assert_eq!(report.instructions[&(BASE + 4)].text, "scvtf h22, w23, #8");
+        assert_eq!(report.instructions[&(BASE + 8)].text, "fcvtzs w3, h4, #16");
+        assert_eq!(report.instructions[&(BASE + 12)].text, "fmov x5, h6");
+    });
+    let ir = arm64_ir(&words);
+    assert!(matches!(
+        ir.blocks[0].operations[2].arm64_float,
+        Some(Arm64FloatEffect::ToInteger {
+            fractional_bits: Some(16),
+            ..
+        })
+    ));
+    assert!(ir.blocks[0].operations[3].text.contains("zext.16->64("));
+    assert!(ir.arm64_inputs.iter().any(|input| matches!(
+        input,
+        Arm64Input::FloatRegister {
+            register: 6,
+            raw_bits: true,
+            ..
+        }
+    )));
+    with_arm64(&[0x1ec2_62f6, 0xd65f_03c0], |report| {
+        // A W source cannot use the 40 fractional bits encoded by scale=24.
+        assert!(!report.instructions.contains_key(&BASE));
+    });
+}
+
+#[test]
 fn aarch64_lifts_scalar_fused_arithmetic_and_float_arguments() {
     use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
 
@@ -58,6 +145,7 @@ fn aarch64_lifts_scalar_fused_arithmetic_and_float_arguments() {
             register: 2,
             width: Arm64FloatWidth::F32,
             first_use: BASE,
+            raw_bits: false,
         }
     ));
     let c = arm64_c(&words);

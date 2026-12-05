@@ -145,6 +145,8 @@ fn c_color(token: &str) -> Color32 {
             | "int"
             | "unsigned"
             | "float"
+            | "_Float16"
+            | "__fp16"
             | "double"
             | "uintptr_t"
             | "uint8_t"

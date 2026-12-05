@@ -422,6 +422,14 @@ impl<'a> Reader<'a, '_> {
                     Some(AttributeValue::Encoding(gimli::DW_ATE_float))
                 ) {
                     ty.float_bits = match size {
+                        Some(2)
+                            if matches!(
+                                name.as_str(),
+                                "_Float16" | "__fp16" | "half" | "f16" | "float16" | "float16_t"
+                            ) =>
+                        {
+                            Some(16)
+                        }
                         Some(4) => Some(32),
                         Some(8) => Some(64),
                         _ => None,

@@ -33,6 +33,8 @@ pub enum Arm64Input {
         register: u8,
         width: Arm64FloatWidth,
         first_use: u64,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        raw_bits: bool,
     },
     FloatStack {
         offset: i64,
@@ -49,8 +51,17 @@ impl fmt::Display for Arm64Input {
             } => out.write_str(&Arm64Register::General { index: register }.name(width)),
             Self::Stack { offset, width, .. } => write!(out, "stack[{offset:#x}].{width}"),
             Self::FloatRegister {
-                register, width, ..
-            } => out.write_str(&width.register(register)),
+                register,
+                width,
+                raw_bits,
+                ..
+            } => {
+                write!(out, "{}", width.register(register))?;
+                if raw_bits {
+                    out.write_str(" (bits)")?;
+                }
+                Ok(())
+            }
             Self::FloatStack { offset, width, .. } => {
                 write!(out, "stack[{offset:#x}].f{}", width.bits())
             }
@@ -484,6 +495,7 @@ impl State {
                 destination,
                 integer_width,
                 source,
+                ..
             } => {
                 let value = (operator == "fmov")
                     .then(|| self.float_bits(source).map(Value::Constant))
@@ -1051,18 +1063,25 @@ fn zero_idiom(operator: &str, operands: &[Arm64Operand]) -> bool {
 struct Observations {
     registers: BTreeMap<u8, (u8, u64)>,
     stack: BTreeMap<(i64, u8), u64>,
-    floats: BTreeMap<(u8, Arm64FloatWidth), u64>,
+    floats: BTreeMap<(u8, Arm64FloatWidth), (u64, bool)>,
     float_stack: BTreeMap<(i64, Arm64FloatWidth), u64>,
 }
 
 impl Observations {
-    fn float_register(&mut self, state: &State, register: Arm64FloatRegister, address: u64) {
+    fn float_register(
+        &mut self,
+        state: &State,
+        register: Arm64FloatRegister,
+        address: u64,
+        raw_bits: bool,
+    ) {
         if state.float_inputs & argument_bit(register.index) != 0 {
-            let first = self
+            let entry = self
                 .floats
                 .entry((register.index, register.width))
-                .or_insert(address);
-            *first = (*first).min(address);
+                .or_insert((address, raw_bits));
+            entry.0 = entry.0.min(address);
+            entry.1 &= raw_bits;
         }
     }
 
@@ -1124,7 +1143,7 @@ impl Observations {
                         index,
                         width: argument.value_type.float_width.unwrap(),
                     };
-                    self.float_register(state, register, address);
+                    self.float_register(state, register, address, false);
                     if let Some(FloatOrigin::Register(origin)) = state.float_origin(register) {
                         if origin.index == index {
                             argument.incoming_register = true;
@@ -1202,8 +1221,15 @@ impl Observations {
     fn operation(&mut self, state: &State, operation: &IrOperation, instruction: &Instruction) {
         let address = operation.address;
         if let Some(effect) = operation.arm64_float {
+            let raw_bits = matches!(
+                effect,
+                Arm64FloatEffect::ToInteger {
+                    operator: "fmov",
+                    ..
+                }
+            );
             for register in effect.sources().into_iter().flatten() {
-                self.float_register(state, register, address);
+                self.float_register(state, register, address, raw_bits);
             }
             match effect {
                 Arm64FloatEffect::FromInteger {
@@ -1288,11 +1314,14 @@ impl Observations {
             .chain(
                 self.floats
                     .into_iter()
-                    .map(|((register, width), first_use)| Arm64Input::FloatRegister {
-                        register,
-                        width,
-                        first_use,
-                    }),
+                    .map(
+                        |((register, width), (first_use, raw_bits))| Arm64Input::FloatRegister {
+                            register,
+                            width,
+                            first_use,
+                            raw_bits,
+                        },
+                    ),
             )
             .chain(
                 self.stack

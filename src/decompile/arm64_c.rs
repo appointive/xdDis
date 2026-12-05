@@ -185,26 +185,34 @@ fn parameter_layout(
         .iter()
         .all(|input| {
             layout.iter().any(|arg| {
-                let (location, stack_width, float_width) = match *input {
+                let (location, stack_width, float_width, raw_bits) = match *input {
                     Arm64Input::Register { register, .. } => {
-                        (Location::Register { index: register }, None, None)
+                        (Location::Register { index: register }, None, None, false)
                     }
                     Arm64Input::FloatRegister {
-                        register, width, ..
+                        register,
+                        width,
+                        raw_bits,
+                        ..
                     } => (
                         Location::FloatRegister { index: register },
                         None,
                         Some(width),
+                        raw_bits,
                     ),
                     Arm64Input::Stack { offset, width, .. } => {
-                        (Location::Stack { offset }, Some(width), None)
+                        (Location::Stack { offset }, Some(width), None, false)
                     }
-                    Arm64Input::FloatStack { offset, width, .. } => {
-                        (Location::Stack { offset }, Some(width.bits()), Some(width))
-                    }
+                    Arm64Input::FloatStack { offset, width, .. } => (
+                        Location::Stack { offset },
+                        Some(width.bits()),
+                        Some(width),
+                        false,
+                    ),
                 };
                 arg.location == location
-                    && arg.value_type.float_width == float_width
+                    && (arg.value_type.float_width == float_width
+                        || raw_bits && arg.value_type.float_width.is_some())
                     && stack_width.is_none_or(|width| width == arg.value_type.width)
             })
         })
@@ -970,6 +978,7 @@ impl<'a> Printer<'a> {
                 let read = match widths {
                     1 => "__arm64_read_f32",
                     2 => "__arm64_read_f64",
+                    4 => "__arm64_read_f16",
                     _ => "__arm64_read_v_bits",
                 };
                 push(body, address, format!("{name} = {read}({index});"));
@@ -1609,7 +1618,7 @@ fn reserved_name(name: &str) -> bool {
         || name.starts_with("pair_")
         || name.starts_with("__")
         || name
-            .strip_prefix(['w', 'x', 's', 'd', 'v'])
+            .strip_prefix(['w', 'x', 'h', 's', 'd', 'v'])
             .is_some_and(|tail| tail.parse::<u8>().is_ok())
 }
 

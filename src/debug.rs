@@ -287,6 +287,7 @@ impl DebugType {
 
     pub(crate) fn floating(bits: u8) -> Self {
         let name = match bits {
+            16 => "_Float16",
             32 => "float",
             64 => "double",
             _ => unreachable!("unsupported scalar floating-point width"),

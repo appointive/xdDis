@@ -19,17 +19,19 @@ pub(super) fn width(ty: &DebugType) -> Option<Width> {
 
 pub(super) fn constant(width: Width, bits: u64) -> String {
     let finite = match width {
+        Width::F16 => bits & 0x7c00 != 0x7c00,
         Width::F32 => f32::from_bits(bits as u32).is_finite(),
         Width::F64 => f64::from_bits(bits).is_finite(),
     };
     if !finite {
         return format!("__f{}_from_bits({bits:#x})", width.bits());
     }
-    let mut value = crate::decode::arm64_float::immediate(width, bits);
-    if width == Width::F32 {
-        value.push('f');
+    let value = crate::decode::arm64_float::immediate(width, bits);
+    match width {
+        Width::F16 => format!("(_Float16){value}f"),
+        Width::F32 => format!("{value}f"),
+        Width::F64 => value,
     }
-    value
 }
 
 pub(super) fn result(ir: &IrFunction, report: &Analysis) -> Option<Width> {
@@ -65,6 +67,7 @@ fn width_bit(width: Width) -> u8 {
     match width {
         Width::F32 => 1,
         Width::F64 => 2,
+        Width::F16 => 4,
     }
 }
 
@@ -79,15 +82,18 @@ fn block_text(block: &mut Block) -> impl Iterator<Item = &mut String> {
 }
 
 fn raw_view(text: &str, name: &str, offset: usize) -> Option<Width> {
-    [Width::F32, Width::F64].into_iter().find(|width| {
-        let bits = width.bits();
-        if offset == 0 {
-            text[name.len()..].starts_with(&format!(" = __f{bits}_bits(")) && text.ends_with(");")
-        } else {
-            text[..offset].ends_with(&format!("__f{bits}_from_bits("))
-                && text[offset + name.len()..].starts_with(')')
-        }
-    })
+    [Width::F16, Width::F32, Width::F64]
+        .into_iter()
+        .find(|width| {
+            let bits = width.bits();
+            if offset == 0 {
+                text[name.len()..].starts_with(&format!(" = __f{bits}_bits("))
+                    && text.ends_with(");")
+            } else {
+                text[..offset].ends_with(&format!("__f{bits}_from_bits("))
+                    && text[offset + name.len()..].starts_with(')')
+            }
+        })
 }
 
 impl Registers {
@@ -127,8 +133,9 @@ impl Registers {
         match self.widths[index] {
             1 => Some(("float", Width::F32.register(register))),
             2 => Some(("double", Width::F64.register(register))),
-            3 => Some(("uint64_t", format!("v{index}"))),
-            _ => None,
+            4 => Some(("_Float16", Width::F16.register(register))),
+            0 => None,
+            _ => Some(("uint64_t", format!("v{index}"))),
         }
     }
 
@@ -145,7 +152,7 @@ impl Registers {
     }
 
     fn encode(&self, register: Register, value: &str) -> String {
-        if self.widths[usize::from(register.index)] == 3 {
+        if self.widths[usize::from(register.index)].count_ones() > 1 {
             format!("__f{}_bits({value})", register.width.bits())
         } else {
             value.to_owned()
@@ -161,7 +168,7 @@ pub(super) fn advance_comparison(
         compare @ Some(Effect::Compare {
             signaling: false, ..
         }) => compare,
-        Some(Effect::Compare { .. }) => None,
+        Some(Effect::Compare { .. } | Effect::ConditionalCompare { .. }) => None,
         Some(effect) => {
             let Some(Effect::Compare { left, right, .. }) = previous else {
                 return None;
@@ -215,7 +222,8 @@ pub(super) fn note_general_registers(
         }
         Effect::Compare {
             signaling: true, ..
-        } => return true,
+        }
+        | Effect::ConditionalCompare { .. } => return true,
         Effect::Select { condition, .. } => {
             return !matches!(condition, "al" | "nv") && previous.is_none();
         }
@@ -234,7 +242,7 @@ impl Printer<'_> {
         incoming_reads: u128,
     ) {
         for index in 0..32 {
-            if self.floats.widths[index] != 3 {
+            if self.floats.widths[index].count_ones() <= 1 {
                 continue;
             }
             let name = format!("v{index}");
@@ -308,6 +316,7 @@ impl Printer<'_> {
         name: Option<&str>,
         source_type: Option<DebugType>,
     ) {
+        self.floats.note(register);
         let slot = &mut self.floats.parameters[usize::from(register.index)];
         let value = Variable {
             name: name.map_or_else(|| format!("fp_arg_{}", register.index), str::to_owned),
@@ -350,11 +359,43 @@ impl Printer<'_> {
             .floats
             .storage(index)
             .expect("observed scalar FP register");
-        if self.floats.widths[index] == 3 {
+        if self.floats.widths[index].count_ones() > 1 {
             format!("__f{}_from_bits({name})", register.width.bits())
         } else {
             name
         }
+    }
+
+    fn float_register_bits(&self, register: Register) -> String {
+        let index = usize::from(register.index);
+        let bits = register.width.bits();
+        if self.floats.written & (1 << index) == 0
+            && let Some((position, input_width)) =
+                self.floats.parameters.get(index).copied().flatten()
+        {
+            let value = format!(
+                "__f{}_bits({})",
+                input_width.bits(),
+                self.parameters[position].name
+            );
+            return if input_width > register.width {
+                cast(bits, false, &value)
+            } else {
+                value
+            };
+        }
+        if self.floats.widths[index].count_ones() > 1 {
+            let (_, name) = self
+                .floats
+                .storage(index)
+                .expect("observed scalar FP register");
+            return if bits < 64 {
+                cast(bits, false, &name)
+            } else {
+                name
+            };
+        }
+        format!("__f{bits}_bits({})", self.float_register(register))
     }
 
     pub(super) fn fold_float_return(
@@ -366,20 +407,37 @@ impl Printer<'_> {
         let Some(width) = self.float_result else {
             return;
         };
-        let name = width.register(0);
-        if *value == name
+        let index = 0;
+        let (_, name) = self
+            .floats
+            .storage(index)
+            .expect("observed scalar FP result");
+        let mixed = self.floats.widths[index].count_ones() > 1;
+        let read = if mixed {
+            format!("__f{}_from_bits({name})", width.bits())
+        } else {
+            name.clone()
+        };
+        if *value == read
             && let Some(last) = body.last()
             && let Some((destination, expression)) = last.text.split_once(" = ")
             && destination == name
             && let Some(expression) = expression.strip_suffix(';')
         {
-            *value = expression.to_owned();
-            body.pop();
+            let expression = if mixed {
+                expression
+                    .strip_prefix(&format!("__f{}_bits(", width.bits()))
+                    .and_then(|expression| expression.strip_suffix(')'))
+            } else {
+                Some(expression)
+            };
+            if let Some(expression) = expression {
+                *value = expression.to_owned();
+                body.pop();
+            }
         }
         if straight_line
-            && self.floats.widths[0] == width_bit(width)
-            && let Some((position, input_width)) = self.floats.parameters[0]
-            && input_width == width
+            && let Some((position, input_width)) = self.floats.parameters[index]
             && !body.iter().any(|line| {
                 line.text
                     .split_once(" = ")
@@ -387,9 +445,16 @@ impl Printer<'_> {
             })
         {
             let argument = &self.parameters[position].name;
-            let offsets: Vec<_> = super::super::word_offsets(value, &name).collect();
-            for offset in offsets.into_iter().rev() {
-                value.replace_range(offset..offset + name.len(), argument);
+            if mixed {
+                let input = format!("__f{}_from_bits({name})", input_width.bits());
+                if value.contains(&input) {
+                    *value = value.replace(&input, argument);
+                }
+            } else if input_width == width {
+                let offsets: Vec<_> = super::super::word_offsets(value, &name).collect();
+                for offset in offsets.into_iter().rev() {
+                    value.replace_range(offset..offset + name.len(), argument);
+                }
             }
         }
     }
@@ -451,7 +516,7 @@ impl Printer<'_> {
     ) -> (String, String) {
         let right = right.map_or_else(
             || {
-                if left.width == Width::F32 {
+                if left.width != Width::F64 {
                     "0.0f"
                 } else {
                     "0.0"
@@ -484,8 +549,8 @@ impl Printer<'_> {
                 let value = match operator {
                     "fmov" => source,
                     "fneg" => format!("-{source}"),
-                    "fabs" => format!("fabs{suffix}({source})"),
-                    "fsqrt" => format!("sqrt{suffix}({source})"),
+                    "fabs" if bits != 16 => format!("fabs{suffix}({source})"),
+                    "fsqrt" if bits != 16 => format!("sqrt{suffix}({source})"),
                     "fcvt" => format!("({}){source}", destination.width.name()),
                     _ => format!("__arm64_{operator}{bits}({source})"),
                 };
@@ -519,7 +584,7 @@ impl Printer<'_> {
             } => {
                 let (left, right, addend) = (read(left), read(right), read(addend));
                 let bits = destination.width.bits();
-                let value = if operator == "fmadd" {
+                let value = if operator == "fmadd" && bits != 16 {
                     let suffix = if bits == 32 { "f" } else { "" };
                     format!("fma{suffix}({left}, {right}, {addend})")
                 } else {
@@ -547,6 +612,26 @@ impl Printer<'_> {
                 }
                 return;
             }
+            Effect::ConditionalCompare {
+                left,
+                right,
+                condition,
+                else_nzcv,
+                signaling,
+            } => {
+                let bits = left.width.bits();
+                let (left, right) = self.float_comparison_operands(left, Some(right));
+                let mnemonic = if signaling { "fcmpe" } else { "fcmp" };
+                let compare = format!("__arm64_{mnemonic}{bits}({left}, {right})");
+                let value = if matches!(condition, "al" | "nv") {
+                    compare
+                } else {
+                    let condition = super::flag_test(condition);
+                    format!("{condition} ? {compare} : __arm64_nzcv_bits({else_nzcv:#x})")
+                };
+                push(body, address, format!("nzcv = {value};"));
+                return;
+            }
             Effect::Select {
                 destination,
                 left,
@@ -568,11 +653,12 @@ impl Printer<'_> {
                 destination,
                 source,
                 integer_width,
+                fractional_bits,
             } => {
                 let source = General::scalar_fp_gpr(source, false);
                 let value = if operator == "fmov" {
                     let source = self.register(source, integer_width);
-                    format!("__f{integer_width}_from_bits({source})")
+                    format!("__f{}_from_bits({source})", destination.width.bits())
                 } else {
                     let signed = operator == "scvtf";
                     let value_type = if signed {
@@ -588,7 +674,14 @@ impl Printer<'_> {
                         || cast(integer_width, signed, &self.register(source, integer_width)),
                         |parameter| parameter.name.clone(),
                     );
-                    format!("({}){source}", destination.width.name())
+                    if let Some(bits) = fractional_bits {
+                        format!(
+                            "__arm64_{operator}_i{integer_width}_f{}_fixed({source}, {bits})",
+                            destination.width.bits()
+                        )
+                    } else {
+                        format!("({}){source}", destination.width.name())
+                    }
                 };
                 (destination, value)
             }
@@ -597,11 +690,16 @@ impl Printer<'_> {
                 destination,
                 integer_width,
                 source,
+                fractional_bits,
             } => {
                 let value = read(source);
                 let bits = source.width.bits();
                 let value = if operator == "fmov" {
-                    format!("__f{bits}_bits({value})")
+                    self.float_register_bits(source)
+                } else if let Some(fractional_bits) = fractional_bits {
+                    format!(
+                        "__arm64_{operator}_f{bits}_i{integer_width}_fixed({value}, {fractional_bits})"
+                    )
                 } else {
                     format!("__arm64_{operator}_f{bits}_i{integer_width}({value})")
                 };

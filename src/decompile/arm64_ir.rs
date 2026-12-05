@@ -729,6 +729,20 @@ impl fmt::Display for FloatExpression {
                 let right = right.map_or_else(|| "0.0".to_owned(), |reg| reg.to_string());
                 write!(out, "nzcv = {} {left}, {right}", operator(name, left.width))
             }
+            ConditionalCompare {
+                left,
+                right,
+                condition,
+                else_nzcv,
+                signaling,
+            } => {
+                let name = if signaling { "fccmpe" } else { "fccmp" };
+                write!(
+                    out,
+                    "nzcv = {} {condition}, {left}, {right}, {else_nzcv:#x}",
+                    operator(name, left.width)
+                )
+            }
             Select {
                 destination,
                 left,
@@ -746,22 +760,43 @@ impl fmt::Display for FloatExpression {
                 destination,
                 source,
                 integer_width,
+                fractional_bits,
             } => {
                 let source = Arm64Register::scalar_fp_gpr(source, false).name(integer_width);
+                let mode = if fractional_bits.is_some() {
+                    "_fixed"
+                } else {
+                    ""
+                };
                 write!(
                     out,
-                    "{destination} = {name}.{integer_width}->f{} {source}",
+                    "{destination} = {name}{mode}.{integer_width}->f{} {source}",
                     destination.width.bits()
-                )
+                )?;
+                if let Some(bits) = fractional_bits {
+                    write!(out, ", {bits}")?;
+                }
+                Ok(())
             }
             ToInteger {
                 operator: name,
                 destination,
                 integer_width,
                 source,
+                fractional_bits,
             } => {
                 let destination = Arm64Register::scalar_fp_gpr(destination, false);
-                let compute = format!("{name}.f{}->{integer_width} {source}", source.width.bits());
+                let mut compute = if let Some(bits) = fractional_bits {
+                    format!(
+                        "{name}_fixed.f{}->{integer_width} {source}, {bits}",
+                        source.width.bits()
+                    )
+                } else {
+                    format!("{name}.f{}->{integer_width} {source}", source.width.bits())
+                };
+                if name == "fmov" && source.width.bits() < integer_width {
+                    compute = format!("zext.{}->{integer_width}({compute})", source.width.bits());
+                }
                 match (destination, integer_width) {
                     (Arm64Register::Zero, _) => write!(out, "discard({compute})"),
                     (_, 32) => write!(out, "{} = zext.32->64({compute})", destination.name(64)),

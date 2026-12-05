@@ -683,6 +683,7 @@ fn primitive_type(primitive: pdb::PrimitiveType) -> Option<DebugType> {
     };
     let mut ty = DebugType::named(name, sign.and_then(|sign| integer(size, sign)), Some(size));
     ty.float_bits = match primitive.kind {
+        F16 => Some(16),
         F32 | F32PP => Some(32),
         F64 => Some(64),
         _ => None,

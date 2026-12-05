@@ -8,6 +8,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Arm64FloatWidth {
+    F16,
     F32,
     F64,
 }
@@ -15,6 +16,7 @@ pub enum Arm64FloatWidth {
 impl Arm64FloatWidth {
     pub(crate) fn from_bits(bits: u8) -> Option<Self> {
         match bits {
+            16 => Some(Self::F16),
             32 => Some(Self::F32),
             64 => Some(Self::F64),
             _ => None,
@@ -23,18 +25,25 @@ impl Arm64FloatWidth {
 
     pub fn bits(self) -> u8 {
         match self {
+            Self::F16 => 16,
             Self::F32 => 32,
             Self::F64 => 64,
         }
     }
     pub fn name(self) -> &'static str {
         match self {
+            Self::F16 => "_Float16",
             Self::F32 => "float",
             Self::F64 => "double",
         }
     }
     pub fn register(self, index: u8) -> String {
-        format!("{}{index}", if self == Self::F32 { 's' } else { 'd' })
+        let prefix = match self {
+            Self::F16 => 'h',
+            Self::F32 => 's',
+            Self::F64 => 'd',
+        };
+        format!("{prefix}{index}")
     }
 }
 
@@ -111,6 +120,13 @@ pub enum Arm64FloatEffect {
         right: Option<Arm64FloatRegister>,
         signaling: bool,
     },
+    ConditionalCompare {
+        left: Arm64FloatRegister,
+        right: Arm64FloatRegister,
+        condition: &'static str,
+        else_nzcv: u8,
+        signaling: bool,
+    },
     Select {
         destination: Arm64FloatRegister,
         left: Arm64FloatRegister,
@@ -122,12 +138,16 @@ pub enum Arm64FloatEffect {
         destination: Arm64FloatRegister,
         source: u8,
         integer_width: u8,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fractional_bits: Option<u8>,
     },
     ToInteger {
         operator: &'static str,
         destination: u8,
         integer_width: u8,
         source: Arm64FloatRegister,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        fractional_bits: Option<u8>,
     },
     Load {
         destination: Arm64FloatRegister,
@@ -163,9 +183,9 @@ impl Arm64FloatEffect {
             Self::Unary { source, .. } | Self::ToInteger { source, .. } => {
                 [some(source), None, None]
             }
-            Self::Binary { left, right, .. } | Self::Select { left, right, .. } => {
-                [some(left), some(right), None]
-            }
+            Self::Binary { left, right, .. }
+            | Self::Select { left, right, .. }
+            | Self::ConditionalCompare { left, right, .. } => [some(left), some(right), None],
             Self::Fused {
                 left,
                 right,
@@ -189,6 +209,7 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
     let width = match (word >> 22) & 3 {
         0 => F32,
         1 => F64,
+        3 => F16,
         _ => return None,
     };
     let rd = (word & 31) as u8;
@@ -204,13 +225,16 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
             1 => ("fabs", width),
             2 => ("fneg", width),
             3 => ("fsqrt", width),
-            4 if width == F64 => ("fcvt", F32),
-            5 if width == F32 => ("fcvt", F64),
+            4 if width != F32 => ("fcvt", F32),
+            5 if width != F64 => ("fcvt", F64),
+            7 if width != F16 => ("fcvt", F16),
             8 => ("frintn", width),
             9 => ("frintp", width),
             10 => ("frintm", width),
             11 => ("frintz", width),
             12 => ("frinta", width),
+            14 => ("frintx", width),
+            15 => ("frinti", width),
             _ => return None,
         };
         return Some(Unary {
@@ -252,6 +276,15 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
             signaling: word & 16 != 0,
         });
     }
+    if word & 0xff20_0c00 == 0x1e20_0400 {
+        return Some(ConditionalCompare {
+            left: source,
+            right,
+            condition: CONDITIONS[((word >> 12) & 15) as usize],
+            else_nzcv: (word & 15) as u8,
+            signaling: word & 16 != 0,
+        });
+    }
     if word & 0xff20_0c00 == 0x1e20_0c00 {
         return Some(Select {
             destination,
@@ -266,12 +299,37 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
         let fraction = u64::from(imm & 15);
         let sign = u64::from(imm >> 7);
         let bits = match width {
+            F16 => sign << 15 | ((exponent + 15) as u64) << 10 | fraction << 6,
             F32 => sign << 31 | ((exponent + 127) as u64) << 23 | fraction << 19,
             F64 => sign << 63 | ((exponent + 1023) as u64) << 52 | fraction << 48,
         };
         return Some(Immediate { destination, bits });
     }
     let integer_width = if word >> 31 == 0 { 32 } else { 64 };
+    if word & 0x7f20_0000 == 0x1e00_0000 {
+        let fractional_bits = 64 - ((word >> 10) & 63) as u8;
+        if fractional_bits > integer_width {
+            return None;
+        }
+        let fractional_bits = Some(fractional_bits);
+        return match (word >> 16) & 31 {
+            op @ (2 | 3) => Some(FromInteger {
+                operator: if op == 2 { "scvtf" } else { "ucvtf" },
+                destination,
+                source: rn,
+                integer_width,
+                fractional_bits,
+            }),
+            op @ (24 | 25) => Some(ToInteger {
+                operator: if op == 24 { "fcvtzs" } else { "fcvtzu" },
+                destination: rd,
+                source,
+                integer_width,
+                fractional_bits,
+            }),
+            _ => None,
+        };
+    }
     match word & 0x7f3f_fc00 {
         code @ (0x1e22_0000 | 0x1e23_0000) => Some(FromInteger {
             operator: if code & (1 << 16) == 0 {
@@ -282,30 +340,44 @@ pub(crate) fn decode(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
             destination,
             source: rn,
             integer_width,
+            fractional_bits: None,
         }),
-        code @ (0x1e38_0000 | 0x1e39_0000) => Some(ToInteger {
-            operator: if code & (1 << 16) == 0 {
-                "fcvtzs"
-            } else {
-                "fcvtzu"
-            },
-            destination: rd,
-            source,
-            integer_width,
-        }),
-        0x1e26_0000 if integer_width == width.bits() => Some(ToInteger {
+        0x1e26_0000 if width == F16 || integer_width == width.bits() => Some(ToInteger {
             operator: "fmov",
             destination: rd,
             source,
             integer_width,
+            fractional_bits: None,
         }),
-        0x1e27_0000 if integer_width == width.bits() => Some(FromInteger {
+        0x1e27_0000 if width == F16 || integer_width == width.bits() => Some(FromInteger {
             operator: "fmov",
             destination,
             source: rn,
             integer_width,
+            fractional_bits: None,
         }),
-        _ => None,
+        code => {
+            let operator = match code {
+                0x1e20_0000 => "fcvtns",
+                0x1e21_0000 => "fcvtnu",
+                0x1e24_0000 => "fcvtas",
+                0x1e25_0000 => "fcvtau",
+                0x1e28_0000 => "fcvtps",
+                0x1e29_0000 => "fcvtpu",
+                0x1e30_0000 => "fcvtms",
+                0x1e31_0000 => "fcvtmu",
+                0x1e38_0000 => "fcvtzs",
+                0x1e39_0000 => "fcvtzu",
+                _ => return None,
+            };
+            Some(ToInteger {
+                operator,
+                destination: rd,
+                source,
+                integer_width,
+                fractional_bits: None,
+            })
+        }
     }
 }
 
@@ -356,6 +428,7 @@ fn decode_memory(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
         )
     } else {
         let width = match size {
+            1 => F16,
             2 => F32,
             3 => F64,
             _ => return None,
@@ -421,9 +494,22 @@ fn decode_memory(word: u32, pc: u64) -> Option<Arm64FloatEffect> {
 
 pub(crate) fn immediate(width: Arm64FloatWidth, bits: u64) -> String {
     match width {
+        Arm64FloatWidth::F16 => format!("{:?}", widen_half(bits as u16)),
         Arm64FloatWidth::F32 => format!("{:?}", f32::from_bits(bits as u32)),
         Arm64FloatWidth::F64 => format!("{:?}", f64::from_bits(bits)),
     }
+}
+
+fn widen_half(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exponent = u32::from((bits >> 10) & 31);
+    let fraction = u32::from(bits & 1023);
+    if exponent == 0 {
+        let magnitude = f32::from(bits & 1023) * (1.0 / 16_777_216.0);
+        return f32::from_bits(magnitude.to_bits() | sign);
+    }
+    let exponent = if exponent == 31 { 255 } else { exponent + 112 };
+    f32::from_bits(sign | exponent << 23 | fraction << 13)
 }
 
 fn gpr(index: u8, width: u8) -> String {
@@ -526,6 +612,16 @@ impl fmt::Display for Arm64FloatEffect {
                     out.write_str("#0.0")
                 }
             }
+            ConditionalCompare {
+                left,
+                right,
+                condition,
+                else_nzcv,
+                signaling,
+            } => {
+                let mnemonic = if signaling { "fccmpe" } else { "fccmp" };
+                write!(out, "{mnemonic} {left}, {right}, #{else_nzcv}, {condition}")
+            }
             Select {
                 destination,
                 left,
@@ -537,21 +633,35 @@ impl fmt::Display for Arm64FloatEffect {
                 destination,
                 source,
                 integer_width,
-            } => write!(
-                out,
-                "{operator} {destination}, {}",
-                gpr(source, integer_width)
-            ),
+                fractional_bits,
+            } => {
+                write!(
+                    out,
+                    "{operator} {destination}, {}",
+                    gpr(source, integer_width)
+                )?;
+                if let Some(bits) = fractional_bits {
+                    write!(out, ", #{bits}")?;
+                }
+                Ok(())
+            }
             ToInteger {
                 operator,
                 destination,
                 source,
                 integer_width,
-            } => write!(
-                out,
-                "{operator} {}, {source}",
-                gpr(destination, integer_width)
-            ),
+                fractional_bits,
+            } => {
+                write!(
+                    out,
+                    "{operator} {}, {source}",
+                    gpr(destination, integer_width)
+                )?;
+                if let Some(bits) = fractional_bits {
+                    write!(out, ", #{bits}")?;
+                }
+                Ok(())
+            }
             Load {
                 destination: first,
                 second,
