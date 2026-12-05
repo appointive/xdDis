@@ -634,7 +634,7 @@ pub(crate) fn memory_operand(word: u32, bytes: u8) -> Option<(Offset, Option<i64
                 Offset::Register {
                     reg: bits(word, 16, 5) as u8,
                     option,
-                    shift: (bits(word, 12, 1) * bits(word, 30, 2)) as u8,
+                    shift: (bits(word, 12, 1) * bytes.trailing_zeros()) as u8,
                 },
                 None,
             ))

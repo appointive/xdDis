@@ -29,6 +29,88 @@ fn with_arm64<T>(words: &[u32], render: impl FnOnce(&Analysis) -> T) -> T {
 }
 
 #[test]
+fn aarch64_lifts_neon_vectors_and_scalar_reductions() {
+    use xddis::decompile::{
+        Arm64FloatWidth, Arm64VectorEffect, Arm64VectorKind, Arm64VectorLayout,
+    };
+
+    let words = [
+        0x4e21_d400, // fadd v0.4s, v0.4s, v1.4s
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    let shape = Arm64VectorLayout {
+        lane_bits: 32,
+        lanes: 4,
+    };
+    assert!(matches!(
+        ir.blocks[0].operations[0].arm64_vector,
+        Some(Arm64VectorEffect::Binary { operator: "fadd", shape: lanes, element: Arm64VectorKind::Float, .. }) if lanes == shape
+    ));
+    assert_eq!(ir.blocks[0].terminator.arm64_vector_result, Some(shape));
+    assert_eq!(ir.arm64_inputs.len(), 2);
+    assert!(matches!(
+        ir.arm64_inputs[0],
+        Arm64Input::VectorRegister { register: 0, .. }
+    ));
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains("__neon_vec128 entry(") && c.contains("__neon_fadd_f32x4("),
+        "{c}"
+    );
+
+    let words = [
+        0xffff_ffff, // No supported encoding
+        0x7e30_d800, // faddp s0, v0.2s
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    assert!(ir.blocks.iter().any(|block| block.recovered
+        && block.terminator.arm64_float_result == Some(Arm64FloatWidth::F32)));
+
+    let words = [
+        0x6e21_dc00, // fmul v0.4s, v0.4s, v1.4s
+        0x7e30_d800, // faddp s0, v0.2s
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    assert_eq!(
+        ir.blocks[0].terminator.arm64_float_result,
+        Some(Arm64FloatWidth::F32)
+    );
+    assert!(ir.blocks[0].terminator.arm64_vector_result.is_none());
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains("float entry(") && c.contains("__neon_as_f32(v0)"),
+        "{c}"
+    );
+}
+
+#[test]
+fn aarch64_preserves_neon_pair_registers_index_scaling_and_partial_lane_writes() {
+    let words = [
+        0x3ce4_7862, // ldr q2, [x3, x4, lsl #4]
+        0xad41_1440, // ldp q0, q5, [x2, #32]
+        0x0d40_0c00, // ld1 {v0.b}[3], [x0]
+        0xd65f_03c0, // ret
+    ];
+    with_arm64(&words, |report| {
+        assert_eq!(report.instructions[&BASE].text, "ldr q2, [x3, x4, lsl #4]");
+        assert_eq!(
+            report.instructions[&(BASE + 4)].text,
+            "ldp q0, q5, [x2, #32]"
+        );
+    });
+    let ir = arm64_ir(&words);
+    assert_eq!(
+        ir.blocks[0].operations[1].text,
+        "v0, v5 = load_vec.128 [x2 + 0x20]"
+    );
+    let c = arm64_c(&words).to_string();
+    assert!(c.contains("return __neon_load_lane8(arg_0, v0, 3);"), "{c}");
+}
+
+#[test]
 fn aarch64_decodes_and_lifts_half_precision_scalars() {
     use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
 

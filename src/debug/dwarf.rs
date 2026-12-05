@@ -45,6 +45,7 @@ pub(super) fn read(image: &object::File<'_>) -> Result<Option<BTreeMap<u64, Debu
         dwarf: &dwarf,
         units,
         x64: image.is_64(),
+        arm64: image.architecture() == object::Architecture::Aarch64,
     };
     Ok(Some(reader.functions()?))
 }
@@ -53,6 +54,7 @@ struct Reader<'a, 'd> {
     dwarf: &'d gimli::Dwarf<Data<'a>>,
     units: Vec<Unit<Data<'a>>>,
     x64: bool,
+    arm64: bool,
 }
 
 impl<'a> Reader<'a, '_> {
@@ -471,6 +473,7 @@ impl<'a> Reader<'a, '_> {
                     target.as_ref().and_then(|ty| ty.size).or(size),
                 );
                 typedef.float_bits = target.as_ref().and_then(|ty| ty.float_bits);
+                typedef.neon_vector = target.as_ref().is_some_and(|ty| ty.neon_vector);
                 typedef.is_void = target.is_some_and(|ty| ty.is_void);
                 typedef
             }
@@ -522,6 +525,16 @@ impl<'a> Reader<'a, '_> {
                         }),
                     };
                     dimensions.push(count);
+                }
+                if self.arm64
+                    && matches!(
+                        entry.attr_value(gimli::DW_AT_GNU_vector)?,
+                        Some(AttributeValue::Flag(true))
+                    )
+                    && let [Some(count)] = dimensions.as_slice()
+                    && element.size.and_then(|size| size.checked_mul(*count)) == Some(16)
+                {
+                    return Ok(Some(DebugType::neon_vector()));
                 }
                 for count in dimensions.into_iter().rev() {
                     element = element.array(count);

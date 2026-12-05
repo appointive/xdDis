@@ -131,7 +131,7 @@ Run `xddis <command> --help` for the options available to each command. Use `--e
 | Architecture | Binary formats | IR | C pseudocode |
 | --- | --- | --- | --- |
 | x86 and x86-64 | PE, ELF, Mach-O, raw | Lifted operations and control flow | Yes |
-| AArch64 | PE, ELF, Mach-O, raw | Typed scalar integer and floating-point operations, memory access, and control flow | Scalar integer and floating-point operations with structured control flow |
+| AArch64 | PE, ELF, Mach-O, raw | Typed scalar arithmetic, selected NEON operations, memory access, and control flow | Scalar and selected NEON operations with structured control flow |
 | RISC-V 32 and 64 | ELF, raw | Typed integer operations and control flow | Integer operations and structured control flow |
 | LoongArch64 | ELF, raw | Control flow with assembly | — |
 | eBPF (little-endian) | Raw, linked and relocatable ELF | Control flow with assembly | — |
@@ -176,6 +176,8 @@ AArch64 C pseudocode uses those observations to show integer arguments, return e
 The AArch64 decoder and IR also cover scalar `_Float16`, `float`, and `double` arithmetic, fused multiply-add, comparisons, selects, conversions, and loads and stores. The C view can recover floating-point arguments and returns, and matching DWARF or PDB data supplies declared types and argument names. Comparisons preserve the distinction between ordered and unordered inputs, including the fallback flags of conditional compares. Fixed-point conversions and operations with architecture-specific rounding remain explicit intrinsics.
 
 AArch64 calls with fixed scalar signatures can use matching DWARF or PDB data and recognized versioned glibc imports. The IR records integer and floating-point argument registers, outgoing stack offsets, known constants, and the result register. The C view can forward arguments through register moves, show typed scalar stack slots, and render ordinary or tail calls, including the packed stack layout used on macOS. An unproven signature or tail transfer keeps its machine-level representation.
+
+The AArch64 NEON IR records element widths, lane counts, accumulator reads, transfers, and memory writeback. The C view renders vector loops and scalar tails using intrinsic operations over the shared SIMD register file. Matching DWARF can name and type fixed calls with 128-bit vector arguments and returns when the vector arguments fit in registers.
 
 For fixed AArch64 call frames, the C view can omit verified register saves, frame setup, and stack adjustments. It can place outgoing constants in the call expression and represent independently written outgoing arguments as C variables. The renderer keeps explicit memory when an alias may escape or when code reads a stack area that a callee may overwrite. The disassembly and IR retain the underlying instructions.
 

@@ -18,6 +18,9 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     let rd = bits(word, 0, 5);
     let rn = bits(word, 5, 5);
     let next = |text| Decoded::new(4, text, Flow::Next);
+    if let Some(effect) = crate::decode::arm64_vector::decode(word, address) {
+        return Some(next(effect.to_string()).memory(effect.memory_target()));
+    }
     if let Some(effect) = crate::decode::arm64_float::decode(word, address) {
         let target = match effect {
             crate::decode::arm64_float::Arm64FloatEffect::Load {
@@ -154,9 +157,6 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
         );
     }
     if let Some(text) = load_store(word, rd, rn) {
-        return Some(next(text));
-    }
-    if let Some(text) = simd(word, rd, rn) {
         return Some(next(text));
     }
     if word & 0x1fe0_0000 == 0x0b20_0000 {
@@ -356,70 +356,6 @@ fn load_store(word: u32, rt: u32, rn: u32) -> Option<String> {
         reg(rt, wide, false),
         reg(bits(word, 10, 5), wide, false)
     ))
-}
-
-fn simd(word: u32, rd: u32, rn: u32) -> Option<String> {
-    let q = bits(word, 30, 1);
-    let size = bits(word, 22, 2);
-    let wide = q != 0;
-    if matches!(word & 0xbf20_fc00, 0x0e20_8400 | 0x2e20_8400) {
-        let name = if bits(word, 29, 1) == 0 { "add" } else { "sub" };
-        if size == 3 && !wide {
-            return None;
-        }
-        let arrangement = format!(
-            "{}{}",
-            (8 << q) >> size,
-            ["b", "h", "s", "d"][size as usize]
-        );
-        return Some(format!(
-            "{name} v{rd}.{arrangement}, v{rn}.{arrangement}, v{}.{arrangement}",
-            bits(word, 16, 5)
-        ));
-    }
-    if word & 0xbfe0_fc00 == 0x0e00_3c00 {
-        let imm = bits(word, 16, 5);
-        let element = imm.trailing_zeros() as usize;
-        if element > 3 || wide != (element == 3) {
-            return None;
-        }
-        let lane = imm >> (element + 1);
-        return Some(format!(
-            "umov {}, v{rn}.{}[{lane}]",
-            reg(rd, wide, false),
-            ["b", "h", "s", "d"][element]
-        ));
-    }
-    if word & 0xbfbf_f000 == 0x0c00_7000 {
-        let name = if word & 0x0040_0000 == 0 {
-            "st1"
-        } else {
-            "ld1"
-        };
-        let size = bits(word, 10, 2);
-        let arrangement = format!(
-            "{}{}",
-            (8 << q) >> size,
-            ["b", "h", "s", "d"][size as usize]
-        );
-        return Some(format!(
-            "{name} {{v{rd}.{arrangement}}}, [{}]",
-            reg(rn, true, true)
-        ));
-    }
-    if word & 0xbfbf_e000 == 0x0d00_0000 {
-        let name = if word & 0x0040_0000 == 0 {
-            "st1"
-        } else {
-            "ld1"
-        };
-        let lane = q << 3 | bits(word, 10, 3);
-        return Some(format!(
-            "{name} {{v{rd}.b}}[{lane}], [{}]",
-            reg(rn, true, true)
-        ));
-    }
-    None
 }
 
 fn shifted_register(word: u32, rd: u32, rn: u32, wide: bool) -> Option<String> {

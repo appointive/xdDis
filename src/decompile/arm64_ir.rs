@@ -664,6 +664,168 @@ impl Arm64Address {
     }
 }
 
+pub(super) struct VectorExpression(pub super::Arm64VectorEffect);
+
+impl fmt::Display for VectorExpression {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        use super::{Arm64VectorEffect::*, Arm64VectorMemory, Arm64VectorSource};
+
+        let source = |source, lane_bits| match source {
+            Arm64VectorSource::General { index } => Arm64Register::scalar_fp_gpr(index, false)
+                .name(if lane_bits == 64 { 64 } else { 32 }),
+            Arm64VectorSource::Lane { index, lane } => format!("v{index}[{lane}]"),
+        };
+        match self.0 {
+            Binary {
+                operator,
+                shape,
+                element,
+                destination,
+                left,
+                right,
+                accumulator,
+            } => {
+                write!(
+                    out,
+                    "v{destination} = {operator}.{}{}x{} ",
+                    element.prefix(),
+                    shape.lane_bits,
+                    shape.lanes
+                )?;
+                if accumulator {
+                    write!(out, "v{destination}, ")?;
+                }
+                write!(out, "v{left}, v{right}")
+            }
+            Immediate {
+                destination,
+                shape,
+                lane_value,
+                ..
+            } => {
+                write!(
+                    out,
+                    "v{destination} = splat.u{}x{} {lane_value:#x}",
+                    shape.lane_bits, shape.lanes
+                )
+            }
+            Broadcast {
+                destination,
+                shape,
+                source: input,
+            } => {
+                write!(
+                    out,
+                    "v{destination} = splat.u{}x{} {}",
+                    shape.lane_bits,
+                    shape.lanes,
+                    source(input, shape.lane_bits)
+                )
+            }
+            Insert {
+                destination,
+                lane,
+                lane_bits,
+                source: input,
+            } => {
+                write!(
+                    out,
+                    "v{destination} = insert.u{lane_bits} v{destination}, {lane}, {}",
+                    source(input, lane_bits)
+                )
+            }
+            ExtractBytes {
+                destination,
+                left,
+                right,
+                shape,
+                offset,
+            } => {
+                write!(
+                    out,
+                    "v{destination} = ext.b8x{} v{left}, v{right}, {offset}",
+                    shape.lanes
+                )
+            }
+            Extract {
+                destination,
+                width,
+                source,
+                lane_bits,
+                lane,
+                signed,
+            } => {
+                let operation = if signed {
+                    "extract_signed"
+                } else {
+                    "extract_unsigned"
+                };
+                let target = Arm64Register::scalar_fp_gpr(destination, false);
+                let expression = format!("{operation}.{lane_bits}->{width} v{source}[{lane}]");
+                match (target, width) {
+                    (Arm64Register::Zero, _) => write!(out, "discard({expression})"),
+                    (_, 32) => write!(out, "{} = zext.32->64({expression})", target.name(64)),
+                    _ => write!(out, "{} = {expression}", target.name(64)),
+                }
+            }
+            Reduce {
+                operator,
+                destination,
+                shape,
+                source,
+                element,
+            } => {
+                write!(
+                    out,
+                    "v{destination} = {operator}.{}{}x{} v{source}",
+                    element.prefix(),
+                    shape.lane_bits,
+                    shape.lanes
+                )
+            }
+            Memory {
+                load,
+                first,
+                count,
+                second,
+                format,
+                address,
+                post_register,
+                ..
+            } => {
+                let address = Arm64Address::from(address);
+                if let Arm64VectorMemory::Lane { lane_bits, lane } = format {
+                    if load {
+                        write!(
+                            out,
+                            "v{first} = load_lane.{lane_bits} {address}, v{first}, {lane}"
+                        )?;
+                    } else {
+                        write!(out, "store_lane.{lane_bits} {address}, v{first}, {lane}")?;
+                    }
+                } else {
+                    let regs = super::Arm64VectorEffect::registers(first, count, second)
+                        .map(|index| format!("v{index}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    if load {
+                        write!(out, "{regs} = load_vec.{} {address}", format.bits())?;
+                    } else {
+                        write!(out, "store_vec.{} {address}, {regs}", format.bits())?;
+                    }
+                }
+                address.render_writeback(out)?;
+                if let (Some(index), Arm64Address::Base { base, .. }) = (post_register, address) {
+                    let base = base.name(64);
+                    let offset = Arm64Register::scalar_fp_gpr(index, false).name(64);
+                    write!(out, "; {base} = {base} + {offset}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(super) struct FloatExpression(pub super::Arm64FloatEffect);
 
 impl fmt::Display for FloatExpression {

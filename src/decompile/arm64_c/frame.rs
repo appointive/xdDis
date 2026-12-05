@@ -4,8 +4,8 @@ use crate::{
     decode::{Instruction, arm64_values as cpu},
     decompile::{
         Arm64Address, Arm64Call, Arm64CallLocation, Arm64Effect, Arm64FloatEffect, Arm64FloatWidth,
-        Arm64Input, Arm64Operand, Arm64Predicate, Arm64StackAccess, IrExit, IrFunction,
-        IrOperation,
+        Arm64Input, Arm64Operand, Arm64Predicate, Arm64StackAccess, Arm64VectorEffect,
+        Arm64VectorSource, IrExit, IrFunction, IrOperation,
     },
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -104,6 +104,29 @@ impl Frame {
         }
 
         for operation in operations {
+            if let Some(effect) = operation.arm64_vector {
+                let general = match effect {
+                    Arm64VectorEffect::Memory { .. } => return None,
+                    Arm64VectorEffect::Broadcast {
+                        source: Arm64VectorSource::General { index },
+                        ..
+                    }
+                    | Arm64VectorEffect::Insert {
+                        source: Arm64VectorSource::General { index },
+                        ..
+                    }
+                    | Arm64VectorEffect::Extract {
+                        destination: index, ..
+                    } => Some(index),
+                    _ => None,
+                };
+                if general.is_some_and(|index| {
+                    register_bit(Register::scalar_fp_gpr(index, false)) & protected != 0
+                }) {
+                    return None;
+                }
+                continue;
+            }
             if operation.arm64_redundant_float_store {
                 frame.omit_instructions.insert(operation.address);
                 continue;

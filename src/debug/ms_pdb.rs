@@ -641,6 +641,7 @@ impl Reader<'_, '_, '_, '_> {
                     size: None,
                     is_void: false,
                     float_bits: None,
+                    neon_vector: false,
                 }
             }
             _ => return None,

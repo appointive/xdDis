@@ -19,7 +19,8 @@ impl Registers {
                     argument.value_type.width.max(32),
                 ),
                 Arm64CallLocation::Stack { .. } => self.note(Register::StackPointer, 64),
-                Arm64CallLocation::FloatRegister { .. } => {}
+                Arm64CallLocation::FloatRegister { .. }
+                | Arm64CallLocation::VectorRegister { .. } => {}
             }
         }
         if let Some(result) = call
@@ -38,7 +39,10 @@ impl Printer<'_> {
         let mut clobbers = cpu::CALL_CLOBBERS;
         let mut float_clobbers = FLOAT_CALL_CLOBBERS;
         if let Some(result) = &call.result {
-            if let Some(width) = result.float_width {
+            if result.vector {
+                push(body, address, format!("v0 = {expression};"));
+                float_clobbers &= !1;
+            } else if let Some(width) = result.float_width {
                 self.assign_float(
                     body,
                     address,
@@ -71,7 +75,9 @@ impl Printer<'_> {
         let expression = self.call_expression(call);
         if self.result_type.is_some_and(|ty| ty.is_void) || call.result.is_none() {
             push(body, address, format!("{expression};"));
-            let value = if (self.result_width.is_some() || self.float_result.is_some())
+            let value = if (self.result_width.is_some()
+                || self.float_result.is_some()
+                || self.vector_result)
                 && self.result_type.is_none_or(|ty| !ty.is_void)
             {
                 "__unknown_return_value()".into()
@@ -81,6 +87,17 @@ impl Printer<'_> {
             return Exit::Return(value);
         }
         let result = call.result.as_ref().unwrap();
+        if result.vector {
+            if self.float_result.is_some() || self.result_width.is_some() {
+                push(body, address, format!("{expression};"));
+                return Exit::Return("__unknown_return_value()".into());
+            }
+            return Exit::Return(expression);
+        }
+        if self.vector_result {
+            push(body, address, format!("{expression};"));
+            return Exit::Return("__unknown_return_value()".into());
+        }
         if let Some(width) = result.float_width {
             if self.float_result.is_some_and(|expected| expected != width)
                 || self.result_width.is_some()
@@ -134,6 +151,14 @@ impl Printer<'_> {
             };
         }
         let value = match argument.location {
+            Arm64CallLocation::VectorRegister { index } => {
+                if argument.incoming_register
+                    && let Some(parameter) = self.floats.vector_parameters[usize::from(index)]
+                {
+                    return self.parameters[parameter].name.clone();
+                }
+                return self.vector_register(index);
+            }
             Arm64CallLocation::FloatRegister { index } => {
                 let register = Arm64FloatRegister {
                     index,

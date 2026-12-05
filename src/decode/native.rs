@@ -4,6 +4,7 @@ use crate::image::Mode;
 pub(super) mod arm64;
 pub(crate) mod arm64_float;
 pub(crate) mod arm64_values;
+pub(crate) mod arm64_vector;
 mod ebpf;
 pub(in crate::decode) mod loongarch;
 pub(crate) mod riscv;

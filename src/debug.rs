@@ -274,9 +274,16 @@ pub struct DebugType {
     pub(crate) size: Option<u64>,
     pub(crate) is_void: bool,
     pub(crate) float_bits: Option<u8>,
+    pub(crate) neon_vector: bool,
 }
 
 impl DebugType {
+    pub(crate) fn neon_vector() -> Self {
+        let mut ty = Self::named("__neon_vec128", None, Some(16));
+        ty.neon_vector = true;
+        ty
+    }
+
     pub fn declaration(&self, name: &str) -> String {
         self.declarator.replace('$', name).trim().to_owned()
     }
@@ -305,6 +312,7 @@ impl DebugType {
             size,
             is_void: name == "void",
             float_bits: None,
+            neon_vector: false,
         }
     }
 
@@ -323,6 +331,7 @@ impl DebugType {
         self.size = Some(size);
         self.is_void = false;
         self.float_bits = None;
+        self.neon_vector = false;
         self
     }
 
@@ -333,6 +342,7 @@ impl DebugType {
         );
         self.representation = None;
         self.float_bits = None;
+        self.neon_vector = false;
         self.size = self
             .size
             .zip(count)

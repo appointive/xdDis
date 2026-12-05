@@ -60,6 +60,8 @@ pub(super) fn result(ir: &IrFunction, report: &Analysis) -> Option<Width> {
 pub(super) struct Registers {
     pub(super) widths: [u8; 32],
     pub(super) written: u32,
+    pub(super) vectors: u32,
+    pub(super) vector_parameters: [Option<usize>; 8],
     parameters: [Option<(usize, Width)>; 8],
 }
 
@@ -105,9 +107,15 @@ impl Registers {
                     width: argument.value_type.float_width.unwrap(),
                 });
             }
+            if let Arm64CallLocation::VectorRegister { index } = argument.location {
+                self.vectors |= 1 << index;
+            }
         }
         if let Some(width) = call.result.as_ref().and_then(|result| result.float_width) {
             self.note(Register { index: 0, width });
+        }
+        if call.result.as_ref().is_some_and(|result| result.vector) {
+            self.vectors |= 1;
         }
     }
 
@@ -129,6 +137,9 @@ impl Registers {
     }
 
     pub(super) fn storage(&self, index: usize) -> Option<(&'static str, String)> {
+        if self.vectors & (1 << index) != 0 {
+            return Some(("__neon_vec128", format!("v{index}")));
+        }
         let register = index as u8;
         match self.widths[index] {
             1 => Some(("float", Width::F32.register(register))),
@@ -140,6 +151,9 @@ impl Registers {
     }
 
     pub(super) fn initializer(&self, index: usize, parameters: &[Variable]) -> Option<String> {
+        if let Some(position) = self.vector_parameters.get(index).copied().flatten() {
+            return Some(parameters[position].name.clone());
+        }
         let (position, width) = self.parameters.get(index).copied().flatten()?;
         let name = &parameters[position].name;
         Some(self.encode(
@@ -152,6 +166,9 @@ impl Registers {
     }
 
     fn encode(&self, register: Register, value: &str) -> String {
+        if self.vectors & (1 << register.index) != 0 {
+            return format!("__neon_from_f{}({value})", register.width.bits());
+        }
         if self.widths[usize::from(register.index)].count_ones() > 1 {
             format!("__f{}_bits({value})", register.width.bits())
         } else {
@@ -242,7 +259,9 @@ impl Printer<'_> {
         incoming_reads: u128,
     ) {
         for index in 0..32 {
-            if self.floats.widths[index].count_ones() <= 1 {
+            if self.floats.vectors & (1 << index) != 0
+                || self.floats.widths[index].count_ones() <= 1
+            {
                 continue;
             }
             let name = format!("v{index}");
@@ -355,6 +374,13 @@ impl Printer<'_> {
                 );
             }
         }
+        if self.floats.vectors & (1 << index) != 0 {
+            return format!(
+                "__neon_as_f{}({})",
+                register.width.bits(),
+                self.vector_register(register.index)
+            );
+        }
         let (_, name) = self
             .floats
             .storage(index)
@@ -384,6 +410,12 @@ impl Printer<'_> {
                 value
             };
         }
+        if self.floats.vectors & (1 << index) != 0 {
+            return format!(
+                "__neon_low_u{bits}({})",
+                self.vector_register(register.index)
+            );
+        }
         if self.floats.widths[index].count_ones() > 1 {
             let (_, name) = self
                 .floats
@@ -408,6 +440,9 @@ impl Printer<'_> {
             return;
         };
         let index = 0;
+        if self.floats.vectors & 1 != 0 {
+            return;
+        }
         let (_, name) = self
             .floats
             .storage(index)

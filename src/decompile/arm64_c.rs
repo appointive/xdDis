@@ -2,6 +2,7 @@ mod call;
 mod float;
 mod frame;
 mod machine_reads;
+mod vector;
 
 use super::{
     Abi, Arm64Address, Arm64Effect, Arm64Input, Arm64Operand, Arm64Predicate,
@@ -30,10 +31,16 @@ pub(super) fn decompile(
         .and_then(|symbols| symbols.function(entry));
     let debug_result = debug
         .and_then(|function| function.return_type.as_ref())
-        .filter(|ty| ty.is_void || scalar(ty).is_some() || float::width(ty).is_some());
+        .filter(|ty| {
+            ty.is_void || ty.neon_vector || scalar(ty).is_some() || float::width(ty).is_some()
+        });
     let signature = debug
         .and_then(|function| parameter_layout(function, &ir, abi).map(|layout| (function, layout)));
     let float_result = debug_result.map_or_else(|| float::result(&ir, report), float::width);
+    let vector_result = debug_result.map_or_else(
+        || vector::result(&ir, report).is_some(),
+        |ty| ty.neon_vector,
+    );
     let void_tail = ir.blocks.len() == 1
         && ir.blocks[0]
             .terminator
@@ -74,6 +81,7 @@ pub(super) fn decompile(
         debug_result,
         result_width,
         float_result,
+        vector_result,
     );
     let mut blocks = BTreeMap::new();
     let mut recovered = BTreeMap::new();
@@ -98,6 +106,7 @@ pub(super) fn decompile(
     for block in blocks.values_mut().chain(recovered.values_mut()) {
         if let Exit::Return(value) = &mut block.exit {
             printer.fold_float_return(&mut block.body, value, straight_line);
+            printer.fold_vector_return(&mut block.body, value, straight_line);
         }
     }
     printer.link_addresses(&ir, &blocks, &recovered);
@@ -120,19 +129,23 @@ pub(super) fn decompile(
     let declarator = format!("{name}({})", arguments.join(", "));
     let header = debug_result.map_or_else(
         || {
-            let ty = float_result.map_or_else(
-                || {
-                    result_width.map_or(
-                        if void_tail {
-                            "void"
-                        } else {
-                            "__unknown_return"
-                        },
-                        |width| integer(width, false),
-                    )
-                },
-                super::Arm64FloatWidth::name,
-            );
+            let ty = if vector_result {
+                "__neon_vec128"
+            } else {
+                float_result.map_or_else(
+                    || {
+                        result_width.map_or(
+                            if void_tail {
+                                "void"
+                            } else {
+                                "__unknown_return"
+                            },
+                            |width| integer(width, false),
+                        )
+                    },
+                    super::Arm64FloatWidth::name,
+                )
+            };
             format!("{ty} {declarator}")
         },
         |ty| ty.declaration(&declarator),
@@ -209,7 +222,20 @@ fn parameter_layout(
                         Some(width),
                         false,
                     ),
+                    Arm64Input::VectorRegister { register, .. } => (
+                        Location::VectorRegister { index: register },
+                        None,
+                        None,
+                        false,
+                    ),
                 };
+                if let (
+                    Location::VectorRegister { index },
+                    Location::FloatRegister { index: scalar },
+                ) = (arg.location, location)
+                {
+                    return index == scalar;
+                }
                 arg.location == location
                     && (arg.value_type.float_width == float_width
                         || raw_bits && arg.value_type.float_width.is_some())
@@ -238,6 +264,7 @@ struct Printer<'a> {
     registers: Registers,
     floats: float::Registers,
     float_result: Option<super::Arm64FloatWidth>,
+    vector_result: bool,
     result_type: Option<&'a DebugType>,
     result_width: Option<u8>,
     selectors: BTreeMap<u64, Selector>,
@@ -256,6 +283,7 @@ impl<'a> Printer<'a> {
         result_type: Option<&'a DebugType>,
         result_width: Option<u8>,
         float_result: Option<super::Arm64FloatWidth>,
+        vector_result: bool,
     ) -> Self {
         let frame = Frame::from_ir(report, ir);
         let mut registers = Registers::default();
@@ -283,6 +311,11 @@ impl<'a> Printer<'a> {
                         floats.note_effect(effect);
                         keep_flags |=
                             float::note_general_registers(&mut registers, effect, previous);
+                    } else if let Some(effect) = operation.arm64_vector {
+                        let written = effect.writes();
+                        floats.written |= written;
+                        floats.vectors |= effect.reads() | written;
+                        vector::note_general_registers(&mut registers, effect);
                     } else {
                         keep_flags |= registers.operation(operation, instruction, &frame);
                         if matches!(instruction.flow, Flow::Call { .. }) {
@@ -359,6 +392,9 @@ impl<'a> Printer<'a> {
         if let Some(width) = float_result {
             floats.note(super::Arm64FloatRegister { index: 0, width });
         }
+        if vector_result {
+            floats.vectors |= 1;
+        }
         let mut printer = Self {
             report,
             frame,
@@ -368,6 +404,7 @@ impl<'a> Printer<'a> {
             registers,
             floats,
             float_result,
+            vector_result,
             result_type,
             result_width,
             selectors,
@@ -402,6 +439,9 @@ impl<'a> Printer<'a> {
                             Some(ty.clone()),
                         );
                     }
+                    super::Arm64CallLocation::VectorRegister { index } => {
+                        printer.add_vector_parameter(index, unique_name, Some(ty.clone()))
+                    }
                     super::Arm64CallLocation::Stack { offset } => {
                         let width = argument.value_type.width;
                         let is_float = argument.value_type.float_width.is_some();
@@ -423,6 +463,13 @@ impl<'a> Printer<'a> {
                 }
             }
         } else {
+            let vector_args = ir
+                .arm64_inputs
+                .iter()
+                .fold(0u32, |mask, input| match *input {
+                    Arm64Input::VectorRegister { register, .. } => mask | 1 << register,
+                    _ => mask,
+                });
             for input in &ir.arm64_inputs {
                 match *input {
                     Arm64Input::Register {
@@ -456,6 +503,9 @@ impl<'a> Printer<'a> {
                     Arm64Input::FloatRegister {
                         register, width, ..
                     } => {
+                        if vector_args & (1 << register) != 0 {
+                            continue;
+                        }
                         printer.add_float_parameter(
                             super::Arm64FloatRegister {
                                 index: register,
@@ -464,6 +514,9 @@ impl<'a> Printer<'a> {
                             None,
                             None,
                         );
+                    }
+                    Arm64Input::VectorRegister { register, .. } => {
+                        printer.add_vector_parameter(register, None, None)
                     }
                 }
             }
@@ -775,6 +828,10 @@ impl<'a> Printer<'a> {
             self.float_statement(body, operation, effect, previous);
             return;
         }
+        if let Some(effect) = operation.arm64_vector {
+            self.vector_statement(body, address, effect);
+            return;
+        }
         match &operation.arm64_effect {
             Some(Arm64Effect::Nop) => {}
             Some(Arm64Effect::Compute {
@@ -972,14 +1029,21 @@ impl<'a> Printer<'a> {
             );
         }
         for (index, &widths) in self.floats.widths.iter().enumerate() {
-            if float_clobbers & (1 << index) != 0
+            let bit = 1 << index;
+            let vector = self.floats.vectors & bit != 0;
+            // Calls preserve just the low 64 bits of v8–v15.
+            if (float_clobbers & bit != 0 || vector && (8..16).contains(&index))
                 && let Some((_, name)) = self.floats.storage(index)
             {
-                let read = match widths {
-                    1 => "__arm64_read_f32",
-                    2 => "__arm64_read_f64",
-                    4 => "__arm64_read_f16",
-                    _ => "__arm64_read_v_bits",
+                let read = if vector {
+                    "__arm64_read_q"
+                } else {
+                    match widths {
+                        1 => "__arm64_read_f32",
+                        2 => "__arm64_read_f64",
+                        4 => "__arm64_read_f16",
+                        _ => "__arm64_read_v_bits",
+                    }
                 };
                 push(body, address, format!("{name} = {read}({index});"));
             }
@@ -1067,6 +1131,14 @@ impl<'a> Printer<'a> {
             IrExit::Return { .. } if ordinary_return(self.report, address) => {
                 let value = if self.result_type.is_some_and(|ty| ty.is_void) {
                     String::new()
+                } else if self.vector_result {
+                    if terminal.arm64_vector_result.is_some()
+                        || self.result_type.is_some_and(|ty| ty.neon_vector)
+                    {
+                        self.vector_register(0)
+                    } else {
+                        "__unknown_return_value()".into()
+                    }
                 } else if let Some(width) = self.float_result {
                     if terminal.arm64_float_result == Some(width) || self.result_type.is_some() {
                         self.float_register(super::Arm64FloatRegister { index: 0, width })
@@ -1613,6 +1685,7 @@ fn reserved_name(name: &str) -> bool {
     matches!(name, "sp" | "result" | "nzcv")
         || name.starts_with("arg_")
         || name.starts_with("fp_arg_")
+        || name.starts_with("vec_arg_")
         || name.starts_with("local_")
         || name.starts_with("switch_")
         || name.starts_with("pair_")

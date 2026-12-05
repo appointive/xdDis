@@ -1,6 +1,7 @@
 use super::{
     Arm64Address, Arm64Call, Arm64CallLocation, Arm64Effect, Arm64FloatEffect, Arm64FloatRegister,
-    Arm64FloatWidth, Arm64Operand, Arm64Predicate, Arm64Register, IrBlock, IrExit, IrOperation,
+    Arm64FloatWidth, Arm64Operand, Arm64Predicate, Arm64Register, Arm64VectorEffect,
+    Arm64VectorKind, Arm64VectorLayout, Arm64VectorSource, IrBlock, IrExit, IrOperation,
     stack_writes::StackWrites,
 };
 use crate::{
@@ -41,6 +42,10 @@ pub enum Arm64Input {
         width: Arm64FloatWidth,
         first_use: u64,
     },
+    VectorRegister {
+        register: u8,
+        first_use: u64,
+    },
 }
 
 impl fmt::Display for Arm64Input {
@@ -65,6 +70,7 @@ impl fmt::Display for Arm64Input {
             Self::FloatStack { offset, width, .. } => {
                 write!(out, "stack[{offset:#x}].f{}", width.bits())
             }
+            Self::VectorRegister { register, .. } => write!(out, "v{register}"),
         }
     }
 }
@@ -117,6 +123,7 @@ pub(super) fn annotate(
     blocks: &mut [IrBlock],
     allow_integer_result: bool,
     allow_float_result: bool,
+    allow_vector_result: bool,
 ) -> Vec<Arm64Input> {
     let indexes: BTreeMap<_, _> = blocks
         .iter()
@@ -217,6 +224,9 @@ pub(super) fn annotate(
                 if allow_float_result {
                     terminal.arm64_float_result = state.float_result;
                 }
+                if allow_vector_result {
+                    terminal.arm64_vector_result = state.vector_result;
+                }
                 if allow_integer_result {
                     terminal.arm64_result = state.result_width.map(|width| Arm64Result {
                         width,
@@ -274,6 +284,7 @@ struct State {
     float_values: [Option<(Arm64FloatWidth, u64)>; 32],
     float_origins: [Option<FloatOrigin>; 32],
     float_result: Option<Arm64FloatWidth>,
+    vector_result: Option<Arm64VectorLayout>,
     values: [Option<Value>; 32],
     result_width: Option<u8>,
     stack_writes: StackWrites,
@@ -306,6 +317,9 @@ impl State {
         let float_result = self
             .float_result
             .filter(|_| self.float_result == incoming.float_result);
+        let vector_result = self
+            .vector_result
+            .filter(|_| self.vector_result == incoming.vector_result);
         let preserved = self.preserved_inputs & incoming.preserved_inputs;
         let frame_may_escape = self.frame_may_escape || incoming.frame_may_escape;
         let result = self
@@ -319,11 +333,13 @@ impl State {
             || self.float_inputs != float_inputs
             || self.preserved_float_inputs != preserved_float_inputs
             || self.float_result != float_result;
+        changed |= self.vector_result != vector_result;
         self.incoming = known;
         self.preserved_inputs = preserved;
         self.float_inputs = float_inputs;
         self.preserved_float_inputs = preserved_float_inputs;
         self.float_result = float_result;
+        self.vector_result = vector_result;
         self.frame_may_escape = frame_may_escape;
         self.result_width = result;
         for (current, other) in self.values.iter_mut().zip(incoming.values) {
@@ -366,6 +382,10 @@ impl State {
     fn apply(&mut self, operation: &IrOperation, instruction: &Instruction) {
         if let Some(float) = operation.arm64_float {
             self.apply_float(float);
+            return;
+        }
+        if let Some(vector) = operation.arm64_vector {
+            self.apply_vector(vector);
             return;
         }
         match &operation.arm64_effect {
@@ -469,6 +489,9 @@ impl State {
                     .as_ref()
                     .and_then(|call| call.result.as_ref());
                 self.float_result = result.and_then(|result| result.float_width);
+                self.vector_result = result
+                    .filter(|result| result.vector)
+                    .map(|_| Arm64VectorLayout::QUAD);
                 self.result_width = result
                     .filter(|result| result.integer.is_some())
                     .map(|result| result.width.max(32));
@@ -607,6 +630,87 @@ impl State {
         }
     }
 
+    fn apply_vector(&mut self, effect: Arm64VectorEffect) {
+        let writes = effect.writes();
+        self.float_inputs &= !(writes as u8);
+        self.preserved_float_inputs &= !(writes as u8);
+        for index in 0..32 {
+            if writes & (1 << index) != 0 {
+                self.float_values[index] = None;
+                self.float_origins[index] = None;
+            }
+        }
+        if writes & 1 != 0 {
+            self.vector_result = effect.result_layout();
+            self.float_result = match effect {
+                Arm64VectorEffect::Reduce {
+                    shape,
+                    element: Arm64VectorKind::Float,
+                    ..
+                } => Arm64FloatWidth::from_bits(shape.lane_bits),
+                _ => None,
+            };
+        }
+        match effect {
+            Arm64VectorEffect::Extract {
+                destination, width, ..
+            } => {
+                self.define(
+                    Arm64Register::scalar_fp_gpr(destination, false),
+                    width,
+                    None,
+                );
+            }
+            Arm64VectorEffect::Memory {
+                load,
+                count,
+                format,
+                address,
+                post_register,
+                ..
+            } => {
+                let mut address = address.into();
+                let width = format.bits();
+                if !load {
+                    let range = self
+                        .stack_location(&address, width, false)
+                        .and_then(|access| {
+                            access
+                                .offset
+                                .checked_add(i64::from(width / 8) * i64::from(count))
+                                .map(|end| (access.offset, end))
+                        });
+                    if let Some((start, end)) = range {
+                        self.stack_writes.write(start, end);
+                        self.stack_values.retain(|&offset, slot| {
+                            offset >= end || offset + i64::from(slot.width / 8) <= start
+                        });
+                    } else {
+                        self.stack_writes.forget();
+                        self.stack_values.clear();
+                        self.frame_may_escape = true;
+                    }
+                }
+                if let (
+                    Some(index),
+                    Arm64Address::Base {
+                        base, writeback, ..
+                    },
+                ) = (post_register, &mut address)
+                {
+                    let index = Arm64Register::scalar_fp_gpr(index, false);
+                    if let Some(Value::Constant(value)) = self.register(index) {
+                        *writeback = Some(value as i64);
+                    } else {
+                        self.define(*base, 64, None);
+                    }
+                }
+                self.writeback(&address);
+            }
+            _ => {}
+        }
+    }
+
     fn float_bits(&self, register: Arm64FloatRegister) -> Option<u64> {
         let (width, bits) = self.float_values[usize::from(register.index)]?;
         (width >= register.width).then(|| low_bits(bits, register.width.bits()))
@@ -669,6 +773,7 @@ impl State {
         self.preserved_float_inputs &= !argument_bit(register.index);
         if register.index == 0 {
             self.float_result = Some(register.width);
+            self.vector_result = None;
         }
     }
 
@@ -1065,6 +1170,7 @@ struct Observations {
     stack: BTreeMap<(i64, u8), u64>,
     floats: BTreeMap<(u8, Arm64FloatWidth), (u64, bool)>,
     float_stack: BTreeMap<(i64, Arm64FloatWidth), u64>,
+    vectors: BTreeMap<u8, u64>,
 }
 
 impl Observations {
@@ -1153,6 +1259,14 @@ impl Observations {
                     }
                     argument.constant = state.float_bits(register);
                 }
+                Arm64CallLocation::VectorRegister { index } => {
+                    if state.float_inputs & argument_bit(index) != 0 {
+                        let first = self.vectors.entry(index).or_insert(address);
+                        *first = (*first).min(address);
+                    }
+                    argument.incoming_register =
+                        state.preserved_float_inputs & argument_bit(index) != 0;
+                }
                 Arm64CallLocation::Stack { offset } => {
                     if let Some(Value::Stack(base)) = state.values[STACK_POINTER] {
                         if let Some(offset) = base.checked_add(offset) {
@@ -1220,6 +1334,58 @@ impl Observations {
 
     fn operation(&mut self, state: &State, operation: &IrOperation, instruction: &Instruction) {
         let address = operation.address;
+        if let Some(effect) = operation.arm64_vector {
+            let incoming = effect.reads() as u8 & state.float_inputs;
+            for index in 0..8 {
+                if incoming & argument_bit(index) != 0 {
+                    let first = self.vectors.entry(index).or_insert(address);
+                    *first = (*first).min(address);
+                }
+            }
+            match effect {
+                Arm64VectorEffect::Broadcast {
+                    source: Arm64VectorSource::General { index },
+                    shape,
+                    ..
+                } => {
+                    self.register(
+                        state,
+                        Arm64Register::scalar_fp_gpr(index, false),
+                        shape.lane_bits.max(32),
+                        address,
+                    );
+                }
+                Arm64VectorEffect::Insert {
+                    source: Arm64VectorSource::General { index },
+                    lane_bits,
+                    ..
+                } => {
+                    self.register(
+                        state,
+                        Arm64Register::scalar_fp_gpr(index, false),
+                        lane_bits.max(32),
+                        address,
+                    );
+                }
+                Arm64VectorEffect::Memory {
+                    address: location,
+                    post_register,
+                    ..
+                } => {
+                    self.memory(state, &location.into(), address);
+                    if let Some(index) = post_register {
+                        self.register(
+                            state,
+                            Arm64Register::scalar_fp_gpr(index, false),
+                            64,
+                            address,
+                        );
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         if let Some(effect) = operation.arm64_float {
             let raw_bits = matches!(
                 effect,
@@ -1341,6 +1507,12 @@ impl Observations {
                         first_use,
                     }),
             )
+            .chain(self.vectors.into_iter().map(|(register, first_use)| {
+                Arm64Input::VectorRegister {
+                    register,
+                    first_use,
+                }
+            }))
             .collect()
     }
 }

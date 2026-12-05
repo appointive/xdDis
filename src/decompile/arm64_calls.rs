@@ -63,6 +63,7 @@ pub struct Arm64Argument {
 pub enum Arm64CallLocation {
     Register { index: u8 },
     FloatRegister { index: u8 },
+    VectorRegister { index: u8 },
     Stack { offset: i64 },
 }
 
@@ -72,6 +73,8 @@ pub struct Arm64CallType {
     pub width: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub float_width: Option<Arm64FloatWidth>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vector: bool,
     #[serde(skip)]
     pub(super) integer: Option<ValueType>,
 }
@@ -82,16 +85,26 @@ impl Arm64CallType {
             c_type,
             width: ty.bits(64) as u8,
             float_width: None,
+            vector: false,
             integer: Some(ty),
         }
     }
 
     pub(super) fn from_debug(ty: &DebugType) -> Option<Self> {
-        if let Some(width) = ty.float_bits.and_then(Arm64FloatWidth::from_bits) {
+        if ty.neon_vector {
+            Some(Self {
+                c_type: ty.name(),
+                width: 128,
+                float_width: None,
+                integer: None,
+                vector: true,
+            })
+        } else if let Some(width) = ty.float_bits.and_then(Arm64FloatWidth::from_bits) {
             Some(Self {
                 c_type: ty.name(),
                 width: width.bits(),
                 float_width: Some(width),
+                vector: false,
                 integer: None,
             })
         } else {
@@ -134,6 +147,7 @@ impl fmt::Display for Arm64Call {
                 Arm64CallLocation::FloatRegister { index } => {
                     out.write_str(&argument.value_type.float_width.unwrap().register(index))?;
                 }
+                Arm64CallLocation::VectorRegister { index } => write!(out, "v{index}")?,
                 Arm64CallLocation::Stack { offset } => write!(out, "[sp + {offset:#x}]")?,
             }
             if let Some(constant) = argument.constant {
@@ -150,7 +164,9 @@ impl fmt::Display for Arm64Call {
         if let Some(result) = &self.result {
             let register = result.float_width.map_or_else(
                 || {
-                    if result.width <= 32 {
+                    if result.vector {
+                        "v0".into()
+                    } else if result.width <= 32 {
                         "w0".into()
                     } else {
                         "x0".into()
@@ -275,17 +291,23 @@ pub(super) fn locations(
     arguments
         .into_iter()
         .map(|value_type| {
-            let location = match value_type.float_width {
-                Some(_) if next_float < 8 => {
+            let location = match (value_type.float_width, value_type.vector) {
+                (Some(_), false) if next_float < 8 => {
                     let index = next_float;
                     next_float += 1;
                     Arm64CallLocation::FloatRegister { index }
                 }
-                None if next_int < 8 => {
+                (None, true) if next_float < 8 => {
+                    let index = next_float;
+                    next_float += 1;
+                    Arm64CallLocation::VectorRegister { index }
+                }
+                (None, false) if next_int < 8 => {
                     let index = next_int;
                     next_int += 1;
                     Arm64CallLocation::Register { index }
                 }
+                (_, true) => return None,
                 _ => {
                     let size = i64::from(value_type.width / 8);
                     let slot = match abi {

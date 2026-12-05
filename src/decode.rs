@@ -14,6 +14,7 @@ pub(crate) use native::arm64::{
 };
 pub(crate) use native::arm64_float;
 pub(crate) use native::arm64_values;
+pub(crate) use native::arm64_vector;
 pub(crate) use native::riscv;
 pub(crate) use render::riscv::gpr as riscv_gpr;
 pub(crate) use x86::x86_envelope_length;
