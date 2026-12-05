@@ -91,6 +91,7 @@ pub(crate) enum Mnemonic {
     Cbw,
     Cdq,
     Cdqe,
+    Clc,
     Cld,
     Cli,
     Cmc,

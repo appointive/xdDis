@@ -280,17 +280,7 @@ impl Instruction {
             Pushf => u32::MAX,
             Unknown if self.bit_operation().is_some() => 0,
             Unknown if !self.vector_instruction => u32::MAX,
-            _ => match self.condition {
-                ConditionCode::None => 0,
-                ConditionCode::o | ConditionCode::no => F::OF,
-                ConditionCode::b | ConditionCode::ae => F::CF,
-                ConditionCode::e | ConditionCode::ne => F::ZF,
-                ConditionCode::be | ConditionCode::a => F::CF | F::ZF,
-                ConditionCode::s | ConditionCode::ns => F::SF,
-                ConditionCode::p | ConditionCode::np => F::PF,
-                ConditionCode::l | ConditionCode::ge => F::SF | F::OF,
-                ConditionCode::le | ConditionCode::g => F::SF | F::OF | F::ZF,
-            },
+            _ => self.condition.required_flags(),
         }
     }
 
@@ -303,7 +293,7 @@ impl Instruction {
             | Imul | Div | Idiv | Sar | Shl | Shr | Shld | Shrd => F::STATUS,
             Rol | Ror => F::CF | F::OF,
             Cld | Std => F::DF,
-            Cmc | Stc => F::CF,
+            Clc | Cmc | Stc => F::CF,
             Bt | Btc | Btr | Bts => F::STATUS & !F::ZF,
             Popf | Iret => u32::MAX,
             Unknown if self.bit_operation().is_some() => match self.name {
@@ -313,6 +303,24 @@ impl Instruction {
             Unknown if !self.vector_instruction => u32::MAX,
             Unknown if is_vector_compare(self) => F::STATUS,
             _ => 0,
+        }
+    }
+}
+
+impl ConditionCode {
+    pub(crate) fn required_flags(self) -> u32 {
+        use ConditionCode::*;
+        use RflagsBits as F;
+        match self {
+            None => 0,
+            o | no => F::OF,
+            b | ae => F::CF,
+            e | ne => F::ZF,
+            be | a => F::CF | F::ZF,
+            s | ns => F::SF,
+            p | np => F::PF,
+            l | ge => F::SF | F::OF,
+            le | g => F::SF | F::OF | F::ZF,
         }
     }
 }

@@ -46,6 +46,128 @@ fn reuses_register_comparisons_across_a_single_control_flow_edge() {
 }
 
 #[test]
+fn merges_matching_comparisons_and_only_retains_unmodified_flags() {
+    let c = |bytes| recover(bytes, Mode::X64, Abi::WindowsX64).to_string();
+    let same_operands = c(&[
+        0x45, 0x85, 0xc0, 0x74, 0x04, // test r8d, r8d; jz other
+        0x39, 0xd1, 0xeb, 0x02, // cmp ecx, edx; jmp join
+        0x39, 0xd1, // other: cmp ecx, edx
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // join: return ZF
+    ]);
+    assert!(
+        same_operands.contains("arg1 == (uint32_t)arg2"),
+        "{same_operands}"
+    );
+    assert!(
+        !same_operands.contains("__x86_condition"),
+        "{same_operands}"
+    );
+
+    let partial = c(&[
+        0x39, 0xd1, 0x72, 0x03, // cmp ecx, edx; jb lower
+        0xf9, 0xeb, 0x06, // stc; jmp shared
+        0x41, 0xb8, 0x1b, 0, 0, 0, // lower: mov r8d, 27
+        0x45, 0x8d, 0x48, 0x01, 0xeb, 0, // shared: lea r9d, [r8+1]; jmp use_flags
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // use_flags: return ZF
+    ]);
+    assert!(partial.contains("arg1 == (uint32_t)arg2"), "{partial}");
+    assert!(!partial.contains("__x86_condition"), "{partial}");
+
+    let changed_carry = c(&[
+        0x39, 0xd1, 0xf9, 0xeb, 0x00, // cmp ecx, edx; stc; jmp use_cf
+        0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // use_cf: return CF
+    ]);
+    assert!(
+        changed_carry.contains("__x86_condition(\"setb al\")"),
+        "{changed_carry}"
+    );
+
+    let retained_carry = c(&[
+        0x39, 0xd1, 0x41, 0xff, 0xc0, // cmp ecx, edx; inc r8d
+        0x0f, 0x92, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // return CF
+    ]);
+    assert!(
+        retained_carry.contains("arg1 < (uint32_t)arg2"),
+        "{retained_carry}"
+    );
+    assert!(
+        !retained_carry.contains("__x86_condition"),
+        "{retained_carry}"
+    );
+
+    let branch = c(&[
+        0x39, 0xd1, 0xeb, 0, // cmp ecx, edx; jmp use_flags
+        0xf8, 0x45, 0x8d, 0x48, 0x01, // use_flags: clc; lea r9d, [r8+1]
+        0x74, 0x06, // je equal
+        0xb8, 1, 0, 0, 0, 0xc3, // return 1
+        0x31, 0xc0, 0xc3, // equal: return 0
+    ]);
+    assert!(
+        branch.contains("if (") && !branch.contains("__x86_condition"),
+        "{branch}"
+    );
+}
+
+#[test]
+fn loop_back_edges_must_preserve_the_operands_on_every_iteration() {
+    let c = |bytes| recover(bytes, Mode::X64, Abi::WindowsX64).to_string();
+    let invariant = c(&[
+        0x44, 0x39, 0xc2, 0xeb, 0, // cmp edx, r8d; jmp head
+        0xe3, 0x06, // head: jrcxz done
+        0x48, 0x8d, 0x49, 0xff, 0xeb, 0xf8, // lea rcx, [rcx-1]; jmp head
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // done: return ZF
+    ]);
+    assert!(invariant.contains("arg2 == (uint32_t)arg3"), "{invariant}");
+    assert!(!invariant.contains("__x86_condition"), "{invariant}");
+
+    let clobbered = c(&[
+        0x44, 0x39, 0xc2, 0xeb, 0, // cmp edx, r8d; jmp head
+        0xe3, 0x0c, // head: jrcxz done
+        0x48, 0x8d, 0x49, 0xff, // lea rcx, [rcx-1]
+        0x41, 0xb8, 1, 0, 0, 0, 0xeb, 0xf2, // mov r8d, 1; jmp head
+        0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // done: return ZF
+    ]);
+    assert!(
+        clobbered.contains("__x86_condition(\"sete al\")"),
+        "{clobbered}"
+    );
+}
+
+#[test]
+fn comparison_flow_stops_at_calls_and_entries_from_outside_the_function() {
+    let interrupted = recover(
+        &[
+            0x39, 0xd1, 0xe8, 9, 0, 0, 0, // cmp ecx, edx; call helper
+            0xeb, 0, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // return unknown ZF
+            0xc3, // helper: ret
+        ],
+        Mode::X64,
+        Abi::WindowsX64,
+    )
+    .to_string();
+    assert!(
+        interrupted.contains("__x86_condition(\"sete al\")"),
+        "{interrupted}"
+    );
+
+    let image = Image::raw(
+        &[
+            0x39, 0xd1, 0xeb, 0, // cmp ecx, edx; jmp join
+            0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3, // join: return ZF
+            0xeb, 0xf7, // a separate entry that jumps into join
+        ],
+        Mode::X64,
+        0x1000,
+    )
+    .unwrap();
+    let report = analyze(&image, &[0x100b], Options::default()).unwrap();
+    let c = decompile_with_abi(&report, Mode::X64, 0x1000, Abi::WindowsX64)
+        .unwrap()
+        .to_string();
+    assert!(c.contains("__x86_condition(\"sete al\")"), "{c}");
+}
+
+#[test]
 fn lifts_x86_bmi_and_recovers_supported_flag_branches() {
     let code = recover(
         &[

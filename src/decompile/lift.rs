@@ -1,4 +1,7 @@
+mod comparisons;
 mod simd;
+pub(super) use comparisons::incoming_comparisons;
+use comparisons::{Comparison, Effects};
 pub(super) use simd::Registers as SimdRegisters;
 
 use super::{
@@ -6,14 +9,14 @@ use super::{
     recover::{Recovery, Site},
 };
 use crate::decode::x86::{
-    ConditionCode, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic,
-    OpAccess, OpKind, Register,
+    ConditionCode, Decoder, DecoderOptions, Instruction, InstructionInfoFactory, Mnemonic, OpKind,
+    Register,
 };
 use crate::{
-    analysis::{Analysis, DecodeIssue, EdgeKind},
+    analysis::{Analysis, DecodeIssue},
     decode::Flow,
 };
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Default)]
 pub(super) struct Coverage {
@@ -28,86 +31,14 @@ pub(super) enum View {
     Ir,
 }
 
-pub(super) fn incoming_comparisons(
-    report: &Analysis,
-    mode: Mode,
-    entry: u64,
-    reachable: &BTreeSet<u64>,
-    recovery: &Recovery,
-) -> BTreeMap<u64, Comparison> {
-    let mut predecessors = BTreeMap::<u64, Option<u64>>::new();
-    for &source in reachable {
-        for edge in &report.blocks[&source].successors {
-            if edge.target == entry
-                || !reachable.contains(&edge.target)
-                || report.functions.contains_key(&edge.target)
-            {
-                continue;
-            }
-            let predecessor = match edge.kind {
-                EdgeKind::Fallthrough | EdgeKind::Jump | EdgeKind::Taken | EdgeKind::NotTaken => {
-                    Some(source)
-                }
-                EdgeKind::Case | EdgeKind::Recovery => None,
-            };
-            predecessors
-                .entry(edge.target)
-                .and_modify(|previous| {
-                    if *previous != predecessor {
-                        *previous = None;
-                    }
-                })
-                .or_insert(predecessor);
-        }
-    }
-    predecessors
-        .into_iter()
-        .filter_map(|(target, predecessor)| {
-            let source = predecessor?;
-            if source == target
-                || report.issues.contains_key(&source)
-                || report.issues.contains_key(&target)
-            {
-                return None;
-            }
-            let mut instructions = report.block_instructions(&report.blocks[&source]).rev();
-            let decode = |instruction: &crate::decode::Instruction| {
-                Decoder::with_ip(
-                    mode.bitness(),
-                    &instruction.bytes,
-                    instruction.address,
-                    DecoderOptions::NONE,
-                )
-                .decode()
-            };
-            let last = instructions.next()?;
-            let mut candidate = decode(last);
-            if matches!(last.flow, Flow::Jump { target: Some(_) })
-                && candidate.mnemonic() == Mnemonic::Jmp
-                || matches!(last.flow, Flow::Conditional { .. })
-                    && candidate.condition_code() != ConditionCode::None
-            {
-                candidate = decode(instructions.next()?);
-            } else if !matches!(last.flow, Flow::Next) {
-                return None;
-            }
-            if !matches!(candidate.mnemonic(), Mnemonic::Cmp | Mnemonic::Test)
-                || candidate.has_lock_prefix()
-                || candidate.has_rep_prefix()
-                || candidate.has_repne_prefix()
-                || recovery.site(candidate.ip()).frame_operation()
-            {
-                return None;
-            }
-            let Flags::Compare(comparison) =
-                Flags::from_instruction(&candidate, mode, recovery.site(candidate.ip()))?
-            else {
-                return None;
-            };
-            // Reusing a memory operand in a successor would read it again.
-            comparison.register_only.then_some((target, comparison))
-        })
-        .collect()
+fn machine(mode: Mode, decoded: &crate::decode::Instruction) -> Instruction {
+    Decoder::with_ip(
+        mode.bitness(),
+        &decoded.bytes,
+        decoded.address,
+        DecoderOptions::NONE,
+    )
+    .decode()
 }
 
 pub(super) fn block(
@@ -142,8 +73,7 @@ pub(super) fn block(
     while let Some(decoded) = instructions.next() {
         last = decoded.address;
         let origin = Some(last);
-        let instruction =
-            Decoder::with_ip(mode.bitness(), &decoded.bytes, last, DecoderOptions::NONE).decode();
+        let instruction = machine(mode, decoded);
         let site = recovery.site(last);
         let opaque = || format!("__asm({:?});", decoded.text);
         let plain = !instruction.has_lock_prefix()
@@ -215,7 +145,8 @@ pub(super) fn block(
                         // statement can disappear. A memory operand is then read once.
                         compare
                             .condition(instruction.condition_code(), true)
-                            .map(|condition| (compare.address, condition))
+                            .zip(compare.address)
+                            .map(|(condition, address)| (address, condition))
                     }
                     Some(Flags::Mask(test))
                         if view == View::Pseudocode && site.flags_dead(test.writes) =>
@@ -235,7 +166,7 @@ pub(super) fn block(
                 let condition = folded.unwrap_or_else(|| {
                     let code = instruction.condition_code();
                     if view == View::Ir && code != ConditionCode::None
-                        && matches!(&previous_flags, Some(Flags::Compare(compare)) if !compare.inline_safe)
+                        && matches!(&previous_flags, Some(Flags::Compare(compare)) if !compare.inline_safe())
                     {
                         return format!("flags.{code:?}");
                     }
@@ -268,12 +199,14 @@ pub(super) fn block(
                     let flags = previous_flags.as_ref()?;
                     let code = instruction.condition_code();
                     let compare = match flags {
-                        Flags::Compare(compare) if site.flags_dead(compare.writes) => body
-                            .iter()
-                            .rposition(|line| line.address == Some(compare.address))
-                            .and_then(|index| {
-                                compare.condition(code, true).map(|value| (index, value))
-                            }),
+                        Flags::Compare(compare) if site.flags_dead(compare.writes) => {
+                            compare.address.and_then(|address| {
+                                let index = body
+                                    .iter()
+                                    .rposition(|line| line.address == Some(address))?;
+                                Some((index, compare.condition(code, true)?))
+                            })
+                        }
                         _ => None,
                     };
                     let (condition, redundant) = match compare {
@@ -291,6 +224,17 @@ pub(super) fn block(
                 if let Some(index) = redundant {
                     body.remove(index);
                 }
+                flags = previous_flags
+                    .and_then(Flags::into_comparison)
+                    .and_then(|comparison| {
+                        Effects::from_instruction(&instruction, decoded.flow, &mut info)?
+                            .apply(comparison)
+                    })
+                    .and_then(|comparison| {
+                        Effects::from_instruction(&machine(mode, next), next.flow, &mut info)?
+                            .apply(comparison)
+                    })
+                    .map(Flags::Compare);
                 body.push(Line {
                     address: origin,
                     decode_gap: None,
@@ -310,7 +254,7 @@ pub(super) fn block(
             flags = Some(Flags::Mask(test));
             flags.as_ref().map(Flags::expression)
         } else if matches!(instruction.mnemonic(), Mnemonic::Cmp | Mnemonic::Test) {
-            flags = Flags::from_instruction(&instruction, mode, site);
+            flags = Comparison::from_instruction(&instruction, mode, site).map(Flags::Compare);
             flags.as_ref().map(Flags::expression)
         } else if let Some(name) = instruction.bit_operation() {
             let written = instruction.rflags_modified();
@@ -328,9 +272,7 @@ pub(super) fn block(
             if written == 0 || site.flags_dead(written) || bit_flags.is_some() {
                 let statement = lower_bit_operation(&instruction, name, mode, site, &mut returned);
                 if statement.is_some() {
-                    flags = bit_flags.or_else(|| {
-                        previous_flags.filter(|flags| flags.survives(&instruction, &mut info))
-                    });
+                    flags = bit_flags;
                 }
                 statement
             } else {
@@ -363,12 +305,27 @@ pub(super) fn block(
                 let before = (instruction.mnemonic() == Mnemonic::Sub)
                     .then(|| subtraction_input(report, block.address, &instruction, mode, recovery))
                     .flatten();
-                flags = Flags::from_result(&instruction, mode, site, before).or_else(|| {
-                    previous_flags.filter(|flags| flags.survives(&instruction, &mut info))
-                });
+                flags = Flags::from_result(&instruction, mode, site, before);
             }
             statement
         };
+        let preserve = view == View::Pseudocode
+            || statement.is_some()
+                && instruction.rflags_read() == 0
+                && instruction.rflags_modified() == 0;
+        if preserve && matches!(flags, None | Some(Flags::Result { .. })) {
+            let previous = previous_flags
+                .and_then(Flags::into_comparison)
+                .and_then(|comparison| {
+                    Effects::from_instruction(&instruction, decoded.flow, &mut info)?
+                        .apply(comparison)
+                });
+            if let Some(Flags::Result { comparison, .. }) = &mut flags {
+                *comparison = previous.map(Box::new);
+            } else {
+                flags = previous.map(Flags::Compare);
+            }
+        }
         let statement = statement.unwrap_or_else(|| {
             coverage.opaque += 1;
             opaque()
@@ -839,6 +796,7 @@ enum Flags {
         bits: u32,
         value: String,
         subtraction: Option<Subtraction>,
+        comparison: Option<Box<Comparison>>,
     },
 }
 
@@ -847,71 +805,13 @@ struct Subtraction {
     right: String,
 }
 
-pub(super) struct Comparison {
-    address: u64,
-    writes: u32,
-    bits: u32,
-    lhs: String,
-    rhs: String,
-    test: bool,
-    inline_safe: bool,
-    register_only: bool,
-    registers: [Register; 2],
-    lhs_signed: Option<String>,
-    rhs_signed: Option<String>,
-}
-
 impl Flags {
-    fn from_instruction(instruction: &Instruction, mode: Mode, site: Site<'_>) -> Option<Self> {
-        let lhs = operand(instruction, 0, mode, site)?;
-        let rhs = operand(instruction, 1, mode, site)?;
-        let inline_safe =
-            !matches!(lhs, Operand::Memory(..)) && !matches!(rhs, Operand::Memory(..));
-        Some(Self::Compare(Comparison {
-            address: instruction.ip(),
-            writes: instruction.rflags_modified(),
-            bits: lhs.bits()?,
-            lhs: lhs.read(mode),
-            rhs: rhs.read(mode),
-            test: instruction.mnemonic() == Mnemonic::Test,
-            inline_safe,
-            register_only: matches!(lhs, Operand::Register(..) | Operand::Immediate(..))
-                && matches!(rhs, Operand::Register(..) | Operand::Immediate(..)),
-            registers: [
-                instruction.op0_register().full_register(),
-                instruction.op1_register().full_register(),
-            ],
-            lhs_signed: lhs.signed_name(),
-            rhs_signed: rhs.signed_name(),
-        }))
-    }
-
-    fn survives(&self, instruction: &Instruction, info: &mut InstructionInfoFactory) -> bool {
-        let Self::Compare(compare) = self else {
-            return false;
-        };
-        if !compare.register_only
-            || instruction.rflags_modified() != 0
-            || instruction.rflags_read() != 0
-        {
-            return false;
+    fn into_comparison(self) -> Option<Comparison> {
+        match self {
+            Self::Compare(comparison) => Some(comparison),
+            Self::Result { comparison, .. } => comparison.map(|comparison| *comparison),
+            _ => None,
         }
-        let writes = |access| {
-            matches!(
-                access,
-                OpAccess::Write
-                    | OpAccess::CondWrite
-                    | OpAccess::ReadWrite
-                    | OpAccess::ReadCondWrite
-            )
-        };
-        let info = info.info(instruction);
-        // A debug-described register value can also have a named stack home.
-        !info.used_memory().iter().any(|used| writes(used.access()))
-            && !info.used_registers().iter().any(|used| {
-                writes(used.access())
-                    && compare.registers.contains(&used.register().full_register())
-            })
     }
 
     fn from_result(
@@ -956,6 +856,7 @@ impl Flags {
                 bits: dest.bits()?,
                 value: dest.read(mode),
                 subtraction,
+                comparison: None,
             })
         } else {
             None
@@ -984,13 +885,17 @@ impl Flags {
                 bits,
                 value,
                 subtraction,
-            } => match code {
+                comparison,
+            } => (match code {
                 ConditionCode::e => Some(format!("{value} == 0")),
                 ConditionCode::ne => Some(format!("{value} != 0")),
                 ConditionCode::s => Some(format!("{} < 0", cast(signed(*bits), value))),
                 ConditionCode::ns => Some(format!("{} >= 0", cast(signed(*bits), value))),
-                _ => subtraction.as_ref()?.condition(code, *bits, value),
-            },
+                _ => subtraction
+                    .as_ref()
+                    .and_then(|subtraction| subtraction.condition(code, *bits, value)),
+            })
+            .or_else(|| comparison.as_ref()?.condition(code, false)),
         }
     }
 }
@@ -1013,72 +918,6 @@ impl Subtraction {
             |value| cast(ty, value),
         );
         Some(format!("{before} {op} {right}"))
-    }
-}
-
-impl Comparison {
-    fn expression(&self) -> String {
-        let op = if self.test { "test" } else { "cmp" };
-        format!("__{op}{}({}, {});", self.bits, self.lhs, self.rhs)
-    }
-
-    fn condition(&self, code: ConditionCode, consume_compare: bool) -> Option<String> {
-        use ConditionCode as C;
-        if !self.inline_safe && !consume_compare {
-            return None;
-        }
-        if self.test {
-            let expression = if self.lhs == self.rhs {
-                self.lhs.clone()
-            } else {
-                format!("({} & {})", self.lhs, self.rhs)
-            };
-            let result = match code {
-                C::e => format!("{expression} == 0"),
-                C::ne => format!("{expression} != 0"),
-                C::s | C::l => format!("{} < 0", cast(signed(self.bits), &expression)),
-                C::ns | C::ge => format!("{} >= 0", cast(signed(self.bits), &expression)),
-                _ => return None,
-            };
-            return Some(result);
-        }
-        let (op, signed_comparison) = match code {
-            C::e => ("==", false),
-            C::ne => ("!=", false),
-            C::b => ("<", false),
-            C::be => ("<=", false),
-            C::a => (">", false),
-            C::ae => (">=", false),
-            C::l => ("<", true),
-            C::le => ("<=", true),
-            C::g => (">", true),
-            C::ge => (">=", true),
-            _ => return None,
-        };
-        let ty = if signed_comparison {
-            signed(self.bits)
-        } else {
-            unsigned(self.bits)
-        };
-        let left = if signed_comparison {
-            self.lhs_signed.clone()
-        } else {
-            None
-        }
-        .unwrap_or_else(|| cast(ty, &self.lhs));
-        let right = if signed_comparison {
-            self.rhs_signed.clone().or_else(|| {
-                if self.lhs_signed.is_some() && self.rhs.bytes().all(|byte| byte.is_ascii_digit()) {
-                    Some(self.rhs.clone())
-                } else {
-                    None
-                }
-            })
-        } else {
-            None
-        }
-        .unwrap_or_else(|| cast(ty, &self.rhs));
-        Some(format!("{left} {op} {right}"))
     }
 }
 

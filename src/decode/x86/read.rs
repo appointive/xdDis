@@ -653,6 +653,7 @@ impl Reader<'_> {
                 let name = match op {
                     0xf4 => Hlt,
                     0xf5 => Cmc,
+                    0xf8 => Clc,
                     0xf9 => Stc,
                     0xfa => Cli,
                     0xfb => Sti,
@@ -661,9 +662,6 @@ impl Reader<'_> {
                     _ => Unknown,
                 };
                 self.set(name, width, []);
-                if op == 0xf8 {
-                    self.instruction.name = "clc";
-                }
             }
             0xf6 | 0xf7 => {
                 let modrm = self.byte()?;
