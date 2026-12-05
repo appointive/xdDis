@@ -105,9 +105,16 @@ impl Presence {
     fn activity(&self, start: i64) -> activity::Activity<'static> {
         let details = if let Some(function) = &self.function {
             let address = format!(" · {:#x}", function.address);
-            activity_text("", &function.name, &address, "Unnamed function")
+            activity_text(&function.name, &address, "Unnamed function")
         } else {
             self.details.to_owned()
+        };
+        let status_display = if self.function.is_some() {
+            activity::StatusDisplayType::Details
+        } else if self.binary.is_some() {
+            activity::StatusDisplayType::State
+        } else {
+            activity::StatusDisplayType::Name
         };
         let logo_text = if self.function.is_some() {
             self.details
@@ -116,6 +123,7 @@ impl Presence {
         };
         let mut output = activity::Activity::new()
             .activity_type(activity::ActivityType::Playing)
+            .status_display_type(status_display)
             .details(details)
             .assets(
                 activity::Assets::new()
@@ -128,25 +136,25 @@ impl Presence {
             let platform = binary.platform.map_or_else(String::new, |(format, arch)| {
                 format!(" · {format} · {arch}")
             });
-            output = output.state(activity_text("File · ", &binary.name, &platform, "Unknown"));
+            output = output.state(activity_text(&binary.name, &platform, "Unknown file"));
         }
         output
     }
 }
 
-fn activity_text(prefix: &str, name: &str, suffix: &str, fallback: &str) -> String {
+fn activity_text(name: &str, suffix: &str, fallback: &str) -> String {
     let cleaned: String = name.chars().filter(|ch| !ch.is_control()).collect();
     let name = cleaned.trim();
     let name = if name.is_empty() { fallback } else { name };
-    let limit = MAX_ACTIVITY_TEXT - prefix.len() - suffix.len();
+    let limit = MAX_ACTIVITY_TEXT - suffix.len();
     if name.len() <= limit {
-        return format!("{prefix}{name}{suffix}");
+        return format!("{name}{suffix}");
     }
     let mut end = limit - '…'.len_utf8();
     while !name.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{prefix}{}…{suffix}", &name[..end])
+    format!("{}…{suffix}", &name[..end])
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -466,10 +474,10 @@ mod tests {
             );
         });
         let initial = activity.recv_timeout(Duration::from_secs(4)).unwrap();
-        assert_eq!(
-            initial["args"]["activity"]["details"],
-            Presence::IDLE.details
-        );
+        let activity = &initial["args"]["activity"];
+        assert_eq!(activity["details"], Presence::IDLE.details);
+        assert_eq!(activity["status_display_type"], 0);
+        assert!(activity.get("state").is_none());
         drop(updates);
         worker.join().unwrap();
     }
@@ -501,7 +509,8 @@ mod tests {
         assert_eq!(
             ipc.sent[0].1["args"]["activity"],
             json!({
-                "type": 0, "details": "dispatch_event · 0x401000", "state": "File · fixture.elf · ELF · AArch64",
+                "type": 0, "status_display_type": 2,
+                "details": "dispatch_event · 0x401000", "state": "fixture.elf · ELF · AArch64",
                 "timestamps": {"start": 123},
                 "assets": {"large_image": "xddis", "large_text": "Exploring a control-flow graph"},
                 "buttons": [{"label": "GitHub", "url": "https://github.com/appointive/xdDis"}]
@@ -509,6 +518,28 @@ mod tests {
         );
         assert_eq!(ipc.sent[1], (4, json!({"ping": true})));
         assert!(publish(&mut ipc, &presence, 123) == Status::Rejected);
+    }
+
+    #[test]
+    fn shows_the_binary_in_the_compact_status_while_it_loads() {
+        let mut presence = Presence {
+            details: "Analyzing a binary",
+            binary: Some(BinaryContext {
+                name: "sample.exe".into(),
+                platform: None,
+            }),
+            function: None,
+        };
+        let payload = serde_json::to_value(presence.activity(123)).unwrap();
+        assert_eq!(payload["status_display_type"], 1);
+        assert_eq!(payload["state"], "sample.exe");
+        assert_eq!(payload["details"], "Analyzing a binary");
+
+        presence.binary.as_mut().unwrap().platform = Some(("PE", "x86-64"));
+        presence.details = "Browsing an analysis workspace";
+        let payload = serde_json::to_value(presence.activity(123)).unwrap();
+        assert_eq!(payload["status_display_type"], 1);
+        assert_eq!(payload["state"], "sample.exe · PE · x86-64");
     }
 
     #[test]
@@ -530,7 +561,7 @@ mod tests {
         assert!(state.len() <= MAX_ACTIVITY_TEXT);
         assert!(details.len() <= MAX_ACTIVITY_TEXT);
         assert!(!state.contains('\n') && !details.contains('\t'));
-        assert!(state.starts_with("File · 界"));
+        assert!(state.starts_with("界"));
         assert!(state.ends_with("… · ELF · AArch64"));
         assert!(details.starts_with("損"));
         assert!(details.ends_with("… · 0xffffffffffffffff"));
