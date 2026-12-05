@@ -116,35 +116,18 @@ impl Presence {
     fn activity(&self, start: i64) -> activity::Activity<'static> {
         use activity::StatusDisplayType;
 
-        let platform = self
-            .binary
-            .as_ref()
-            .and_then(|binary| binary.platform)
-            .map_or_else(String::new, |(format, arch)| {
-                format!(" · {format} · {arch}")
-            });
-        let (details, state, status_display) = match (&self.function, &self.binary) {
-            (Some(function), binary) => (
-                function_status(function, binary.as_ref()),
-                Some(format!("{}{platform}", self.details)),
-                StatusDisplayType::Details,
-            ),
-            (None, Some(binary)) => {
-                let name = activity_name(&binary.name, "Unknown file");
-                let name = truncate_name(&name, MAX_ACTIVITY_TEXT - platform.len());
-                let state = if platform.is_empty() && name.chars().nth(1).is_none() {
-                    // Discord rejects activity fields shorter than two characters.
-                    format!("File {name}")
+        let state = self.binary.as_ref().map(BinaryContext::status);
+        let (details, status_display, logo_text) = match &self.function {
+            Some(function) => (function.status(), StatusDisplayType::Details, self.details),
+            None => (
+                self.details.to_owned(),
+                if state.is_some() {
+                    StatusDisplayType::State
                 } else {
-                    format!("{name}{platform}")
-                };
-                (
-                    self.details.to_owned(),
-                    Some(state),
-                    StatusDisplayType::State,
-                )
-            }
-            (None, None) => (self.details.to_owned(), None, StatusDisplayType::Name),
+                    StatusDisplayType::Name
+                },
+                "xdDis",
+            ),
         };
         let mut output = activity::Activity::new()
             .activity_type(activity::ActivityType::Playing)
@@ -153,7 +136,7 @@ impl Presence {
             .assets(
                 activity::Assets::new()
                     .large_image(LOGO_ASSET)
-                    .large_text("xdDis"),
+                    .large_text(logo_text),
             )
             .buttons(vec![activity::Button::new("GitHub", GITHUB_URL)])
             .timestamps(activity::Timestamps::new().start(start));
@@ -164,21 +147,30 @@ impl Presence {
     }
 }
 
-fn function_status(function: &FunctionContext, binary: Option<&BinaryContext>) -> String {
-    const SEPARATOR: &str = " · ";
-    let address = format!("{SEPARATOR}{:#x}", function.address);
-    let name = activity_name(&function.name, "Unnamed function");
-    let available = MAX_ACTIVITY_TEXT - address.len();
-    let Some(binary) = binary else {
-        return format!("{}{address}", truncate_name(&name, available));
-    };
-    let binary = activity_name(&binary.name, "Unknown file");
-    let available = available - SEPARATOR.len();
-    // Share space between long names and give any unused space to the other name.
-    let function_limit = available - binary.len().min(available / 2);
-    let name = truncate_name(&name, function_limit);
-    let binary = truncate_name(&binary, available - name.len());
-    format!("{name}{address}{SEPARATOR}{binary}")
+impl FunctionContext {
+    fn status(&self) -> String {
+        // Keep the address visible when Discord clips long symbol names.
+        let prefix = format!("{:#x} · ", self.address);
+        let name = activity_name(&self.name, "Unnamed function");
+        let name = truncate_name(&name, MAX_ACTIVITY_TEXT - prefix.len());
+        format!("{prefix}{name}")
+    }
+}
+
+impl BinaryContext {
+    fn status(&self) -> String {
+        let platform = self.platform.map_or_else(String::new, |(format, arch)| {
+            format!(" · {format} · {arch}")
+        });
+        let name = activity_name(&self.name, "Unknown file");
+        let name = truncate_name(&name, MAX_ACTIVITY_TEXT - platform.len());
+        if platform.is_empty() && name.chars().nth(1).is_none() {
+            // Discord rejects activity fields shorter than two characters.
+            format!("File {name}")
+        } else {
+            format!("{name}{platform}")
+        }
+    }
 }
 
 fn activity_name(name: &str, fallback: &str) -> String {
@@ -597,10 +589,10 @@ mod tests {
         updates.send(presence.clone()).unwrap();
 
         let selected = activities.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(
-            selected["args"]["activity"]["details"],
-            "dispatch_event · 0x401020 · sample.exe"
-        );
+        let activity = &selected["args"]["activity"];
+        assert_eq!(activity["details"], "0x401020 · dispatch_event");
+        assert_eq!(activity["state"], "sample.exe");
+        assert_eq!(activity["status_display_type"], 2);
 
         presence.details = "Analyzing a binary";
         presence.binary.as_mut().unwrap().name = "second.elf".into();
@@ -654,10 +646,10 @@ mod tests {
             ipc.sent[0].1["args"]["activity"],
             json!({
                 "type": 0, "status_display_type": 2,
-                "details": "dispatch_event · 0x401000 · fixture.elf",
-                "state": "Exploring a control-flow graph · ELF · AArch64",
+                "details": "0x401000 · dispatch_event",
+                "state": "fixture.elf · ELF · AArch64",
                 "timestamps": {"start": 123},
-                "assets": {"large_image": "xddis", "large_text": "xdDis"},
+                "assets": {"large_image": "xddis", "large_text": "Exploring a control-flow graph"},
                 "buttons": [{"label": "GitHub", "url": "https://github.com/appointive/xdDis"}]
             })
         );
@@ -712,10 +704,9 @@ mod tests {
         assert!(state.len() <= MAX_ACTIVITY_TEXT);
         assert!(details.len() <= MAX_ACTIVITY_TEXT);
         assert!(!state.contains('\n') && !details.contains('\t'));
-        assert_eq!(state, "Inspecting lifted IR · ELF · AArch64");
-        assert!(details.starts_with("損"));
-        let (function, binary) = details.split_once(" · 0xffffffffffffffff · ").unwrap();
-        assert!(function.ends_with('…'));
+        let function = details.strip_prefix("0xffffffffffffffff · ").unwrap();
+        assert!(function.starts_with('損') && function.ends_with('…'));
+        let binary = state.strip_suffix(" · ELF · AArch64").unwrap();
         assert!(binary.starts_with('界') && binary.ends_with('…'));
     }
 }
