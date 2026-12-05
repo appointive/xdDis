@@ -5,7 +5,11 @@ use crate::{
 };
 
 mod address;
+mod integer;
 pub(crate) use address::{AddressTracker, elf_plt_slot, links_ra, loads_gp};
+pub(in crate::decode) use integer::compressed_memory_offset;
+pub(crate) use integer::integer_effect;
+pub use integer::{IntegerEffect, IntegerOperand, IntegerOperator};
 
 #[derive(Clone, Copy)]
 pub(crate) enum SwitchOp {
@@ -17,70 +21,49 @@ pub(crate) enum SwitchOp {
 }
 
 pub(crate) fn switch_op(instruction: &Instruction, mode: Mode) -> Option<SwitchOp> {
-    use SwitchOp::*;
+    use IntegerEffect::*;
+    use IntegerOperand::{Immediate, Register};
+    use IntegerOperator::{Add, Shl};
 
-    if instruction.flow != Flow::Next {
-        return None;
-    }
-    match instruction.bytes.as_slice() {
-        [_, _] => {
-            let word = u32::from(u16::from_le_bytes(instruction.bytes[..2].try_into().ok()?));
-            let rd = bits(word, 7, 5);
-            let rs2 = bits(word, 2, 5);
-            let immediate = (bits(word, 12, 1) << 5) | rs2;
-            match (word & 3, word >> 13) {
-                (1, 0) => Some(AddImmediate(rd, rd, signed(immediate, 6), false)),
-                (1, 1) if mode == Mode::RiscV64 && rd != 0 => {
-                    Some(AddImmediate(rd, rd, signed(immediate, 6), true))
-                }
-                (1, 2) => Some(Constant(rd, mode.wrap_address(signed(immediate, 6) as u64))),
-                (2, 0) if immediate < mode.bitness() => Some(ShiftLeft(rd, rd, immediate)),
-                (2, 4) if rd != 0 && rs2 != 0 => {
-                    let rs1 = if bits(word, 12, 1) == 1 { rd } else { 0 };
-                    Some(Add(rd, rs1, rs2))
-                }
-                (0, 2) => {
-                    let dest = bits(word, 2, 3) + 8;
-                    let base = bits(word, 7, 3) + 8;
-                    let offset = (bits(word, 5, 1) << 6)
-                        | (bits(word, 10, 3) << 3)
-                        | (bits(word, 6, 1) << 2);
-                    Some(LoadWord(dest, base, i64::from(offset), true))
-                }
-                _ => None,
-            }
-        }
-        [_, _, _, _] => {
-            let word = u32::from_le_bytes(instruction.bytes[..4].try_into().ok()?);
-            let rd = bits(word, 7, 5);
-            let rs1 = bits(word, 15, 5);
-            let immediate = signed(bits(word, 20, 12), 12);
-            let funct = bits(word, 12, 3);
-            match (word & 0x7f, funct) {
-                (opcode @ (0x17 | 0x37), _) => {
-                    let upper = i64::from((word & 0xffff_f000) as i32);
-                    let base = if opcode == 0x17 {
-                        instruction.address
-                    } else {
-                        0
-                    };
-                    Some(Constant(
-                        rd,
-                        mode.wrap_address(base.wrapping_add_signed(upper)),
-                    ))
-                }
-                (0x13, 0) => Some(AddImmediate(rd, rs1, immediate, false)),
-                (0x1b, 0) if mode == Mode::RiscV64 => Some(AddImmediate(rd, rs1, immediate, true)),
-                (0x13, 1) if word >> 26 == 0 && bits(word, 20, 6) < mode.bitness() => {
-                    Some(ShiftLeft(rd, rs1, bits(word, 20, 6)))
-                }
-                (0x33, 0) if word >> 25 == 0 => Some(Add(rd, rs1, bits(word, 20, 5))),
-                (0x03, 2 | 6) if funct == 2 || mode == Mode::RiscV64 => {
-                    Some(LoadWord(rd, rs1, immediate, funct == 2))
-                }
-                _ => None,
-            }
-        }
+    match integer_effect(instruction, mode)? {
+        Constant { destination, value }
+        | Address {
+            destination,
+            address: value,
+        } => Some(SwitchOp::Constant(destination, value)),
+        Binary {
+            destination,
+            operator: Add,
+            left,
+            right: Immediate(value),
+            width,
+        } => Some(SwitchOp::AddImmediate(
+            destination,
+            left,
+            value,
+            width != mode.bitness(),
+        )),
+        Binary {
+            destination,
+            operator: Add,
+            left,
+            right: Register(right),
+            width,
+        } if width == mode.bitness() => Some(SwitchOp::Add(destination, left, right)),
+        Binary {
+            destination,
+            operator: Shl,
+            left,
+            right: Immediate(amount),
+            width,
+        } if width == mode.bitness() => Some(SwitchOp::ShiftLeft(destination, left, amount as u32)),
+        Load {
+            destination,
+            base,
+            offset,
+            width: 32,
+            signed,
+        } => Some(SwitchOp::LoadWord(destination, base, offset, signed)),
         _ => None,
     }
 }

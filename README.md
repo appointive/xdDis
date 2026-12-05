@@ -146,6 +146,8 @@ For ELF images without section headers, xdDis maps code from `PT_LOAD`, recovers
 - **LoongArch64** decodes scalar instructions and common 128-bit LSX and 256-bit LASX operations, including integer and floating-point arithmetic, comparisons, shifts, lane transfers, and vector loads and stores. It resolves direct PC-relative control flow and tracks PC-relative data addresses for scalar and vector memory operands, including the multi-register sequences used by the extreme code model.
 - **eBPF** decodes ALU32 and ALU64 operations, memory operands, two-slot immediates, branches, and helper and local calls. Relocatable ELF objects use synthetic section addresses for navigation. `R_BPF_64_32` resolves calls between sections, and `R_BPF_64_64` resolves addresses and feeds cross-references for later loads and stores. Undefined symbols remain named in the listing and imports. Function and data names come from the ELF symbol table.
 
+For RV32 and RV64, the IR lifts integer arithmetic, shifts, register moves, address calculations, and integer memory accesses, including compressed instructions. It shows extensions such as `sext.32->64` and emits the same operations as structured `riscv_effect` objects with `--emit ir-json`. Register indices are architectural numbers. Binary results and loads follow the RISC-V rules for the given width. Instructions outside this coverage appear as assembly in the IR.
+
 <details>
 <summary>Analysis and decompilation limits</summary>
 

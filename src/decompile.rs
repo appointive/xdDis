@@ -3,9 +3,14 @@ mod ir;
 mod lift;
 mod presentation;
 mod recover;
+mod riscv_ir;
 mod structure;
 mod switches;
 
+pub use crate::decode::riscv::{
+    IntegerEffect as RiscVIntegerEffect, IntegerOperand as RiscVIntegerOperand,
+    IntegerOperator as RiscVIntegerOperator,
+};
 use crate::{
     analysis::{Analysis, RecoveryMethod},
     debug::{DebugFormat, DebugSymbols},

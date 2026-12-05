@@ -1,4 +1,4 @@
-use super::{bits, signed};
+use super::{IntegerEffect, IntegerOperand, IntegerOperator, bits, integer_effect, signed};
 use crate::{
     decode::{AddressOrigin, Flow, Instruction},
     image::Mode,
@@ -96,18 +96,7 @@ impl AddressTracker {
             None
         };
         if instruction.flow == Flow::Next {
-            let effect = if instruction.bytes.len() == 2 {
-                half(&instruction.bytes).and_then(|op| self.compressed(op))
-            } else {
-                word(&instruction.bytes).and_then(|op| self.standard(op, instruction.address))
-            };
-            if let Some((rd, value)) = effect {
-                if rd != 0 {
-                    self.registers[rd as usize] = value;
-                }
-            } else {
-                self.registers.fill(None);
-            }
+            self.observe(instruction);
         } else {
             self.registers.fill(None);
         }
@@ -124,58 +113,57 @@ impl AddressTracker {
         }
     }
 
-    fn standard(&self, op: u32, address: u64) -> Option<(u32, Option<AddressOrigin>)> {
-        let rd = bits(op, 7, 5);
-        let rs = bits(op, 15, 5);
-        let imm = signed(bits(op, 20, 12), 12);
-        let value = match op & 0x7f {
-            0x17 => Some(AddressOrigin::Address(
-                self.offset(address, i64::from((op & 0xffff_f000) as i32)),
-            )),
-            0x13 if bits(op, 12, 3) == 0 => self.add(rs, imm),
-            0x03 if is_pointer_load(self.mode, op) => self.load(rs, imm),
-            0x33 if op >> 25 == 0 && bits(op, 12, 3) == 0 && bits(op, 20, 5) == 0 => {
-                self.add(rs, 0)
-            }
-            0x03 | 0x13 | 0x1b | 0x33 | 0x37 | 0x3b => None,
-            0x23 => return Some((0, None)), // Stores leave the address registers untouched.
-            _ => return None,
-        };
-        Some((rd, value))
-    }
+    fn observe(&mut self, instruction: &Instruction) {
+        use IntegerEffect::*;
+        use IntegerOperand::{Immediate, Register};
 
-    fn compressed(&self, op: u32) -> Option<(u32, Option<AddressOrigin>)> {
-        let rd = bits(op, 7, 5);
-        match (op & 3, op >> 13) {
-            (0, 0) => Some((bits(op, 2, 3) + 8, None)), // C.ADDI4SPN
-            (0, 2) if self.mode == Mode::RiscV32 => {
-                let offset = (bits(op, 5, 1) << 6) | (bits(op, 10, 3) << 3) | (bits(op, 6, 1) << 2);
-                Some((
-                    bits(op, 2, 3) + 8,
-                    self.load(bits(op, 7, 3) + 8, i64::from(offset)),
-                ))
+        let Some(effect) = integer_effect(instruction, self.mode) else {
+            match (word(&instruction.bytes), half(&instruction.bytes)) {
+                // Unlifted integer extensions in these groups still write only rd.
+                (Some(op), _) if matches!(op & 0x7f, 0x13 | 0x1b | 0x33 | 0x3b) => {
+                    self.registers[bits(op, 7, 5) as usize] = None;
+                }
+                (None, Some(op))
+                    if self.mode == Mode::RiscV32 && matches!(op & 0xe003, 0xe000 | 0xe002) => {} // C.FSW / C.FSWSP
+                _ => self.registers.fill(None),
             }
-            (0, 3) if self.mode == Mode::RiscV64 => {
-                let offset = (bits(op, 5, 2) << 6) | (bits(op, 10, 3) << 3);
-                Some((
-                    bits(op, 2, 3) + 8,
-                    self.load(bits(op, 7, 3) + 8, i64::from(offset)),
-                ))
+            return;
+        };
+        let xlen = self.mode.bitness();
+        let (destination, value) = match effect {
+            Address {
+                destination,
+                address,
+            } => (destination, Some(AddressOrigin::Address(address))),
+            Binary {
+                destination,
+                operator: IntegerOperator::Add,
+                left,
+                right,
+                width,
+            } if width == xlen => {
+                let value = match (left, right) {
+                    (left, Immediate(offset)) => self.add(left, offset),
+                    (left, Register(0)) => self.add(left, 0),
+                    (0, Register(right)) => self.add(right, 0),
+                    _ => None,
+                };
+                (destination, value)
             }
-            (1, 0) => {
-                let imm = signed((bits(op, 12, 1) << 5) | bits(op, 2, 5), 6);
-                Some((rd, self.add(rd, imm)))
-            }
-            (1, 1) if self.mode == Mode::RiscV64 => Some((rd, None)), // C.ADDIW
-            (0, 2) | (1, 2 | 3) | (2, 0 | 2) => {
-                let rd = if op & 3 == 0 { bits(op, 2, 3) + 8 } else { rd };
-                Some((rd, None))
-            }
-            (2, 3) if self.mode == Mode::RiscV64 => Some((rd, None)), // C.LDSP
-            (2, 4) if bits(op, 12, 1) == 0 => Some((rd, self.add(bits(op, 2, 5), 0))),
-            (2, 4) => Some((rd, None)),        // C.ADD
-            (0 | 2, 6 | 7) => Some((0, None)), // C.SW / C.SD / stack forms
-            _ => None,
+            Load {
+                destination,
+                base,
+                offset,
+                width,
+                ..
+            } if width == xlen => (destination, self.load(base, offset)),
+            Binary { destination, .. }
+            | Constant { destination, .. }
+            | Load { destination, .. } => (destination, None),
+            Store { .. } => return,
+        };
+        if destination != 0 {
+            self.registers[destination as usize] = value;
         }
     }
 

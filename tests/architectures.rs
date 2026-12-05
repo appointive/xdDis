@@ -1,9 +1,98 @@
 use xddis::{
     analysis::{EdgeKind, FunctionSource, Options, ReferenceKind, analyze, analyze_incremental},
     decode::{Disassembler, Flow, Syntax},
-    decompile::decompile,
+    decompile::{Abi, RiscVIntegerEffect, decompile, lift_ir},
     image::{Image, Mode},
 };
+
+#[test]
+fn riscv_ir_models_narrow_results_and_memory_side_effects() {
+    // Assembled with `zig cc -target riscv64-linux-gnu -c`, using .option norvc
+    // for the 32-bit instruction encodings and .option rvc for the halfwords.
+    let words = [
+        (0xfff5_851b_u32, "a0 = sext.32->64(add.32 a1, -0x1)"), // addiw
+        (0x41f6_559b, "a1 = sext.32->64(ashr.32 a2, 0x1f)"),    // sraiw
+        (0x01f6_d61b, "a2 = sext.32->64(lshr.32 a3, 0x1f)"),    // srliw
+        (0x00f7_56bb, "a3 = sext.32->64(lshr.32 a4, (a5 & 0x1f))"), // srlw
+        (0xffd1_4703, "a4 = zext.8->64(load.8 [sp - 0x3])"),    // lbu
+        (0x0041_2783, "a5 = sext.32->64(load.32 [sp + 0x4])"),  // lw
+        (0x0041_6803, "a6 = zext.32->64(load.32 [sp + 0x4])"),  // lwu
+        (0x0081_2003, "load.32 [sp + 0x8]"),                    // lw x0
+        (0xff01_1f23, "store.16 [sp - 0x2], a6"),               // sh
+        (0x02c5_d53b, "a0 = sext.32->64(udiv.32 a1, a2)"),      // divuw
+        (0x0230_000f, "asm \"fence r, rw\""),
+        (0x0000_0017, "asm \"auipc zero, 0\""), // Shares its encoding with LPAD.
+    ];
+    let halves = [
+        (0x713d_u16, "sp = add.64 sp, -0x20"),             // c.addi16sp
+        (0xec06, "store.64 [sp + 0x18], ra"),              // c.sdsp
+        (0x60e2, "ra = load.64 [sp + 0x18]"),              // c.ldsp
+        (0x41e8, "a0 = sext.32->64(load.32 [a1 + 0x44])"), // c.lw
+        (0xc1e8, "store.32 [a1 + 0x44], a0"),              // c.sw
+        (0x9d2d, "a0 = sext.32->64(add.32 a0, a1)"),       // c.addw
+    ];
+    let code: Vec<_> = words
+        .into_iter()
+        .flat_map(|(word, _)| word.to_le_bytes())
+        .chain(halves.into_iter().flat_map(|(word, _)| word.to_le_bytes()))
+        .chain(0x8082_u16.to_le_bytes())
+        .collect(); // c.jr ra
+    let image = Image::raw(&code, Mode::RiscV64, 0x1000).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let ir = lift_ir(&report, image.mode, 0x1000, Abi::Unknown, None).unwrap();
+    let operations = &ir.blocks[0].operations;
+    let expected = words
+        .iter()
+        .map(|(_, text)| *text)
+        .chain(halves.iter().map(|(_, text)| *text));
+    assert_eq!(
+        operations
+            .iter()
+            .map(|op| op.text.as_str())
+            .collect::<Vec<_>>(),
+        expected.collect::<Vec<_>>()
+    );
+    assert!(matches!(
+        operations[7].riscv_effect,
+        Some(RiscVIntegerEffect::Load { destination: 0, .. })
+    ));
+    assert!(operations[10].riscv_effect.is_none() && operations[11].riscv_effect.is_none());
+    let json = serde_json::to_value(&ir).unwrap();
+    assert_eq!(
+        json["blocks"][0]["operations"][6]["riscv_effect"],
+        serde_json::json!({
+            "kind": "load", "destination": 16, "base": 2, "offset": 4, "width": 32, "signed": false
+        })
+    );
+}
+
+#[test]
+fn riscv_ir_wraps_rv32_addresses_and_keeps_compressed_float_loads_opaque() {
+    let bytes = [0x17, 0x15, 0, 0, 0x88, 0x60, 0x82, 0x80]; // auipc a0,1; c.flw/c.ld a0,0(s1); ret
+    for (mode, address, load) in [
+        (
+            Mode::RiscV32,
+            "a0 = addr.32 0xff8",
+            "asm \"c.flw fa0, 0(s1)\"",
+        ),
+        (
+            Mode::RiscV64,
+            "a0 = addr.64 0x100000ff8",
+            "a0 = load.64 [s1]",
+        ),
+    ] {
+        let entry = 0xffff_fff8;
+        let image = Image::raw(&bytes, mode, entry).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let ir = lift_ir(&report, mode, entry, Abi::Unknown, None).unwrap();
+        assert_eq!(ir.blocks[0].operations[0].text, address);
+        assert_eq!(ir.blocks[0].operations[1].text, load);
+        assert_eq!(
+            ir.blocks[0].operations[1].riscv_effect.is_some(),
+            mode == Mode::RiscV64
+        );
+    }
+}
 
 #[test]
 fn aarch64_tracks_branches_calls_and_pc_relative_data() {

@@ -469,20 +469,7 @@ fn compressed_memory(word: u32, rv64: bool) -> Option<String> {
     } else {
         reg(8 + bits(word, 7, 3))
     };
-    let offset = match (stack, store, width) {
-        (false, _, 4) => {
-            (bits(word, 10, 3) << 3) | (bits(word, 6, 1) << 2) | (bits(word, 5, 1) << 6)
-        }
-        (false, _, _) => (bits(word, 10, 3) << 3) | (bits(word, 5, 2) << 6),
-        (true, false, 4) => {
-            (bits(word, 12, 1) << 5) | (bits(word, 4, 3) << 2) | (bits(word, 2, 2) << 6)
-        }
-        (true, false, _) => {
-            (bits(word, 12, 1) << 5) | (bits(word, 5, 2) << 3) | (bits(word, 2, 3) << 6)
-        }
-        (true, true, 4) => (bits(word, 9, 4) << 2) | (bits(word, 7, 2) << 6),
-        (true, true, _) => (bits(word, 10, 3) << 3) | (bits(word, 7, 3) << 6),
-    };
+    let offset = semantics::compressed_memory_offset(word, stack, store, width);
     let suffix = if stack { "sp" } else { "" };
     Some(format!(
         "c.{operation}{suffix} {regname}, {}({base})",

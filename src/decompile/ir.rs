@@ -1,4 +1,4 @@
-use super::{Abi, Exit, lift, lift_x86, recovered_addresses};
+use super::{Abi, Exit, RiscVIntegerEffect, lift, lift_x86, recovered_addresses, riscv_ir};
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
     debug::DebugSymbols,
@@ -43,6 +43,8 @@ pub struct IrOperation {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indirect_call: Option<IndirectCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub riscv_effect: Option<RiscVIntegerEffect>,
 }
 
 #[derive(Debug, Serialize)]
@@ -136,6 +138,7 @@ pub fn lift_ir(
                             address,
                             text: format_operation(&line.text, flow),
                             indirect_call: None,
+                            riscv_effect: None,
                         }
                     })
                     .collect();
@@ -250,8 +253,15 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
     for instruction in report.block_instructions(block) {
         last = instruction.address;
         let indirect_call = report.indirect_calls.get(&last);
+        let riscv_effect = mode
+            .is_riscv()
+            .then(|| riscv::integer_effect(instruction, mode))
+            .flatten();
         let text = match (instruction.flow, report.import_at_transfer(last)) {
-            (Flow::Next, _) => format!("asm {:?}", instruction.text),
+            (Flow::Next, _) => riscv_effect.as_ref().map_or_else(
+                || format!("asm {:?}", instruction.text),
+                |effect| riscv_ir::render(effect, mode.bitness()),
+            ),
             (Flow::Call { target }, Some((slot, import))) => {
                 let mut text = format!("call_import {} via GOT[{slot:#x}]", import.display_name());
                 if let Some(thunk) = target {
@@ -322,6 +332,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             address: last,
             text,
             indirect_call: indirect_call.cloned(),
+            riscv_effect,
         });
     }
     if report.non_returning_calls.contains(&last) {
