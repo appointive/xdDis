@@ -2,12 +2,13 @@ use super::{Image, Mode, Symbol, elf_imports, lossy_name};
 use anyhow::{Context, Result, bail, ensure};
 use object::{
     Endianness, StringTable, elf,
-    endian::{U32, U64},
+    endian::U32,
     pod::{Pod, from_bytes, slice_from_all_bytes, slice_from_bytes},
     read::elf::{Dyn, ElfFile, ElfFile64, FileHeader, ProgramHeader, Rel, Rela, Sym},
 };
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::mem::size_of;
+use std::ops::Range;
 
 const TABLE_ADDRESSES: &[u32] = &[
     elf::DT_HASH,
@@ -111,26 +112,28 @@ pub(super) fn read<'a, Elf: FileHeader<Endian = Endianness>>(
         }
     }
 
-    if matches!(image.mode, Mode::X64 | Mode::Arm64) && Elf::is_type_64_sized() {
+    if (matches!(image.mode, Mode::X64 | Mode::Arm64) && Elf::is_type_64_sized())
+        || image.mode.is_riscv()
+    {
         let mut slots = elf_imports::Slots::default();
         for (address, size) in RELOCATIONS
             .into_iter()
             .filter(|&(address, size)| address != elf::DT_REL && tables.get(size).unwrap_or(0) != 0)
         {
             match tables.relocation_type(address).and_then(|kind| {
-                ensure!(kind == elf::DT_RELA, "invalid ELF64 DT_PLTREL");
-                tables.relocations::<elf::Rela64<_>>(image, address, size, elf::DT_RELAENT)
+                ensure!(kind == elf::DT_RELA, "invalid ELF DT_PLTREL");
+                tables.relocations::<Elf::Rela>(image, address, size, elf::DT_RELAENT)
             }) {
                 Ok(relocations) => {
                     for relocation in relocations {
-                        if relocation.r_addend(endian) != 0 {
+                        if Into::<i64>::into(relocation.r_addend(endian)) != 0 {
                             continue;
                         }
                         let index = relocation.r_sym(endian, false) as usize;
                         if let Some((symbol_type, import)) = imports.get(&index) {
                             slots.insert(
                                 image,
-                                relocation.r_offset(endian),
+                                relocation.r_offset(endian).into(),
                                 relocation.r_type(endian, false),
                                 *symbol_type,
                                 import,
@@ -217,23 +220,15 @@ pub(super) fn arm64_code_pointers(
             }
         }
     };
-    for (address, size) in [
-        (elf::DT_RELA, elf::DT_RELASZ),
-        (elf::DT_JMPREL, elf::DT_PLTRELSZ),
-    ] {
-        if tables.get(size).unwrap_or(0) == 0 {
-            continue;
-        }
-        ensure!(
-            tables.relocation_type(address)? == elf::DT_RELA,
-            "invalid ELF64 DT_PLTREL"
-        );
-        for row in tables.relocations::<elf::Rela64<_>>(image, address, size, elf::DT_RELAENT)? {
-            let target = (row.r_type(endian, false) == elf::R_AARCH64_RELATIVE
-                && row.r_sym(endian, false) == 0)
-                .then(|| row.r_addend(endian) as u64);
-            insert(row.r_offset(endian), target);
-        }
+    for row in tables
+        .rela_tables::<elf::Rela64<_>>(image)?
+        .into_iter()
+        .flatten()
+    {
+        let target = (row.r_type(endian, false) == elf::R_AARCH64_RELATIVE
+            && row.r_sym(endian, false) == 0)
+            .then(|| row.r_addend(endian) as u64);
+        insert(row.r_offset(endian), target);
     }
     tables.visit_packed_relative(image, |base, mut bits| {
         while bits != 0 {
@@ -284,58 +279,55 @@ pub(super) fn readonly_ranges<Elf: FileHeader<Endian = Endianness>>(
         .collect()
 }
 
-pub(super) fn relocated_code_pointer(
+pub(super) fn relocated_code_pointer<Elf: FileHeader<Endian = Endianness>>(
     image: &Image<'_>,
-    file: &ElfFile64<'_>,
+    file: &ElfFile<'_, Elf>,
     slot: u64,
 ) -> Result<Option<u64>> {
-    let Some(bytes) = image.file_data_at(slot, 8) else {
+    let Some(bytes) = image.file_data_at(slot, image.mode.bitness() as usize / 8) else {
         return Ok(None);
     };
     let Some(tables) = Tables::read(file)? else {
         return Ok(None);
     };
-    // Both supported 64-bit ABIs use RELA for ordinary dynamic relocations.
+    // The supported ABIs use RELA for ordinary dynamic relocations.
     if tables.get(elf::DT_RELSZ).unwrap_or(0) != 0 {
         return Ok(None);
     }
     let kind = match image.mode {
         Mode::Arm64 => elf::R_AARCH64_RELATIVE,
         Mode::X64 => elf::R_X86_64_RELATIVE,
+        Mode::RiscV32 | Mode::RiscV64 => elf::R_RISCV_RELATIVE,
         _ => return Ok(None),
     };
     let mut explicit = None;
-    for (address, size) in [
-        (elf::DT_RELA, elf::DT_RELASZ),
-        (elf::DT_JMPREL, elf::DT_PLTRELSZ),
-    ] {
-        if tables.get(size).unwrap_or(0) == 0 {
-            continue;
-        }
-        ensure!(
-            tables.relocation_type(address)? == elf::DT_RELA,
-            "invalid ELF64 DT_PLTREL"
-        );
-        let rows = tables.relocations::<elf::Rela64<_>>(image, address, size, elf::DT_RELAENT)?;
-        for row in rows
-            .iter()
-            .filter(|row| row.r_offset(tables.endian) == slot)
+    for row in tables
+        .rela_tables::<Elf::Rela>(image)?
+        .into_iter()
+        .flatten()
+        .filter(|row| Into::<u64>::into(row.r_offset(tables.endian)) == slot)
+    {
+        if explicit.is_some()
+            || row.r_type(tables.endian, false) != kind
+            || row.r_sym(tables.endian, false) != 0
         {
-            if explicit.is_some()
-                || row.r_type(tables.endian, false) != kind
-                || row.r_sym(tables.endian, false) != 0
-            {
-                return Ok(None);
-            }
-            explicit = Some(row.r_addend(tables.endian) as u64);
+            return Ok(None);
         }
+        let addend: i64 = row.r_addend(tables.endian).into();
+        explicit = Some(image.mode.wrap_address(addend as u64));
     }
     let packed = tables.has_packed_relative_at(image, slot)?;
     match (explicit, packed) {
         (Some(address), false) => Ok(Some(address)),
-        (None, true) => Ok(Some(u64::from_le_bytes(bytes.try_into().unwrap()))),
+        (None, true) => Ok(Some(elf_word(bytes))),
         _ => Ok(None),
     }
+}
+
+fn elf_word(bytes: &[u8]) -> u64 {
+    let mut word = [0; 8];
+    word[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(word)
 }
 
 struct Tables {
@@ -639,11 +631,63 @@ impl Tables {
             .map_err(|_| anyhow::anyhow!("invalid ELF relocations"))
     }
 
+    fn rela_tables<'a, T: Rela>(&self, image: &Image<'a>) -> Result<Vec<&'a [T]>> {
+        let width = size_of::<T>() as u64;
+        let range = |address, size| -> Result<Option<Range<u64>>> {
+            let size = self.get(size).unwrap_or(0);
+            if size == 0 {
+                return Ok(None);
+            }
+            ensure!(
+                self.relocation_type(address)? == elf::DT_RELA,
+                "invalid ELF DT_PLTREL"
+            );
+            ensure!(
+                size % width == 0 && self.get(elf::DT_RELAENT).is_none_or(|entry| entry == width),
+                "invalid ELF relocation size"
+            );
+            let start = self.require(address)?;
+            let end = start
+                .checked_add(size)
+                .context("ELF relocation range overflows")?;
+            Ok(Some(start..end))
+        };
+        let ordinary = range(elf::DT_RELA, elf::DT_RELASZ)?;
+        let plt = range(elf::DT_JMPREL, elf::DT_PLTRELSZ)?;
+        let ranges = match (ordinary, plt) {
+            (Some(ordinary), Some(plt)) if ordinary.start < plt.end && plt.start < ordinary.end => {
+                // GNU ld can include .rela.plt in DT_RELASZ even when each section
+                // has its own file mapping. Read those shared rows once.
+                ensure!(
+                    ordinary.start <= plt.start
+                        && plt.end <= ordinary.end
+                        && (plt.start - ordinary.start) % width == 0,
+                    "inconsistent ELF relocation ranges"
+                );
+                vec![ordinary.start..plt.start, plt.end..ordinary.end, plt]
+            }
+            (ordinary, plt) => [ordinary, plt].into_iter().flatten().collect(),
+        };
+        ranges
+            .into_iter()
+            .filter(|range| !range.is_empty())
+            .map(|range| {
+                let size = usize::try_from(range.end - range.start)?;
+                let bytes = image
+                    .file_data_at(range.start, size)
+                    .context("unmapped ELF relocations")?;
+                slice_from_all_bytes(bytes).map_err(|_| anyhow::anyhow!("invalid ELF relocations"))
+            })
+            .collect()
+    }
+
     fn has_packed_relative_at(&self, image: &Image<'_>, slot: u64) -> Result<bool> {
         let mut found = false;
+        let width = u64::from(image.mode.bitness() / 8);
+        let window = u64::from(image.mode.bitness() - 1) * width;
         self.visit_packed_relative(image, |base, bits| {
             let matches = slot.checked_sub(base).is_some_and(|offset| {
-                offset < 63 * 8 && offset % 8 == 0 && bits & (1 << (offset / 8)) != 0
+                offset < window && offset % width == 0 && bits & (1 << (offset / width)) != 0
             });
             ensure!(!found || !matches, "duplicate ELF RELR slot");
             found |= matches;
@@ -657,19 +701,28 @@ impl Tables {
         image: &Image<'_>,
         mut visit: impl FnMut(u64, u64) -> Result<()>,
     ) -> Result<()> {
-        if self.get(DT_RELRSZ).unwrap_or(0) == 0 {
+        let size = self.get(DT_RELRSZ).unwrap_or(0);
+        if size == 0 {
             return Ok(());
         }
-        ensure!(self.get(DT_RELRENT) == Some(8), "invalid ELF64 DT_RELRENT");
-        let entries = self.relocations::<U64<_>>(image, DT_RELR, DT_RELRSZ, DT_RELRENT)?;
+        let width = u64::from(image.mode.bitness() / 8);
+        ensure!(
+            self.get(DT_RELRENT) == Some(width) && size % width == 0,
+            "invalid ELF DT_RELRENT or DT_RELRSZ"
+        );
+        let entries = self.sized_bytes(image, DT_RELR, size)?;
         let mut next = None;
-        for entry in entries {
-            let entry = entry.get(self.endian);
+        for bytes in entries.chunks_exact(width as usize) {
+            let entry = elf_word(bytes);
             let (base, bits, size) = if entry & 1 == 0 {
-                (entry, 1, 8)
+                (entry, 1, width)
             } else {
                 let base = next.context("ELF RELR bitmap has no base address")?;
-                (base, entry >> 1, 63 * 8)
+                (
+                    base,
+                    entry >> 1,
+                    u64::from(image.mode.bitness() - 1) * width,
+                )
             };
             next = Some(
                 base.checked_add(size)

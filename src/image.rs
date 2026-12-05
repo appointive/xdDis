@@ -213,8 +213,12 @@ impl<'a> Image<'a> {
                 )),
             }
         }
+        image.runtime_main = match &file {
+            object::File::Elf32(file) if mode.is_riscv() => elf_startup::find_main(&image, file),
+            object::File::Elf64(file) => elf_startup::find_main(&image, file),
+            _ => None,
+        };
         if let object::File::Elf64(file) = &file {
-            image.runtime_main = elf_startup::find_main(&image, file);
             if image.mode == Mode::Arm64 {
                 match elf_dynamic::arm64_code_pointers(&image, file) {
                     Ok(pointers) => image.arm64_code_pointers = pointers,
@@ -365,7 +369,10 @@ impl<'a> Image<'a> {
         let imports = match file {
             object::File::Pe32(file) => pe_imports::read(self, file),
             object::File::Pe64(file) => pe_imports::read(self, file),
-            object::File::Elf64(file) if matches!(self.mode, Mode::X64 | Mode::Arm64) => {
+            object::File::Elf32(file) if self.mode.is_riscv() => elf_imports::read(self, file),
+            object::File::Elf64(file)
+                if matches!(self.mode, Mode::X64 | Mode::Arm64) || self.mode.is_riscv() =>
+            {
                 elf_imports::read(self, file)
             }
             _ => file

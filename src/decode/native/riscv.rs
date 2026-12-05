@@ -4,6 +4,9 @@ use crate::{
     image::Mode,
 };
 
+mod address;
+pub(crate) use address::{AddressTracker, elf_plt_slot, links_ra, loads_gp};
+
 #[derive(Clone, Copy)]
 pub(crate) enum SwitchOp {
     Constant(u32, u64),

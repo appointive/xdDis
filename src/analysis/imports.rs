@@ -1,7 +1,7 @@
 use super::{Analysis, Function, FunctionSource, Reference, ReferenceKind};
 use crate::{
     decode::{
-        Arm64AddressTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot, x64_thunk_slot,
+        Arm64AddressTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot, riscv, x64_thunk_slot,
         x86_import_operand,
     },
     image::{Format, Image, Mode},
@@ -37,7 +37,9 @@ pub(super) fn call_does_not_return(image: &Image<'_>, flow: Flow) -> bool {
 }
 
 pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
-    if report.import_slots.is_empty() || !matches!(image.mode, Mode::X64 | Mode::Arm64) {
+    if report.import_slots.is_empty()
+        || !(matches!(image.mode, Mode::X64 | Mode::Arm64) || image.mode.is_riscv())
+    {
         return;
     }
     let plt: Vec<_> = image
@@ -67,6 +69,9 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
                 || (matches!(image.format, Format::Elf)
                     && image.code_at(target).is_some_and(|bytes| match image.mode {
                         Mode::Arm64 => arm64_elf_plt_slot(target, bytes).is_some(),
+                        Mode::RiscV32 | Mode::RiscV64 => {
+                            riscv::elf_plt_slot(image.mode, target, bytes).is_some()
+                        }
                         _ => is_x64_plt_entry(target, bytes),
                     })) =>
             {
@@ -80,11 +85,11 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
         .into_iter()
         .filter_map(|entry| {
             let bytes = image.code_at(entry)?;
-            let slot = if image.mode == Mode::Arm64 {
-                arm64_elf_plt_slot(entry, bytes)?
-            } else {
-                x64_thunk_slot(&mut decoder, entry, bytes)?
-            };
+            let slot = match image.mode {
+                Mode::Arm64 => arm64_elf_plt_slot(entry, bytes),
+                Mode::RiscV32 | Mode::RiscV64 => riscv::elf_plt_slot(image.mode, entry, bytes),
+                _ => x64_thunk_slot(&mut decoder, entry, bytes),
+            }?;
             function_slot(report, slot).map(|slot| (entry, slot))
         })
         .collect();
@@ -131,6 +136,15 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
     if image.mode == Mode::Arm64 {
         for block in report.blocks.values() {
             let mut tracker = Arm64AddressTracker::default();
+            transfers.extend(report.block_instructions(block).filter_map(|instruction| {
+                let slot = function_slot(report, tracker.transfer_slot(instruction)?)?;
+                Some((instruction.address, slot))
+            }));
+        }
+    }
+    if image.mode.is_riscv() {
+        for block in report.blocks.values() {
+            let mut tracker = riscv::AddressTracker::new(image.mode);
             transfers.extend(report.block_instructions(block).filter_map(|instruction| {
                 let slot = function_slot(report, tracker.transfer_slot(instruction)?)?;
                 Some((instruction.address, slot))

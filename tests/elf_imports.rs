@@ -1,6 +1,6 @@
 use object::{
     elf,
-    read::elf::{Dyn, ElfFile64, ProgramHeader},
+    read::elf::{Dyn, ElfFile32, ElfFile64, ProgramHeader},
 };
 use xddis::{
     analysis::{
@@ -43,13 +43,30 @@ const ARM64_TABLE_RELR: &[u8] = include_bytes!("fixtures/elf-imports/call-tables
 const ARM64_SELECTOR: &[u8] = include_bytes!("fixtures/elf-imports/selector-arm64.so");
 // zig cc -target aarch64-linux-gnu -shared -fPIC -s noreturn-arm64.S -lc -o noreturn-arm64.so
 const ARM64_NORETURN: &[u8] = include_bytes!("fixtures/elf-imports/noreturn-arm64.so");
+// For each width assemble riscv-libc.S and start-riscv.S with
+// zig cc -target riscv{32,64}-linux-gnu -fPIC -c. Link the stub with
+// zig ld.lld -shared -soname=libc.so.6 --version-script=riscv-libc.map.
+// Link the executable against the stub with -pie --no-relax -s, adding
+// --pack-dyn-relocs=relr on RV64. For the direct variant use -DDIRECT_MAIN
+// when assembling and omit --no-relax and --pack-dyn-relocs=relr.
+const RISCV_START32: &[u8] = include_bytes!("fixtures/elf-imports/start-riscv32.elf");
+const RISCV_START64: &[u8] = include_bytes!("fixtures/elf-imports/start-riscv64.elf");
+const RISCV_START_DIRECT: &[u8] = include_bytes!("fixtures/elf-imports/start-riscv64-direct.elf");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
-    let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
-    let mut bytes = bytes[..offset].to_vec();
-    bytes[40..48].fill(0);
-    bytes[58..64].fill(0);
-    bytes
+    if bytes[4] == elf::ELFCLASS32 {
+        let offset = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
+        let mut bytes = bytes[..offset].to_vec();
+        bytes[32..36].fill(0);
+        bytes[46..52].fill(0);
+        bytes
+    } else {
+        let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+        let mut bytes = bytes[..offset].to_vec();
+        bytes[40..48].fill(0);
+        bytes[58..64].fill(0);
+        bytes
+    }
 }
 
 fn dynamic_tag(bytes: &[u8], tag: u32) -> (usize, u64) {
@@ -573,6 +590,125 @@ fn stripped_elf_startup_seeds_main_from_glibc_arguments() {
                 "__libc_start_main"
             );
         }
+    }
+}
+
+#[test]
+fn riscv_startup_recovers_main_and_versioned_plt_and_got_transfers() {
+    for (bytes, mode) in [
+        (RISCV_START32, Mode::RiscV32),
+        (RISCV_START64, Mode::RiscV64),
+        (RISCV_START_DIRECT, Mode::RiscV64),
+    ] {
+        for bytes in [bytes, &without_sections(bytes)] {
+            let image = Image::parse_as(bytes, Some(mode)).unwrap();
+            let entry = image.entry.unwrap();
+            let main = image.runtime_main.as_ref().unwrap();
+            assert_eq!(main.address, entry + 0x40);
+            assert_eq!(image.resolve("main").unwrap(), main.address);
+            assert!(
+                image
+                    .symbols_at(main.address)
+                    .all(|symbol| symbol.name != "main")
+            );
+
+            let report = analyze(&image, &[], Options::default()).unwrap();
+            assert!(
+                report.functions[&main.address]
+                    .sources
+                    .contains(&FunctionSource::RuntimeMain)
+            );
+            let (slot, import) = report.import_at_transfer(main.transfer).unwrap();
+            assert_eq!(import.display_name(), "__libc_start_main@GLIBC_2.34");
+            assert_eq!(import.library, "libc.so.6");
+            let thunk = report.instructions[&main.transfer].flow.target().unwrap();
+            assert_eq!(report.import_thunks[&thunk], slot);
+            assert!(report.references_to(main.address).iter().any(|reference| {
+                reference.source == main.transfer && reference.kind == ReferenceKind::Callback
+            }));
+            let puts: Vec<_> = report
+                .import_slots
+                .iter()
+                .filter(|(_, import)| import.name == "puts")
+                .collect();
+            assert_eq!(puts.len(), 2);
+            for (&slot, import) in puts {
+                assert_eq!(import.display_name(), "puts@GLIBC_2.34");
+                assert!(report.references_to(slot).iter().any(|reference| {
+                    reference.kind == ReferenceKind::Import && reference.source >= main.address
+                }));
+            }
+            let ir = lift_ir(&report, mode, main.address, Abi::Unknown, None).unwrap();
+            assert_eq!(ir.blocks.iter().filter(|block| {
+                matches!(&block.terminator.exit, IrExit::ImportJump { name, .. } if name == "puts@GLIBC_2.34")
+            }).count(), 2);
+        }
+    }
+}
+
+#[test]
+fn riscv_startup_rejects_a_clobbered_callback_and_malformed_plt() {
+    let bytes = without_sections(RISCV_START64);
+    let image = Image::parse(&bytes).unwrap();
+    let main = image.runtime_main.as_ref().unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let clobber = report
+        .instructions
+        .range(image.entry.unwrap()..main.transfer)
+        .find_map(|(&address, op)| (op.text == "c.li a3, 0").then_some(address))
+        .unwrap();
+    let mut overwritten = bytes.clone();
+    let offset = window_at(&bytes, clobber);
+    overwritten[offset..offset + 2].copy_from_slice(&0x4501_u16.to_le_bytes()); // C.LI a0, 0
+    assert!(Image::parse(&overwritten).unwrap().runtime_main.is_none());
+
+    let thunk = report.instructions[&main.transfer].flow.target().unwrap();
+    let offset = window_at(&bytes, thunk + 4);
+    let mut malformed = bytes;
+    let op = u32::from_le_bytes(malformed[offset..offset + 4].try_into().unwrap());
+    malformed[offset..offset + 4].copy_from_slice(&(op & !(31 << 15)).to_le_bytes());
+    let image = Image::parse(&malformed).unwrap();
+    assert!(image.runtime_main.is_none());
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    assert!(!report.import_thunks.contains_key(&thunk));
+}
+
+#[test]
+fn riscv_startup_accepts_gnu_ld_relocation_ranges_covering_plt() {
+    let file = ElfFile32::<object::Endianness>::parse(RISCV_START32).unwrap();
+    let endian = file.endian();
+    let segment = file
+        .elf_program_headers()
+        .iter()
+        .find(|segment| segment.p_type(endian) == elf::PT_DYNAMIC)
+        .unwrap();
+    let rows = segment.dynamic(endian, RISCV_START32).unwrap().unwrap();
+    let find = |tag| {
+        rows.iter()
+            .enumerate()
+            .find(|(_, row)| row.tag32(endian) == Some(tag))
+            .unwrap()
+    };
+    let (index, rela_size) = find(elf::DT_RELASZ);
+    let rela_size = rela_size.d_val(endian);
+    let plt_size = find(elf::DT_PLTRELSZ).1.d_val(endian);
+    assert_eq!(
+        find(elf::DT_RELA).1.d_val(endian) + rela_size,
+        find(elf::DT_JMPREL).1.d_val(endian)
+    );
+    let offset = segment.p_offset(endian) as usize + index * 8 + 4;
+    let mut bytes = RISCV_START32.to_vec();
+    bytes[offset..offset + 4].copy_from_slice(&(rela_size + plt_size).to_le_bytes());
+
+    for bytes in [&bytes, &without_sections(&bytes)] {
+        let image = Image::parse(bytes).unwrap();
+        let main = image.runtime_main.as_ref().unwrap();
+        assert_eq!(main.address, image.entry.unwrap() + 0x40);
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        assert_eq!(
+            report.import_at_transfer(main.transfer).unwrap().1.name,
+            "__libc_start_main"
+        );
     }
 }
 

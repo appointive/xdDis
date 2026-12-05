@@ -1,14 +1,14 @@
 use super::{Image, Import, Mode, lossy_name};
 use anyhow::Result;
 use object::{
-    Object, RelocationFlags, RelocationTarget, SymbolIndex, elf,
-    read::elf::{ElfFile64, Sym},
+    Endianness, Object, RelocationFlags, RelocationTarget, SymbolIndex, elf,
+    read::elf::{ElfFile, FileHeader, Sym},
 };
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
-pub(super) fn read(
+pub(super) fn read<Elf: FileHeader<Endian = Endianness>>(
     image: &Image<'_>,
-    file: &ElfFile64<'_>,
+    file: &ElfFile<'_, Elf>,
 ) -> Result<(Vec<Import>, BTreeMap<u64, Import>)> {
     let endian = file.endian();
     let symbols = file.elf_dynamic_symbol_table();
@@ -96,6 +96,8 @@ impl Slots {
         let (jump_slot, glob_dat) = match image.mode {
             Mode::X64 => (elf::R_X86_64_JUMP_SLOT, elf::R_X86_64_GLOB_DAT),
             Mode::Arm64 => (elf::R_AARCH64_JUMP_SLOT, elf::R_AARCH64_GLOB_DAT),
+            Mode::RiscV32 => (elf::R_RISCV_JUMP_SLOT, elf::R_RISCV_32),
+            Mode::RiscV64 => (elf::R_RISCV_JUMP_SLOT, elf::R_RISCV_64),
             _ => return,
         };
         if (kind != jump_slot && kind != glob_dat)
@@ -104,7 +106,9 @@ impl Slots {
                 elf::STT_NOTYPE | elf::STT_OBJECT | elf::STT_FUNC | elf::STT_GNU_IFUNC
             )
             || self.ambiguous.contains(&address)
-            || image.file_data_at(address, 8).is_none()
+            || image
+                .file_data_at(address, image.mode.bitness() as usize / 8)
+                .is_none()
         {
             return;
         }
