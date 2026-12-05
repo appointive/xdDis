@@ -3,6 +3,7 @@ mod ir;
 mod lift;
 mod presentation;
 mod recover;
+mod riscv_abi;
 mod riscv_ir;
 mod riscv_stack;
 mod structure;
@@ -19,6 +20,7 @@ use crate::{
 };
 pub use ir::{IrBlock, IrExit, IrFunction, IrOperation, IrTerminator, lift_ir};
 pub use recover::{Pointee, ValueType, Variable};
+pub use riscv_abi::{RiscVInput, RiscVResult};
 pub use riscv_stack::RiscVStackAccess;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

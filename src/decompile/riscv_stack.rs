@@ -1,10 +1,11 @@
 use super::{
-    IrBlock, IrOperation, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
-    RiscVIntegerOperator as Operator,
+    IrBlock, IrExit, IrOperation, RiscVInput, RiscVIntegerEffect as Effect,
+    RiscVIntegerOperand as Operand, RiscVIntegerOperator as Operator, RiscVResult,
+    riscv_abi::{A0, AbiState, Observations, preserves_destination},
 };
 use crate::{
     analysis::{Analysis, EdgeKind},
-    decode::{Flow, Instruction, riscv_gpr},
+    decode::{Flow, Instruction, riscv, riscv_gpr},
     image::Mode,
 };
 use serde::Serialize;
@@ -42,14 +43,20 @@ impl fmt::Display for RiscVStackAccess {
     }
 }
 
-pub(super) fn annotate(report: &Analysis, mode: Mode, entry: u64, blocks: &mut [IrBlock]) {
+pub(super) fn annotate(
+    report: &Analysis,
+    mode: Mode,
+    entry: u64,
+    blocks: &mut [IrBlock],
+    void: bool,
+) -> Vec<RiscVInput> {
     let indexes: BTreeMap<_, _> = blocks
         .iter()
         .enumerate()
         .map(|(index, block)| (block.address, index))
         .collect();
     let Some(&entry) = indexes.get(&entry) else {
-        return;
+        return Vec::new();
     };
     let mut inputs = vec![None; blocks.len()];
     inputs[entry] = Some(State::entry());
@@ -87,13 +94,35 @@ pub(super) fn annotate(report: &Analysis, mode: Mode, entry: u64, blocks: &mut [
         }
     }
 
+    let mut observed = Observations::default();
     for (block, input) in blocks.iter_mut().zip(inputs) {
         let Some(mut state) = input else { continue };
         for operation in &mut block.operations {
-            operation.stack_access =
-                state.apply(mode, operation, &report.instructions[&operation.address]);
+            let instruction = &report.instructions[&operation.address];
+            observed.operation(&state.abi, operation, instruction, mode.bitness());
+            operation.stack_access = state.apply(mode, operation, instruction);
+            observed.stack_load(&state.abi, operation);
+        }
+        let terminal = &mut block.terminator;
+        if let Some(instruction) = report.instructions.get(&terminal.address) {
+            observed.transfer(&state.abi, instruction);
+            if !void
+                && matches!(terminal.exit, IrExit::Return { .. })
+                && riscv::is_abi_return(instruction)
+                && state.abi.result_defined
+            {
+                let constant = match state.get(A0) {
+                    Value::Constant(value) => Some(value),
+                    _ => None,
+                };
+                terminal.riscv_result = Some(RiscVResult {
+                    register: A0,
+                    constant,
+                });
+            }
         }
     }
+    observed.into_inputs()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -108,6 +137,7 @@ enum Value {
 struct State {
     registers: [Value; 32],
     spills: BTreeMap<i64, Value>,
+    abi: AbiState,
 }
 
 impl State {
@@ -117,6 +147,7 @@ impl State {
         Self {
             registers,
             spills: BTreeMap::new(),
+            abi: AbiState::unknown(),
         }
     }
 
@@ -126,6 +157,7 @@ impl State {
             *register = Value::Entry(index as u32);
         }
         state.registers[SP] = Value::Stack(0);
+        state.abi = AbiState::entry();
         state
     }
 
@@ -140,7 +172,8 @@ impl State {
         let before = self.spills.len();
         self.spills
             .retain(|offset, value| incoming.spills.get(offset) == Some(value));
-        changed || self.spills.len() != before
+        let abi_changed = self.abi.join(&incoming.abi);
+        changed || self.spills.len() != before || abi_changed
     }
 
     fn apply(
@@ -152,9 +185,9 @@ impl State {
         let xlen = mode.bitness();
         let word_bytes = i64::from(xlen / 8);
         match operation.riscv_effect {
-            Some(Effect::Address { destination, .. }) => self.set(destination, Value::Unknown),
+            Some(Effect::Address { destination, .. }) => self.define(destination, Value::Unknown),
             Some(Effect::Constant { destination, value }) => {
-                self.set(destination, Value::Constant(value))
+                self.define(destination, Value::Constant(value))
             }
             Some(Effect::Binary {
                 destination,
@@ -163,11 +196,14 @@ impl State {
                 right,
                 width,
             }) => {
+                if preserves_destination(destination, operator, left, right, width, xlen) {
+                    return None;
+                }
                 let rhs = match right {
                     Operand::Register(register) => self.get(register),
                     Operand::Immediate(value) => Value::Constant(value as u64),
                 };
-                self.set(
+                self.define(
                     destination,
                     binary(mode, operator, self.get(left), rhs, width),
                 );
@@ -184,7 +220,7 @@ impl State {
                     .filter(|_| width == xlen)
                     .and_then(|offset| self.spills.get(&offset).copied())
                     .unwrap_or(Value::Unknown);
-                self.set(destination, value);
+                self.define(destination, value);
                 return offset.map(|offset| stack_access(offset, width, value));
             }
             Some(Effect::Store {
@@ -195,10 +231,12 @@ impl State {
             }) => {
                 let Some(offset) = self.stack_offset(mode, base, offset, width) else {
                     self.spills.clear();
+                    self.abi.stack_unknown();
                     return None;
                 };
                 let bytes = i64::from(width / 8);
                 let end = offset + bytes;
+                self.abi.stack_write(offset, end);
                 self.spills
                     .retain(|&start, _| start >= end || start + word_bytes <= offset);
                 let value = if width == xlen {
@@ -220,6 +258,7 @@ impl State {
                     self.registers[register] = Value::Unknown;
                 }
                 self.spills.clear();
+                self.abi.call();
             }
             None => self.apply_opaque(instruction),
         }
@@ -232,12 +271,13 @@ impl State {
             let rd = (word >> 7) & 31;
             match word & 0x7f {
                 0x0f if (word >> 12) & 7 <= 1 => return, // FENCE and FENCE.I
-                0x13 | 0x1b | 0x33 | 0x3b => return self.set(rd, Value::Unknown),
+                0x13 | 0x1b | 0x33 | 0x3b => return self.clobber(rd),
                 0x07 => return, // FP and vector loads have no integer destination.
                 0x27 | 0x2f => {
                     self.spills.clear();
+                    self.abi.stack_unknown();
                     if word & 0x7f == 0x2f {
-                        self.set(rd, Value::Unknown);
+                        self.clobber(rd);
                     }
                     return;
                 }
@@ -251,9 +291,18 @@ impl State {
         self.registers[register as usize]
     }
 
-    fn set(&mut self, register: u32, value: Value) {
+    fn clobber(&mut self, register: u32) {
+        if register != 0 {
+            self.registers[register as usize] = Value::Unknown;
+            self.abi.write_register(register, false, false);
+        }
+    }
+
+    fn define(&mut self, register: u32, value: Value) {
         if register != 0 {
             self.registers[register as usize] = value;
+            let entry = value == Value::Entry(register);
+            self.abi.write_register(register, entry, !entry);
         }
     }
 

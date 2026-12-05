@@ -1,15 +1,189 @@
 use xddis::{
     analysis::{EdgeKind, FunctionSource, Options, ReferenceKind, analyze, analyze_incremental},
     decode::{Disassembler, Flow, Syntax},
-    decompile::{Abi, IrFunction, RiscVIntegerEffect, RiscVStackAccess, decompile, lift_ir},
+    decompile::{
+        Abi, IrFunction, RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, decompile,
+        lift_ir,
+    },
     image::{Image, Mode},
 };
 
 fn riscv_ir_words(words: &[u32], mode: Mode) -> IrFunction {
     let code: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-    let image = Image::raw(&code, mode, 0x1000).unwrap();
+    riscv_ir_bytes(&code, mode)
+}
+
+fn riscv_ir_bytes(code: &[u8], mode: Mode) -> IrFunction {
+    let image = Image::raw(code, mode, 0x1000).unwrap();
     let report = analyze(&image, &[], Options::default()).unwrap();
     lift_ir(&report, mode, 0x1000, Abi::Unknown, None).unwrap()
+}
+
+#[test]
+fn riscv_ir_recovers_sparse_register_and_stack_inputs_and_results() {
+    // Clang -O2 for a ten-argument function using only a2, a6, and the ninth
+    // argument. The two paths return 7 or the sum of a6 and the stack input.
+    for (mode, saves, load, restores) in [
+        (Mode::RiscV32, [0xc606, 0xc422], 0x4008, [0x40b2, 0x4422]),
+        (Mode::RiscV64, [0xe406, 0xe022], 0x6008, [0x60a2, 0x6402]),
+    ] {
+        let code: Vec<_> = [
+            0xe219u16,
+            0x451d,
+            0x8082,
+            0x1141,
+            saves[0],
+            saves[1],
+            0x0800,
+            load,
+            0x9542,
+            restores[0],
+            restores[1],
+            0x0141,
+            0x8082,
+        ]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+        let ir = riscv_ir_bytes(&code, mode);
+        assert_eq!(
+            ir.riscv_inputs,
+            [
+                RiscVInput::Register {
+                    register: 12,
+                    first_use: 0x1000
+                },
+                RiscVInput::Register {
+                    register: 16,
+                    first_use: 0x1010
+                },
+                RiscVInput::Stack {
+                    offset: 0,
+                    width: mode.bitness(),
+                    first_use: 0x100e
+                },
+            ]
+        );
+        let results: Vec<_> = ir
+            .blocks
+            .iter()
+            .filter_map(|block| Some((block.terminator.address, block.terminator.riscv_result?)))
+            .collect();
+        assert_eq!(
+            results,
+            [
+                (
+                    0x1004,
+                    RiscVResult {
+                        register: 10,
+                        constant: Some(7)
+                    }
+                ),
+                (
+                    0x1018,
+                    RiscVResult {
+                        register: 10,
+                        constant: None
+                    }
+                ),
+            ]
+        );
+        let json = serde_json::to_value(&ir).unwrap();
+        assert_eq!(
+            json["riscv_inputs"][2],
+            serde_json::json!({"kind": "stack", "offset": 0, "width": mode.bitness(), "first_use": 0x100e})
+        );
+        assert!(ir.to_string().contains(&format!(
+            "Observed ABI inputs (a2, a6, stack[0x0].{})",
+            mode.bitness()
+        )));
+    }
+}
+
+#[test]
+fn riscv_ir_merges_register_reads_and_rejects_overwritten_stack_inputs() {
+    let ir = riscv_ir_words(
+        &[
+            0x0005_8663, // beqz a1, 0x100c
+            0x0050_0693, // li a3, 5
+            0x0001_2223, // sw zero, 4(sp) overwrites some of the first stack argument
+            0x0001_3503, // ld a0, 0(sp) has an overwrite on one incoming path
+            0x0081_3603, // ld a2, 8(sp) reads a surviving input
+            0x00d5_0533, // add a0, a0, a3 reads incoming a3 on one path
+            0x0000_8067, // ret
+        ],
+        Mode::RiscV64,
+    );
+    assert_eq!(
+        ir.riscv_inputs,
+        [
+            RiscVInput::Register {
+                register: 11,
+                first_use: 0x1000
+            },
+            RiscVInput::Register {
+                register: 13,
+                first_use: 0x1014
+            },
+            RiscVInput::Stack {
+                offset: 8,
+                width: 64,
+                first_use: 0x1010
+            },
+        ]
+    );
+    assert_eq!(
+        ir.blocks.last().unwrap().terminator.riscv_result,
+        Some(RiscVResult {
+            register: 10,
+            constant: None
+        })
+    );
+}
+
+#[test]
+fn riscv_ir_keeps_inferred_results_separate_from_passthrough_and_calls() {
+    let join = riscv_ir_words(
+        &[
+            0x0005_8463, // beqz a1, 0x1008
+            0x0070_0513, // only one path writes a0
+            0x0000_8067,
+        ],
+        Mode::RiscV64,
+    );
+    assert!(
+        join.blocks
+            .last()
+            .unwrap()
+            .terminator
+            .riscv_result
+            .is_none()
+    );
+
+    let pass = riscv_ir_words(&[0x0005_0513, 0x0000_8067], Mode::RiscV64); // mv a0, a0
+    assert!(pass.riscv_inputs.is_empty());
+    assert!(pass.blocks[0].terminator.riscv_result.is_none());
+
+    let call = riscv_ir_words(
+        &[
+            0x00c0_00ef, // call 0x100c
+            0x0005_02b3, // add t0, a0, zero reads the callee's value
+            0x0000_8067,
+            0x0000_8067,
+        ],
+        Mode::RiscV64,
+    );
+    assert!(call.riscv_inputs.is_empty());
+    assert!(call.blocks[0].terminator.riscv_result.is_none());
+
+    let indirect = riscv_ir_words(&[0x0005_8067], Mode::RiscV64); // jr a1
+    assert_eq!(
+        indirect.riscv_inputs,
+        [RiscVInput::Register {
+            register: 11,
+            first_use: 0x1000
+        }]
+    );
 }
 
 #[test]

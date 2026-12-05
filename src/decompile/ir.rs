@@ -1,6 +1,6 @@
 use super::{
-    Abi, Exit, RiscVIntegerEffect, RiscVStackAccess, lift, lift_x86, recovered_addresses, riscv_ir,
-    riscv_stack,
+    Abi, Exit, RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, lift, lift_x86,
+    recovered_addresses, riscv_ir, riscv_stack,
 };
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
@@ -19,6 +19,22 @@ pub struct IrFunction {
     pub name: String,
     pub architecture: Mode,
     pub blocks: Vec<IrBlock>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub riscv_inputs: Vec<RiscVInput>,
+}
+
+impl IrFunction {
+    pub fn input_header(&self) -> Option<String> {
+        if self.riscv_inputs.is_empty() {
+            return None;
+        }
+        let inputs = self
+            .riscv_inputs
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        Some(format!("// Observed ABI inputs ({})", inputs.join(", ")))
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +82,22 @@ pub struct IrTerminator {
     pub address: u64,
     #[serde(flatten)]
     pub exit: IrExit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub riscv_result: Option<RiscVResult>,
+}
+
+impl IrTerminator {
+    pub fn display_text(&self) -> String {
+        let mut text = self.exit.to_string();
+        if let Some(result) = self.riscv_result {
+            text.push_str("  // Integer result candidate ");
+            text.push_str(riscv_gpr(result.register));
+            if let Some(constant) = result.constant {
+                text.push_str(&format!(" = {constant:#x}"));
+            }
+        }
+        text
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -114,8 +146,8 @@ pub fn lift_ir(
     abi: Abi,
     symbols: Option<&DebugSymbols>,
 ) -> Option<IrFunction> {
-    let name = symbols
-        .and_then(|symbols| symbols.function(entry))
+    let debug = symbols.and_then(|symbols| symbols.function(entry));
+    let name = debug
         .map(|function| function.name.as_str())
         .or_else(|| {
             report
@@ -205,6 +237,7 @@ pub fn lift_ir(
                     terminator: IrTerminator {
                         address: block.exit_address,
                         exit,
+                        riscv_result: None,
                     },
                 }
             })
@@ -223,14 +256,20 @@ pub fn lift_ir(
             .collect::<Vec<_>>()
     };
     blocks.sort_unstable_by_key(|block| block.address);
-    if mode.is_riscv() {
-        riscv_stack::annotate(report, mode, entry, &mut blocks);
-    }
+    let riscv_inputs = if mode.is_riscv() {
+        let void = debug
+            .and_then(|function| function.return_type.as_ref())
+            .is_some_and(|ty| ty.is_void);
+        riscv_stack::annotate(report, mode, entry, &mut blocks, void)
+    } else {
+        Vec::new()
+    };
     (!blocks.is_empty()).then_some(IrFunction {
         entry,
         name,
         architecture: mode,
         blocks,
+        riscv_inputs,
     })
 }
 
@@ -242,6 +281,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             operations: Vec::new(),
             terminator: IrTerminator {
                 address,
+                riscv_result: None,
                 exit: IrExit::DecodeGap {
                     resume_at: *resume_at,
                     method: *method,
@@ -366,6 +406,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
         terminator: IrTerminator {
             address: last,
             exit,
+            riscv_result: None,
         },
     }
 }
@@ -477,6 +518,9 @@ impl fmt::Display for IrFunction {
             self.entry,
             self.architecture.label()
         )?;
+        if let Some(header) = self.input_header() {
+            writeln!(f, "{header}")?;
+        }
         for block in &self.blocks {
             writeln!(f, "\n{}", block.header())?;
             for operation in &block.operations {
@@ -490,7 +534,8 @@ impl fmt::Display for IrFunction {
             writeln!(
                 f,
                 "  {:#018x}  {}",
-                block.terminator.address, block.terminator.exit
+                block.terminator.address,
+                block.terminator.display_text()
             )?;
         }
         Ok(())

@@ -1,0 +1,262 @@
+use super::{
+    IrOperation, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
+    RiscVIntegerOperator as Operator,
+};
+use crate::decode::{Instruction, riscv, riscv_gpr};
+use serde::Serialize;
+use std::{collections::BTreeMap, fmt, ops::Range};
+
+pub(super) const A0: u32 = 10;
+
+/// A read of an incoming integer ABI location. These observations can have gaps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RiscVInput {
+    Register {
+        register: u32,
+        first_use: u64,
+    },
+    Stack {
+        offset: i64,
+        width: u32,
+        first_use: u64,
+    },
+}
+
+impl fmt::Display for RiscVInput {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Register { register, .. } => out.write_str(riscv_gpr(register)),
+            Self::Stack { offset, width, .. } => write!(out, "stack[{offset:#x}].{width}"),
+        }
+    }
+}
+
+/// Evidence for the primary integer result register at an explicit return.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct RiscVResult {
+    pub register: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub constant: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AbiState {
+    incoming: u8,
+    pub result_defined: bool,
+    /// Bytes at or above the entry SP which may have changed on any path.
+    stack_writes: Option<Vec<Range<i64>>>,
+}
+
+impl AbiState {
+    pub fn unknown() -> Self {
+        Self {
+            incoming: 0,
+            result_defined: false,
+            stack_writes: None,
+        }
+    }
+
+    pub fn entry() -> Self {
+        Self {
+            incoming: u8::MAX,
+            result_defined: false,
+            stack_writes: Some(Vec::new()),
+        }
+    }
+
+    pub fn join(&mut self, incoming: &Self) -> bool {
+        let before = (self.incoming, self.result_defined);
+        self.incoming |= incoming.incoming;
+        self.result_defined &= incoming.result_defined;
+        let mut changed = (self.incoming, self.result_defined) != before;
+        if let Some(ranges) = &incoming.stack_writes {
+            for range in ranges {
+                changed |= self.stack_write(range.start, range.end);
+            }
+        } else {
+            changed |= self.stack_writes.take().is_some();
+        }
+        changed
+    }
+
+    pub fn write_register(&mut self, register: u32, entry_value: bool, result: bool) {
+        if let Some(bit) = argument_bit(register) {
+            self.incoming &= !bit;
+            if entry_value {
+                self.incoming |= bit;
+            }
+        }
+        if register == A0 {
+            self.result_defined = result;
+        }
+    }
+
+    pub fn call(&mut self) {
+        *self = Self::unknown();
+    }
+
+    pub fn stack_unknown(&mut self) {
+        self.stack_writes = None;
+    }
+
+    pub fn stack_write(&mut self, start: i64, end: i64) -> bool {
+        if end <= 0 {
+            return false;
+        }
+        let Some(ranges) = &mut self.stack_writes else {
+            return false;
+        };
+        let mut start = start.max(0);
+        let mut end = end;
+        let first = ranges.partition_point(|range| range.end < start);
+        if ranges
+            .get(first)
+            .is_some_and(|range| range.start <= start && end <= range.end)
+        {
+            return false;
+        }
+        let tail = first + ranges[first..].partition_point(|range| range.start <= end);
+        if first < tail {
+            start = start.min(ranges[first].start);
+            end = end.max(ranges[tail - 1].end);
+        }
+        ranges.splice(first..tail, [start..end]);
+        // A very fragmented write set can conservatively cover the whole input area.
+        if ranges.len() > 64 {
+            self.stack_writes = None;
+        }
+        true
+    }
+
+    fn reads_entry_stack(&self, offset: i64, width: u32) -> bool {
+        let Some(end) = offset.checked_add(i64::from(width / 8)) else {
+            return false;
+        };
+        offset >= 0
+            && self.stack_writes.as_ref().is_some_and(|ranges| {
+                let next = ranges.partition_point(|range| range.end <= offset);
+                ranges.get(next).is_none_or(|range| range.start >= end)
+            })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Observations {
+    register_reads: BTreeMap<u32, u64>,
+    stack_reads: BTreeMap<(i64, u32), u64>,
+}
+
+impl Observations {
+    pub fn operation(
+        &mut self,
+        state: &AbiState,
+        operation: &IrOperation,
+        instruction: &Instruction,
+        xlen: u32,
+    ) {
+        let address = operation.address;
+        match operation.riscv_effect {
+            Some(Effect::Binary {
+                destination,
+                operator,
+                left,
+                right,
+                width,
+            }) if destination != 0
+                && !preserves_destination(destination, operator, left, right, width, xlen) =>
+            {
+                self.register(state, left, address);
+                if let Operand::Register(right) = right {
+                    self.register(state, right, address);
+                }
+            }
+            Some(Effect::Load { base, .. }) => {
+                self.register(state, base, address);
+            }
+            Some(Effect::Store { source, base, .. }) => {
+                self.register(state, source, address);
+                self.register(state, base, address);
+            }
+            None => self.transfer(state, instruction),
+            _ => {}
+        }
+    }
+
+    pub fn stack_load(&mut self, state: &AbiState, operation: &IrOperation) {
+        if !matches!(operation.riscv_effect, Some(Effect::Load { destination, .. }) if destination != 0)
+        {
+            return;
+        }
+        let Some(access) = operation.stack_access else {
+            return;
+        };
+        if state.reads_entry_stack(access.offset, access.width) {
+            let first = self
+                .stack_reads
+                .entry((access.offset, access.width))
+                .or_insert(operation.address);
+            *first = (*first).min(operation.address);
+        }
+    }
+
+    pub fn transfer(&mut self, state: &AbiState, instruction: &Instruction) {
+        if let Some((lhs, rhs, _)) = riscv::branch_comparison(instruction) {
+            self.register(state, lhs, instruction.address);
+            self.register(state, rhs, instruction.address);
+        }
+        if let Some((base, _)) = riscv::indirect_register(instruction) {
+            self.register(state, base, instruction.address);
+        }
+    }
+
+    fn register(&mut self, state: &AbiState, register: u32, address: u64) {
+        if argument_bit(register).is_some_and(|bit| state.incoming & bit != 0) {
+            let first = self.register_reads.entry(register).or_insert(address);
+            *first = (*first).min(address);
+        }
+    }
+
+    pub fn into_inputs(self) -> Vec<RiscVInput> {
+        self.register_reads
+            .into_iter()
+            .map(|(register, first_use)| RiscVInput::Register {
+                register,
+                first_use,
+            })
+            .chain(
+                self.stack_reads
+                    .into_iter()
+                    .map(|((offset, width), first_use)| RiscVInput::Stack {
+                        offset,
+                        width,
+                        first_use,
+                    }),
+            )
+            .collect()
+    }
+}
+
+pub(super) fn preserves_destination(
+    destination: u32,
+    operator: Operator,
+    left: u32,
+    right: Operand,
+    width: u32,
+    xlen: u32,
+) -> bool {
+    width == xlen
+        && match (operator, right) {
+            (Operator::Add | Operator::Sub, Operand::Immediate(0) | Operand::Register(0)) => {
+                destination == left
+            }
+            (Operator::Add, Operand::Register(register)) if left == 0 => destination == register,
+            _ => false,
+        }
+}
+
+fn argument_bit(register: u32) -> Option<u8> {
+    (A0..A0 + 8)
+        .contains(&register)
+        .then(|| 1 << (register - A0))
+}

@@ -1,4 +1,6 @@
-use super::{IntegerEffect, IntegerOperand, IntegerOperator, bits, integer_effect, signed};
+use super::{
+    IntegerEffect, IntegerOperand, IntegerOperator, bits, indirect_register, integer_effect, signed,
+};
 use crate::{
     decode::{AddressOrigin, Flow, Instruction},
     image::Mode,
@@ -86,12 +88,12 @@ impl AddressTracker {
             instruction.flow,
             Flow::Call { target: None } | Flow::Jump { target: None }
         ) {
-            self.indirect_register(instruction).and_then(|register| {
-                match self.registers[register as usize] {
+            indirect_register(instruction)
+                .filter(|(_, offset)| *offset == 0)
+                .and_then(|(register, _)| match self.registers[register as usize] {
                     Some(AddressOrigin::Load(slot)) => Some(slot),
                     _ => None,
-                }
-            })
+                })
         } else {
             None
         };
@@ -101,16 +103,6 @@ impl AddressTracker {
             self.registers.fill(None);
         }
         slot
-    }
-
-    fn indirect_register(&self, instruction: &Instruction) -> Option<u32> {
-        if instruction.bytes.len() == 2 {
-            let op = half(&instruction.bytes)?;
-            (op & 0xe07f == 0x8002).then_some(bits(op, 7, 5))
-        } else {
-            let op = word(&instruction.bytes)?;
-            (op & 0xfff0_707f == 0x67).then_some(bits(op, 15, 5))
-        }
     }
 
     fn observe(&mut self, instruction: &Instruction) {

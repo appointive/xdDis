@@ -150,6 +150,8 @@ For RV32 and RV64, the IR lifts integer arithmetic, shifts, register moves, addr
 
 RISC-V IR shows stack accesses relative to the stack pointer on entry, so different base registers can identify the same location, such as `stack[-0x18]`. It retains offsets across branches when the incoming paths agree and can follow saved stack pointers through full-width stores and reloads. JSON exports the signed byte offset, access width, and original register number when the access transfers that register's entry value.
 
+For the standard RISC-V integer calling convention, the IR lists observed incoming argument registers and reads from proven unmodified incoming stack locations. The evidence includes the instruction address and preserves gaps between observed inputs. At a normal return, a locally defined `a0` can be shown as an integer result candidate, with its constant value when proved. The input observations and result candidates are available in the desktop IR and JSON export.
+
 <details>
 <summary>Analysis and decompilation limits</summary>
 

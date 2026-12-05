@@ -157,6 +157,33 @@ pub(crate) fn switch_jump_operand(instruction: &Instruction) -> Option<(u32, i64
     }
 }
 
+pub(crate) fn indirect_register(instruction: &Instruction) -> Option<(u32, i64)> {
+    if !matches!(
+        instruction.flow,
+        Flow::Jump { target: None } | Flow::Call { target: None }
+    ) {
+        return None;
+    }
+    match instruction.bytes.as_slice() {
+        [a, b] => {
+            let word = u32::from(u16::from_le_bytes([*a, *b]));
+            (word & 0xe07f == 0x8002).then_some((bits(word, 7, 5), 0))
+        }
+        [a, b, c, d] => {
+            let word = u32::from_le_bytes([*a, *b, *c, *d]);
+            (word & 0x707f == 0x67).then_some((bits(word, 15, 5), signed(bits(word, 20, 12), 12)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn is_abi_return(instruction: &Instruction) -> bool {
+    matches!(
+        instruction.bytes.as_slice(),
+        [0x82, 0x80] | [0x67, 0x80, 0, 0]
+    )
+}
+
 pub(in crate::decode) fn flow(
     bytes: &[u8],
     address: u64,

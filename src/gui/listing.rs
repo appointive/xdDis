@@ -500,6 +500,15 @@ struct IrRow {
 impl IrListing {
     pub fn new(ir: IrFunction) -> Self {
         let mut rows = Vec::new();
+        if let Some(text) = ir.input_header() {
+            rows.push(IrRow {
+                address: ir.entry,
+                text,
+                header: true,
+                recovered: false,
+                gap: None,
+            });
+        }
         for block in &ir.blocks {
             rows.push(IrRow {
                 address: block.address,
@@ -521,7 +530,7 @@ impl IrListing {
             };
             rows.push(IrRow {
                 address: block.terminator.address,
-                text: block.terminator.exit.to_string(),
+                text: block.terminator.display_text(),
                 header: false,
                 recovered: block.recovered,
                 gap,
