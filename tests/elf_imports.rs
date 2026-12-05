@@ -41,6 +41,8 @@ const ARM64_TABLE_RELR: &[u8] = include_bytes!("fixtures/elf-imports/call-tables
 // zig cc -target aarch64-linux-gnu -c selector-arm64.S -o selector.o
 // zig ld.lld -shared -s --no-relax --pack-dyn-relocs=relr selector.o -o selector-arm64.so
 const ARM64_SELECTOR: &[u8] = include_bytes!("fixtures/elf-imports/selector-arm64.so");
+// zig cc -target aarch64-linux-gnu -shared -fPIC -s noreturn-arm64.S -lc -o noreturn-arm64.so
+const ARM64_NORETURN: &[u8] = include_bytes!("fixtures/elf-imports/noreturn-arm64.so");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -871,4 +873,76 @@ fn aarch64_selector_rebuilds_bounds_after_resuming_partial_analysis() {
     assert!(checkpoint.is_some() && next.is_none());
     assert_eq!(resumed.indirect_calls, full.indirect_calls);
     assert_eq!(resumed.references, full.references);
+}
+
+#[test]
+fn aarch64_glibc_stack_failure_ends_the_callers_block() {
+    for bytes in [ARM64_NORETURN, &without_sections(ARM64_NORETURN)] {
+        let image = Image::parse(bytes).unwrap();
+        let entry = image.resolve("checked_value").unwrap();
+        let call = entry + 4;
+        let continuation = call + 4;
+        let report = analyze(&image, &[], Options::default()).unwrap();
+
+        assert!(report.non_returning_calls.contains(&call));
+        assert!(matches!(
+            report.instructions[&call].flow,
+            Flow::Call { target: Some(_) }
+        ));
+        assert_eq!(report.blocks[&call].end, continuation);
+        assert!(report.blocks[&call].successors.is_empty());
+        assert!(!report.instructions.contains_key(&continuation));
+        let (slot, import) = report.import_at_transfer(call).unwrap();
+        assert_eq!(import.name, "__stack_chk_fail");
+        assert!(report.references_to(slot).iter().any(|reference| {
+            reference.kind == ReferenceKind::Import && reference.source == call
+        }));
+        let ir = lift_ir(&report, Mode::Arm64, entry, Abi::SystemV64, None).unwrap();
+        let terminal = &ir
+            .blocks
+            .iter()
+            .find(|block| block.address == call)
+            .unwrap();
+        assert!(matches!(&terminal.terminator.exit, IrExit::Stop { effect }
+            if effect == "non-returning call"));
+        assert!(terminal.operations[0].text.contains("__stack_chk_fail"));
+
+        let independent = analyze(&image, &[continuation], Options::default()).unwrap();
+        assert!(independent.instructions.contains_key(&continuation));
+        assert!(independent.blocks[&call].successors.is_empty());
+
+        let (_, checkpoint) = analyze_incremental(
+            &image,
+            &[],
+            Options {
+                max_instructions: 2,
+                ..Options::default()
+            },
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let (resumed, next) =
+            analyze_incremental(&image, &[], Options::default(), checkpoint.as_ref(), |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert!(checkpoint.is_some() && next.is_none());
+        assert_eq!(
+            serde_json::to_value(resumed).unwrap(),
+            serde_json::to_value(report).unwrap()
+        );
+    }
+
+    let mut bytes = ARM64_NORETURN.to_vec();
+    let library = bytes
+        .windows(b"libc.so.6\0".len())
+        .position(|data| data == b"libc.so.6\0")
+        .unwrap();
+    bytes[library + 3] = b'x';
+    let image = Image::parse(&bytes).unwrap();
+    let entry = image.resolve("checked_value").unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    assert!(report.non_returning_calls.is_empty());
+    assert!(report.instructions.contains_key(&(entry + 8)));
 }

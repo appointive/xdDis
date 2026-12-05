@@ -99,16 +99,19 @@ impl State {
                 value,
                 wide,
             } => {
-                let result = self.get(src).map(|src| {
-                    truncate(
-                        match op {
-                            1 => src | value,
-                            2 => src ^ value,
-                            _ => src & value,
-                        },
-                        wide,
-                    )
-                });
+                let result = self
+                    .get(src)
+                    .zip(value.value(wide, |reg| self.get(reg)))
+                    .map(|(src, value)| {
+                        truncate(
+                            match op {
+                                1 => src | value,
+                                2 => src ^ value,
+                                _ => src & value,
+                            },
+                            wide,
+                        )
+                    });
                 if op == 3 {
                     let sign = if wide { 1 << 63 } else { 1 << 31 };
                     self.nzcv = result.map(|value| {
@@ -116,6 +119,15 @@ impl State {
                     });
                 }
                 self.set(dst, result);
+            }
+            ValueOp::Multiply(operation) => {
+                self.set(
+                    operation.dst,
+                    operation.evaluate(|register| self.get(register)),
+                );
+            }
+            ValueOp::Unary { dst, src, op, wide } => {
+                self.set(dst, self.get(src).map(|value| op.evaluate(value, wide)));
             }
             ValueOp::AddSub {
                 dst,
@@ -245,7 +257,7 @@ pub(super) fn values(image: &Image<'_>, report: &Analysis, entry: u64) -> Option
     if instructions.len() > HELPER_INSTRUCTIONS {
         return None;
     }
-    let live = liveness(&instructions)?;
+    let live = liveness(&instructions, &report.non_returning_calls)?;
     let mut pending = vec![(entry, State::default())];
     let mut seen = HashSet::new();
     let mut returns = BTreeSet::new();
@@ -264,6 +276,7 @@ pub(super) fn values(image: &Image<'_>, report: &Analysis, entry: u64) -> Option
                 state.step(value_op(instruction), image)?;
                 pending.push((next, state));
             }
+            Flow::Call { .. } if report.non_returning_calls.contains(&address) => {}
             Flow::Call { .. } => {
                 state.clobber(CALL_CLOBBERS);
                 state.nzcv = None;
@@ -294,7 +307,10 @@ pub(super) fn values(image: &Image<'_>, report: &Analysis, entry: u64) -> Option
     (!returns.is_empty()).then_some(returns)
 }
 
-fn liveness(instructions: &BTreeMap<u64, &Instruction>) -> Option<BTreeMap<u64, u32>> {
+fn liveness(
+    instructions: &BTreeMap<u64, &Instruction>,
+    non_returning_calls: &BTreeSet<u64>,
+) -> Option<BTreeMap<u64, u32>> {
     let mut live: BTreeMap<_, _> = instructions.keys().map(|&address| (address, 0)).collect();
     loop {
         let mut changed = false;
@@ -313,6 +329,7 @@ fn liveness(instructions: &BTreeMap<u64, &Instruction>) -> Option<BTreeMap<u64, 
                             0
                         }
                 }
+                Flow::Call { .. } if non_returning_calls.contains(&address) => 0,
                 Flow::Call { .. } => get(next) & !(CALL_CLOBBERS | FLAGS),
                 Flow::Jump {
                     target: Some(target),

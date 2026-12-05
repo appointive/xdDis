@@ -1,5 +1,10 @@
 use super::{Decoded, bits, immediate, signed, signed_immediate};
-use crate::decode::{Flow, native::arm64 as semantics, render::arm64::system};
+use crate::decode::{
+    Flow,
+    arm64_values::{Multiply, Product, Shift, Unary, logical_register, multiply},
+    native::arm64 as semantics,
+    render::arm64::system,
+};
 
 mod bitfield;
 mod scalable;
@@ -20,18 +25,10 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     {
         return Some(next(text));
     }
-    let unary = match word & 0x7fff_fc00 {
-        0x5ac0_0000 => Some("rbit"),
-        0x5ac0_0400 => Some("rev16"),
-        0x5ac0_0800 => Some(if wide { "rev32" } else { "rev" }),
-        0x5ac0_0c00 if wide => Some("rev"),
-        0x5ac0_1000 => Some("clz"),
-        0x5ac0_1400 => Some("cls"),
-        _ => None,
-    };
-    if let Some(name) = unary {
+    if let Some(operation) = Unary::decode(word) {
         return Some(next(format!(
-            "{name} {}, {}",
+            "{} {}, {}",
+            operation.label(),
             reg(rd, wide, false),
             reg(rn, wide, false)
         )));
@@ -54,26 +51,8 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
             reg(rm, wide, false)
         )));
     }
-    if word & 0x7fe0_0000 == 0x1b00_0000 {
-        let rm = bits(word, 16, 5);
-        let ra = bits(word, 10, 5);
-        let subtract = bits(word, 15, 1) != 0;
-        let name = match (subtract, ra == 31) {
-            (false, true) => "mul",
-            (true, true) => "mneg",
-            (false, false) => "madd",
-            (true, false) => "msub",
-        };
-        let mut text = format!(
-            "{name} {}, {}, {}",
-            reg(rd, wide, false),
-            reg(rn, wide, false),
-            reg(rm, wide, false)
-        );
-        if ra != 31 {
-            text.push_str(&format!(", {}", reg(ra, wide, false)));
-        }
-        return Some(next(text));
+    if let Some(operation) = multiply(word) {
+        return Some(next(render_multiply(operation)));
     }
     let branch = |name: &str, operands: &str| {
         let flow = semantics::flow(word, address, name);
@@ -444,37 +423,65 @@ fn simd(word: u32, rd: u32, rn: u32) -> Option<String> {
 }
 
 fn shifted_register(word: u32, rd: u32, rn: u32, wide: bool) -> Option<String> {
-    let logical = word & 0x1f20_0000 == 0x0a00_0000;
-    let arithmetic = word & 0x1f20_0000 == 0x0b00_0000;
-    if !logical && !arithmetic {
-        return None;
-    }
-    let shift = bits(word, 22, 2);
-    let count = bits(word, 10, 6);
-    if (!wide && count >= 32) || (arithmetic && shift == 3) {
-        return None;
-    }
-    let name = if logical {
-        ["and", "orr", "eor", "ands"][bits(word, 29, 2) as usize]
+    let (name, shift, count, rm) = if let Some((op, operand)) = logical_register(word) {
+        let names = if operand.invert {
+            ["bic", "orn", "eon", "bics"]
+        } else {
+            ["and", "orr", "eor", "ands"]
+        };
+        (
+            names[usize::from(op)],
+            operand.shift,
+            operand.amount,
+            u32::from(operand.register),
+        )
     } else {
-        ["add", "adds", "sub", "subs"][bits(word, 29, 2) as usize]
+        let shift = Shift::decode(bits(word, 22, 2));
+        let count = bits(word, 10, 6);
+        if word & 0x1f20_0000 != 0x0b00_0000 || (!wide && count >= 32) || shift == Shift::Ror {
+            return None;
+        }
+        let name = ["add", "adds", "sub", "subs"][bits(word, 29, 2) as usize];
+        (name, shift, count, bits(word, 16, 5))
     };
     let dest = reg(rd, wide, false);
     let left = reg(rn, wide, false);
-    let right = reg(bits(word, 16, 5), wide, false);
-    if name == "orr" && rn == 31 && shift == 0 && count == 0 {
+    let right = reg(rm, wide, false);
+    if name == "orr" && rn == 31 && shift == Shift::Lsl && count == 0 {
         return Some(format!("mov {dest}, {right}"));
     }
-    let suffix = if shift == 0 && count == 0 {
+    let suffix = if shift == Shift::Lsl && count == 0 {
         String::new()
     } else {
-        format!(
-            ", {} #{}",
-            ["lsl", "lsr", "asr", "ror"][shift as usize],
-            immediate(u64::from(count))
-        )
+        format!(", {} #{}", shift.label(), immediate(u64::from(count)))
     };
     Some(format!("{name} {dest}, {left}, {right}{suffix}"))
+}
+
+fn render_multiply(operation: Multiply) -> String {
+    let accumulator = operation.accumulator.filter(|&register| register != 31);
+    let index = 2 * usize::from(operation.subtract) + usize::from(accumulator.is_none());
+    let (name, inputs_wide) = match operation.product {
+        Product::Word | Product::Doubleword => (
+            ["madd", "mul", "msub", "mneg"][index],
+            operation.product == Product::Doubleword,
+        ),
+        Product::SignedLong => (["smaddl", "smull", "smsubl", "smnegl"][index], false),
+        Product::UnsignedLong => (["umaddl", "umull", "umsubl", "umnegl"][index], false),
+        Product::SignedHigh => ("smulh", true),
+        Product::UnsignedHigh => ("umulh", true),
+    };
+    let wide = operation.product != Product::Word;
+    let mut text = format!(
+        "{name} {}, {}, {}",
+        reg(u32::from(operation.dst), wide, false),
+        reg(u32::from(operation.left), inputs_wide, false),
+        reg(u32::from(operation.right), inputs_wide, false),
+    );
+    if let Some(accumulator) = accumulator {
+        text.push_str(&format!(", {}", reg(u32::from(accumulator), wide, false)));
+    }
+    text
 }
 
 fn reg(index: u32, wide: bool, stack: bool) -> String {

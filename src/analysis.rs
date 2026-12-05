@@ -344,6 +344,9 @@ pub struct Analysis {
     pub jump_tables: BTreeMap<u64, JumpTable>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub indirect_calls: BTreeMap<u64, IndirectCall>,
+    /// Calls to imports with a known non-returning contract.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub non_returning_calls: BTreeSet<u64>,
     pub references: Vec<Reference>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub import_slots: BTreeMap<u64, crate::image::Import>,
@@ -914,6 +917,17 @@ impl Analyzer<'_, '_> {
         self.report
             .instructions
             .clone_from(&checkpoint.instructions);
+        if self.image.mode == Mode::Arm64 {
+            // This classification is derived from the image, so old checkpoints
+            // can reuse decoded instructions without storing import contracts.
+            self.report.non_returning_calls = self
+                .report
+                .instructions
+                .values()
+                .filter(|instruction| imports::call_does_not_return(self.image, instruction.flow))
+                .map(|instruction| instruction.address)
+                .collect();
+        }
         self.report.references.clone_from(&checkpoint.references);
         self.report.issues.clone_from(&checkpoint.issues);
         self.pending.clone_from(&checkpoint.pending);
@@ -1313,6 +1327,10 @@ impl Analyzer<'_, '_> {
                         if target != fallthrough {
                             self.add_function(target, FunctionSource::DirectCall);
                         }
+                        if imports::call_does_not_return(self.image, flow) {
+                            self.report.non_returning_calls.insert(address);
+                            break;
+                        }
                     }
                     Flow::Jump {
                         target: Some(target),
@@ -1374,7 +1392,12 @@ impl Analyzer<'_, '_> {
     }
 
     fn build_blocks(&mut self) {
-        self.report.blocks = build_blocks(self.image, &self.report.instructions, &self.leaders);
+        self.report.blocks = build_blocks(
+            self.image,
+            &self.report.instructions,
+            &self.leaders,
+            &self.report.non_returning_calls,
+        );
         for (&address, issue) in &mut self.report.issues {
             if let DecodeIssue::Resynchronized { resume_at, .. } = *issue {
                 // Jump-table targets are discovered after the first recovery
@@ -1446,13 +1469,14 @@ fn build_blocks(
     image: &Image<'_>,
     instructions: &BTreeMap<u64, Instruction>,
     leaders: &BTreeSet<u64>,
+    non_returning_calls: &BTreeSet<u64>,
 ) -> BTreeMap<u64, Block> {
     let mut blocks = BTreeMap::new();
     let mut instructions = instructions.values().peekable();
     while let Some(first) = instructions.next() {
         let mut last = first;
         let mut instruction_count = 1;
-        while last.flow.continues_block() {
+        while last.flow.continues_block() && !non_returning_calls.contains(&last.address) {
             let Some(next) = instructions
                 .next_if(|next| next.address == last.end() && !leaders.contains(&next.address))
             else {
@@ -1472,7 +1496,10 @@ fn build_blocks(
             Flow::Jump {
                 target: Some(target),
             } => vec![edge(target, EdgeKind::Jump)],
-            Flow::Next | Flow::Call { .. } if image.code_at(fallthrough).is_some() => {
+            Flow::Next | Flow::Call { .. }
+                if !non_returning_calls.contains(&last.address)
+                    && image.code_at(fallthrough).is_some() =>
+            {
                 vec![edge(fallthrough, EdgeKind::Fallthrough)]
             }
             _ => Vec::new(),

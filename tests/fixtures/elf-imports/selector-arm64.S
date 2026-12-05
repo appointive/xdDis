@@ -91,7 +91,14 @@ select_key:
     add w3, w3, #1
     b .Lnext
 .Lmatched:
-    mov w0, w3
+    mov w5, #2
+    mul w6, w3, w5
+    ands wzr, w6, w5, lsr #1
+    b.ne .Lunexpected
+    lsr w0, w6, #1
+    ret
+.Lunexpected:
+    mov w0, #99
     ret
 .Lmissing:
     mov w0, #-1

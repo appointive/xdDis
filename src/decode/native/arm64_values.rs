@@ -14,6 +14,235 @@ pub(crate) enum Offset {
     Register { reg: u8, option: u8, shift: u8 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Shift {
+    Lsl,
+    Lsr,
+    Asr,
+    Ror,
+}
+
+impl Shift {
+    pub(crate) fn decode(bits: u32) -> Self {
+        [Self::Lsl, Self::Lsr, Self::Asr, Self::Ror][bits as usize]
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Lsl => "lsl",
+            Self::Lsr => "lsr",
+            Self::Asr => "asr",
+            Self::Ror => "ror",
+        }
+    }
+
+    fn apply(self, value: u64, amount: u32, wide: bool) -> u64 {
+        match (self, wide) {
+            (Self::Lsl, true) => value << amount,
+            (Self::Lsr, true) => value >> amount,
+            (Self::Asr, true) => ((value as i64) >> amount) as u64,
+            (Self::Ror, true) => value.rotate_right(amount),
+            (Self::Lsl, false) => u64::from((value as u32) << amount),
+            (Self::Lsr, false) => u64::from((value as u32) >> amount),
+            (Self::Asr, false) => u64::from(((value as i32) >> amount) as u32),
+            (Self::Ror, false) => u64::from((value as u32).rotate_right(amount)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ShiftedLogic {
+    pub(crate) register: u8,
+    pub(crate) shift: Shift,
+    pub(crate) amount: u32,
+    pub(crate) invert: bool,
+}
+
+pub(crate) fn logical_register(word: u32) -> Option<(u8, ShiftedLogic)> {
+    let amount = bits(word, 10, 6);
+    if word & 0x1f00_0000 != 0x0a00_0000 || (word >> 31 == 0 && amount >= 32) {
+        return None;
+    }
+    Some((
+        bits(word, 29, 2) as u8,
+        ShiftedLogic {
+            register: bits(word, 16, 5) as u8,
+            shift: Shift::decode(bits(word, 22, 2)),
+            amount,
+            invert: bits(word, 21, 1) != 0,
+        },
+    ))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LogicOperand {
+    Immediate(u64),
+    Register(ShiftedLogic),
+}
+
+impl LogicOperand {
+    pub(crate) fn value(self, wide: bool, get: impl FnOnce(u8) -> Option<u64>) -> Option<u64> {
+        match self {
+            Self::Immediate(value) => Some(value),
+            Self::Register(operand) => {
+                let value = operand
+                    .shift
+                    .apply(get(operand.register)?, operand.amount, wide);
+                Some(if operand.invert { !value } else { value })
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Product {
+    Word,
+    Doubleword,
+    SignedLong,
+    UnsignedLong,
+    SignedHigh,
+    UnsignedHigh,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Multiply {
+    pub(crate) dst: u8,
+    pub(crate) left: u8,
+    pub(crate) right: u8,
+    pub(crate) accumulator: Option<u8>,
+    pub(crate) product: Product,
+    pub(crate) subtract: bool,
+}
+
+impl Multiply {
+    pub(crate) fn evaluate(self, mut get: impl FnMut(u8) -> Option<u64>) -> Option<u64> {
+        let left = get(self.left)?;
+        let right = get(self.right)?;
+        let product = match self.product {
+            Product::Word | Product::Doubleword => left.wrapping_mul(right),
+            Product::SignedLong => (i64::from(left as i32) * i64::from(right as i32)) as u64,
+            Product::UnsignedLong => u64::from(left as u32) * u64::from(right as u32),
+            Product::SignedHigh => {
+                ((i128::from(left as i64) * i128::from(right as i64)) >> 64) as u64
+            }
+            Product::UnsignedHigh => ((u128::from(left) * u128::from(right)) >> 64) as u64,
+        };
+        let Some(accumulator) = self.accumulator else {
+            return Some(product);
+        };
+        let accumulator = get(accumulator)?;
+        let value = if self.subtract {
+            accumulator.wrapping_sub(product)
+        } else {
+            accumulator.wrapping_add(product)
+        };
+        Some(if self.product == Product::Word {
+            u64::from(value as u32)
+        } else {
+            value
+        })
+    }
+}
+
+pub(crate) fn multiply(word: u32) -> Option<Multiply> {
+    let product = match word & 0xffe0_0000 {
+        0x1b00_0000 => Product::Word,
+        0x9b00_0000 => Product::Doubleword,
+        0x9b20_0000 => Product::SignedLong,
+        0x9ba0_0000 => Product::UnsignedLong,
+        0x9b40_0000 if word & 0xfc00 == 0x7c00 => Product::SignedHigh,
+        0x9bc0_0000 if word & 0xfc00 == 0x7c00 => Product::UnsignedHigh,
+        _ => return None,
+    };
+    Some(Multiply {
+        dst: bits(word, 0, 5) as u8,
+        left: bits(word, 5, 5) as u8,
+        right: bits(word, 16, 5) as u8,
+        accumulator: (!matches!(product, Product::SignedHigh | Product::UnsignedHigh))
+            .then(|| bits(word, 10, 5) as u8),
+        product,
+        subtract: bits(word, 15, 1) != 0,
+    })
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Unary {
+    Rbit,
+    Rev16,
+    Rev32,
+    Rev,
+    Clz,
+    Cls,
+}
+
+impl Unary {
+    pub(crate) fn decode(word: u32) -> Option<Self> {
+        let wide = word >> 31 != 0;
+        match word & 0x7fff_fc00 {
+            0x5ac0_0000 => Some(Self::Rbit),
+            0x5ac0_0400 => Some(Self::Rev16),
+            0x5ac0_0800 if wide => Some(Self::Rev32),
+            0x5ac0_0800 => Some(Self::Rev),
+            0x5ac0_0c00 if wide => Some(Self::Rev),
+            0x5ac0_1000 => Some(Self::Clz),
+            0x5ac0_1400 => Some(Self::Cls),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Rbit => "rbit",
+            Self::Rev16 => "rev16",
+            Self::Rev32 => "rev32",
+            Self::Rev => "rev",
+            Self::Clz => "clz",
+            Self::Cls => "cls",
+        }
+    }
+
+    pub(crate) fn evaluate(self, value: u64, wide: bool) -> u64 {
+        match (self, wide) {
+            (Self::Rbit, true) => value.reverse_bits(),
+            (Self::Rbit, false) => u64::from((value as u32).reverse_bits()),
+            (Self::Rev16, _) => {
+                let swapped =
+                    (value & 0xff00_ff00_ff00_ff00) >> 8 | (value & 0x00ff_00ff_00ff_00ff) << 8;
+                if wide {
+                    swapped
+                } else {
+                    u64::from(swapped as u32)
+                }
+            }
+            (Self::Rev32, _) => {
+                u64::from((value as u32).swap_bytes())
+                    | (u64::from(((value >> 32) as u32).swap_bytes()) << 32)
+            }
+            (Self::Rev, true) => value.swap_bytes(),
+            (Self::Rev, false) => u64::from((value as u32).swap_bytes()),
+            (Self::Clz, true) => u64::from(value.leading_zeros()),
+            (Self::Clz, false) => u64::from((value as u32).leading_zeros()),
+            (Self::Cls, true) => {
+                let leading = if (value as i64) < 0 {
+                    value.leading_ones()
+                } else {
+                    value.leading_zeros()
+                };
+                u64::from(leading - 1)
+            }
+            (Self::Cls, false) => {
+                let value = value as u32;
+                let leading = if (value as i32) < 0 {
+                    value.leading_ones()
+                } else {
+                    value.leading_zeros()
+                };
+                u64::from(leading - 1)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum ValueOp {
     Preserve,
@@ -51,7 +280,14 @@ pub(crate) enum ValueOp {
         dst: u8,
         src: u8,
         op: u8,
-        value: u64,
+        value: LogicOperand,
+        wide: bool,
+    },
+    Multiply(Multiply),
+    Unary {
+        dst: u8,
+        src: u8,
+        op: Unary,
         wide: bool,
     },
     Load {
@@ -94,9 +330,11 @@ impl ValueOp {
             Self::Constant { dst, .. }
             | Self::Copy { dst, .. }
             | Self::MovePart { dst, .. }
-            | Self::ShiftRight { dst, .. } => register_mask(dst),
+            | Self::ShiftRight { dst, .. }
+            | Self::Unary { dst, .. } => register_mask(dst),
             Self::AddSub { dst, flags, .. } => register_mask(dst) | if flags { FLAGS } else { 0 },
             Self::Logic { dst, op, .. } => register_mask(dst) | if op == 3 { FLAGS } else { 0 },
+            Self::Multiply(multiply) => register_mask(multiply.dst),
             Self::Load {
                 dst,
                 base,
@@ -120,8 +358,20 @@ impl ValueOp {
             Offset::Immediate(_) => 0,
         };
         match self {
-            Self::Copy { src, .. } | Self::ShiftRight { src, .. } | Self::Logic { src, .. } => {
+            Self::Copy { src, .. } | Self::ShiftRight { src, .. } | Self::Unary { src, .. } => {
                 register_mask(src)
+            }
+            Self::Logic { src, value, .. } => {
+                register_mask(src)
+                    | match value {
+                        LogicOperand::Immediate(_) => 0,
+                        LogicOperand::Register(operand) => register_mask(operand.register),
+                    }
+            }
+            Self::Multiply(multiply) => {
+                register_mask(multiply.left)
+                    | register_mask(multiply.right)
+                    | multiply.accumulator.map_or(0, register_mask)
             }
             Self::MovePart { dst, .. } => register_mask(dst),
             Self::AddSub { left, right, .. } => register_mask(left) | offset_mask(right),
@@ -163,12 +413,27 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
             dst,
             src,
             op: bits(word, 29, 2) as u8,
-            value,
+            value: LogicOperand::Immediate(value),
             wide,
         };
     }
     if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
         return Copy { dst, src: rm, wide };
+    }
+    if let Some((op, operand)) = logical_register(word) {
+        return Logic {
+            dst,
+            src,
+            op,
+            value: LogicOperand::Register(operand),
+            wide,
+        };
+    }
+    if let Some(multiply) = multiply(word) {
+        return Multiply(multiply);
+    }
+    if let Some(op) = self::Unary::decode(word) {
+        return Unary { dst, src, op, wide };
     }
     if word & 0x1f80_0000 == 0x1280_0000 {
         let shift = bits(word, 21, 2) * 16;
@@ -404,18 +669,17 @@ pub(crate) fn stack_effect(instruction: &Instruction) -> StackEffect {
                 _ => Unknown,
             }
         }
-        ValueOp::Logic { dst: 31, op, .. } if op != 3 => Unknown,
+        ValueOp::Logic {
+            dst: 31,
+            op,
+            value: LogicOperand::Immediate(_),
+            ..
+        } if op != 3 => Unknown,
         ValueOp::Load {
             base: SP,
             writeback,
             ..
         } => Adjust(writeback.unwrap_or(0)),
-        // Logical shifted-register instructions cannot modify SP or memory.
-        ValueOp::Unknown
-            if word & 0x1f00_0000 == 0x0a00_0000 && (word >> 31 != 0 || bits(word, 10, 6) < 32) =>
-        {
-            Adjust(0)
-        }
         ValueOp::Unknown => Unknown,
         _ => Adjust(0),
     }
@@ -425,4 +689,40 @@ pub(crate) fn word(instruction: &Instruction) -> Option<u32> {
     Some(u32::from_le_bytes(
         instruction.bytes.as_slice().try_into().ok()?,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiply_uses_the_encoded_width_and_signedness() {
+        for (word, left, right, accumulator, expected) in [
+            (0x9b22_0c20, 0xffff_fffe, 3, 7, 1),
+            (
+                0x9ba6_9ca4,
+                0xffff_ffff,
+                2,
+                0xffff_fffe,
+                0xffff_ffff_0000_0000,
+            ),
+            (0x9b50_7dee, u64::MAX, 7, 0, u64::MAX),
+            (0x9bd3_7e51, u64::MAX, 7, 0, 6),
+            (0x1b02_fc20, 0xffff_ffff, 2, 0, 2),
+        ] {
+            let operation = multiply(word).unwrap();
+            let actual = operation.evaluate(|register| {
+                if register == operation.left {
+                    Some(left)
+                } else if register == operation.right {
+                    Some(right)
+                } else if operation.accumulator == Some(register) {
+                    Some(accumulator)
+                } else {
+                    None
+                }
+            });
+            assert_eq!(actual, Some(expected), "instruction {word:#010x}");
+        }
+    }
 }

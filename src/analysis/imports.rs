@@ -8,6 +8,34 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) fn call_does_not_return(image: &Image<'_>, flow: Flow) -> bool {
+    let Flow::Call {
+        target: Some(target),
+    } = flow
+    else {
+        return false;
+    };
+    if image.mode != Mode::Arm64
+        || !matches!(image.format, Format::Elf)
+        || image.import_slots.is_empty()
+    {
+        return false;
+    }
+    image
+        .code_at(target)
+        .and_then(|code| arm64_elf_plt_slot(target, code))
+        .and_then(|slot| image.import_slots.get(&slot))
+        .is_some_and(|import| {
+            import.function != Some(false)
+                && import.library == "libc.so.6"
+                && import.name == "__stack_chk_fail"
+                && import
+                    .version
+                    .as_deref()
+                    .is_some_and(|version| version.starts_with("GLIBC_"))
+        })
+}
+
 pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
     if report.import_slots.is_empty() || !matches!(image.mode, Mode::X64 | Mode::Arm64) {
         return;

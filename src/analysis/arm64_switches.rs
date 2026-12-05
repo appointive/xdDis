@@ -5,7 +5,9 @@ use super::{
 use crate::{
     decode::{
         Disassembler, Flow, Instruction, Syntax, arm64_unsigned_guard,
-        arm64_values::{Offset, SP, StackEffect, ValueOp, extend, stack_effect, value_op, word},
+        arm64_values::{
+            Offset, Product, SP, StackEffect, ValueOp, extend, stack_effect, value_op, word,
+        },
     },
     image::{Format, Image},
 };
@@ -602,7 +604,9 @@ fn zero_extending_write(operation: ValueOp, index: u8) -> bool {
         | ValueOp::MovePart { wide, .. }
         | ValueOp::ShiftRight { wide, .. }
         | ValueOp::AddSub { wide, .. }
-        | ValueOp::Logic { wide, .. } => !wide,
+        | ValueOp::Logic { wide, .. }
+        | ValueOp::Unary { wide, .. } => !wide,
+        ValueOp::Multiply(operation) => operation.product == Product::Word,
         ValueOp::Load {
             dst,
             base,

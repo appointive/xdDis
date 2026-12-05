@@ -250,6 +250,31 @@ fn renders_aarch64_scalar_bit_operations_and_division() {
 }
 
 #[test]
+fn renders_aarch64_widening_multiply_and_inverted_shifted_logic() {
+    let mut decoder = Disassembler::new(Mode::Arm64, Syntax::Intel);
+    for (word, expected) in [
+        (0x9b22_0c20_u32, "smaddl x0, w1, w2, x3"),
+        (0x9ba6_9ca4, "umsubl x4, w5, w6, x7"),
+        (0x9b2a_7d28, "smull x8, w9, w10"),
+        (0x9bad_fd8b, "umnegl x11, w12, w13"),
+        (0x9b50_7dee, "smulh x14, x15, x16"),
+        (0x9bd3_7e51, "umulh x17, x18, x19"),
+        (0x0ae2_7c20, "bic w0, w1, w2, ror #0x1f"),
+        (0xeaa5_fc83, "bics x3, x4, x5, asr #0x3f"),
+        (0xaa68_10e6, "orn x6, x7, x8, lsr #4"),
+        (0x4a2b_0149, "eon w9, w10, w11"),
+    ] {
+        assert_eq!(
+            decoder.decode(&word.to_le_bytes(), 0x1000).unwrap().text,
+            expected
+        );
+    }
+    for unallocated in [0x9b50_79ee_u32, 0x1b2a_7d28, 0x0ae2_8020] {
+        assert!(decoder.decode(&unallocated.to_le_bytes(), 0x1000).is_err());
+    }
+}
+
+#[test]
 fn renders_simd_reduction_shifts_lane_extraction_and_broadcast() {
     let mut decoder = Disassembler::new(Mode::X64, Syntax::Intel);
     for (bytes, text) in [

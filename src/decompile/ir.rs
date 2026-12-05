@@ -324,6 +324,11 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             indirect_call: indirect_call.cloned(),
         });
     }
+    if report.non_returning_calls.contains(&last) {
+        exit = IrExit::Stop {
+            effect: "non-returning call".to_owned(),
+        };
+    }
     IrBlock {
         address,
         recovered,
