@@ -1,5 +1,6 @@
 mod cursors;
 mod iteration;
+mod ranges;
 
 use super::{
     Arm64Address, Arm64Effect, Arm64Operand, Block, Exit, IrBlock, IrExit, IrFunction, Line,
@@ -211,6 +212,12 @@ fn assignment<'a>(block: &'a Block, address: u64, name: &str) -> Option<&'a str>
         })
 }
 
+struct InitialCount<'a> {
+    operation: &'a IrOperation,
+    operands: &'a [Arm64Operand],
+    expression: &'a str,
+}
+
 impl Printer<'_> {
     pub(super) fn render_counted_loops(
         &mut self,
@@ -235,6 +242,7 @@ impl Printer<'_> {
                     && (live_after | live_in.get(&header).copied().unwrap_or(u128::MAX)) & FLAGS
                         != 0)
                 || !blocks.contains_key(&preheader.address)
+                || collapsed.contains_key(&preheader.address)
                 || iteration.order.iter().any(|block| {
                     collapsed.contains_key(&block.address) || !blocks.contains_key(&block.address)
                 })
@@ -277,34 +285,73 @@ impl Printer<'_> {
             let index = names.fresh("i");
             let end = names.fresh("end");
             let mut omit_before = BTreeSet::new();
-            let span = self.loop_span(preheader, before, counter, &count_name, &mut omit_before);
+            let init = self.initial_count(preheader, before, counter, &count_name);
             let pred = match incoming.get(&preheader.address).map(Vec::as_slice) {
                 Some([block]) if preheader.address != ir.entry => Some(*block),
                 _ => None,
             };
-            let has_nonzero_span = nonzero_count(preheader, pred, counter);
-            let cursors = self.loop_cursors(
-                &iteration,
-                blocks,
-                live_in,
-                live_after,
-                &index,
-                &span,
-                &mut omit_before,
-            );
+            let mut has_nonzero_span = nonzero_count(preheader, pred, counter);
+            let mut range = self.absolute_range(preheader, counter, &count_name, init.as_ref());
+            let mut cursors = Vec::new();
+            if let Some(bounds) = &range {
+                let protected = format!("{} {}", bounds.start, bounds.limit);
+                cursors = self.loop_cursors(
+                    &iteration,
+                    blocks,
+                    live_in,
+                    live_after,
+                    &index,
+                    &protected,
+                    Some(bounds.origin),
+                    &mut omit_before,
+                );
+                if cursors.is_empty() {
+                    range = None;
+                }
+            }
+            let mut start_capture = None;
+            let absolute = range.is_some();
+            let (start, stop) = if let Some(bounds) = range {
+                has_nonzero_span |= bounds.nonempty(preheader, ir.entry, &incoming);
+                if let Some(expression) = bounds.capture {
+                    start_capture = Some((bounds.initializer, expression));
+                } else {
+                    omit_before.insert(bounds.initializer);
+                }
+                (bounds.start, bounds.limit)
+            } else {
+                let span = self.loop_span(
+                    preheader,
+                    counter,
+                    &count_name,
+                    init.as_ref(),
+                    &mut omit_before,
+                );
+                cursors = self.loop_cursors(
+                    &iteration,
+                    blocks,
+                    live_in,
+                    live_after,
+                    &index,
+                    &span,
+                    None,
+                    &mut omit_before,
+                );
+                ("0".into(), span)
+            };
             let step = counter.step.to_string();
             let ty = integer(counter.width, false);
             let (limit, condition) = if has_nonzero_span {
-                (span, format!("{index} != {end}"))
+                (stop, format!("{index} != {end}"))
             } else {
-                (format!("({span}) - {step}"), String::new())
+                (format!("({stop}) - {step}"), String::new())
             };
             let mut body = Vec::new();
             push(
                 &mut body,
                 header,
                 format!(
-                    "for ({ty} {index} = 0, {end} = {limit}; {condition}; {index} += {step}) {{"
+                    "for ({ty} {index} = {start}, {end} = {limit}; {condition}; {index} += {step}) {{"
                 ),
             );
             let Some(iteration_body) = render_iteration(&iteration, blocks, &cursors) else {
@@ -320,6 +367,21 @@ impl Printer<'_> {
                 );
             }
             push(&mut body, origin, "}".into());
+            let mut captures: BTreeMap<_, _> = cursors
+                .iter_mut()
+                .filter_map(|cursor| cursor.capture.take())
+                .chain(start_capture)
+                .collect();
+            if absolute {
+                self.omit_unused_setup(
+                    preheader,
+                    before,
+                    &body,
+                    live_after,
+                    &captures,
+                    &mut omit_before,
+                );
+            }
             self.aliases.insert(counter.address, header);
             for cursor in &cursors {
                 for &address in &cursor.updates {
@@ -331,10 +393,6 @@ impl Printer<'_> {
             for &address in &omit_before {
                 self.aliases.insert(address, header);
             }
-            let mut captures: BTreeMap<_, _> = cursors
-                .into_iter()
-                .filter_map(|cursor| cursor.capture)
-                .collect();
             blocks
                 .get_mut(&preheader.address)
                 .unwrap()
@@ -366,86 +424,155 @@ impl Printer<'_> {
         collapsed
     }
 
-    fn loop_span(
+    fn initial_count<'b>(
         &self,
-        preheader: &IrBlock,
-        code: &Block,
+        preheader: &'b IrBlock,
+        code: &'b Block,
         counter: &Counter,
         name: &str,
-        omitted: &mut BTreeSet<u64>,
-    ) -> String {
-        let expression = preheader
+    ) -> Option<InitialCount<'b>> {
+        let op = preheader
             .operations
             .iter()
             .rev()
-            .find(|op| writes(op, counter.register))
-            .and_then(|op| {
-                let Arm64Effect::Compute {
-                    operator,
-                    operands,
-                    width,
-                    sets_flags: false,
-                    ..
-                } = op.arm64_effect.as_ref()?
-                else {
-                    return None;
-                };
-                if !matches!(*operator, "add" | "sub" | "copy" | "const" | "and")
-                    || code
-                        .body
-                        .iter()
-                        .filter(|line| line.address == Some(op.address))
-                        .count()
-                        != 1
-                {
-                    return None;
-                }
-                let expression = assignment(code, op.address, name)?;
-                let arguments: Vec<_> = operands
-                    .iter()
-                    .map(|operand| self.operand(operand, *width))
-                    .collect();
-                let expected = super::compute(operator, *width, &arguments);
-                let index = register_index(counter.register)?;
-                let expected = if *width == 32 && self.registers.widths[index] > 32 {
-                    super::cast(32, false, &expected)
+            .find(|op| writes(op, counter.register))?;
+        let Arm64Effect::Compute {
+            operator,
+            operands,
+            width,
+            sets_flags: false,
+            ..
+        } = op.arm64_effect.as_ref()?
+        else {
+            return None;
+        };
+        if !matches!(*operator, "add" | "sub" | "copy" | "const" | "and")
+            || code
+                .body
+                .iter()
+                .filter(|line| line.address == Some(op.address))
+                .count()
+                != 1
+            || code
+                .body
+                .iter()
+                .any(|line| line.address > Some(op.address) && uses(&line.text, name))
+        {
+            return None;
+        }
+        let expression = assignment(code, op.address, name)?;
+        let arguments: Vec<_> = operands
+            .iter()
+            .map(|operand| self.operand(operand, *width))
+            .collect();
+        let expected = super::compute(operator, *width, &arguments);
+        let index = register_index(counter.register)?;
+        let expected = if *width == 32 && self.registers.widths[index] > 32 {
+            super::cast(32, false, &expected)
+        } else {
+            expected
+        };
+        (expression == expected).then_some(InitialCount {
+            operation: op,
+            operands,
+            expression,
+        })
+    }
+
+    fn loop_span(
+        &self,
+        preheader: &IrBlock,
+        counter: &Counter,
+        name: &str,
+        init: Option<&InitialCount<'_>>,
+        omitted: &mut BTreeSet<u64>,
+    ) -> String {
+        let expression = init.and_then(|init| {
+            // Do not move an expression past a write to one of its inputs.
+            if init.operands.iter().any(|operand| {
+                if let Arm64Operand::Register { register, .. } = *operand {
+                    preheader.operations.iter().any(|later| {
+                        later.address > init.operation.address && writes(later, register)
+                    })
                 } else {
-                    expected
-                };
-                if expression != expected {
-                    return None;
+                    false
                 }
-                if code
-                    .body
-                    .iter()
-                    .any(|line| line.address > Some(op.address) && uses(&line.text, name))
-                {
-                    return None;
-                }
-                // Do not move an expression past a write to one of its inputs.
-                if operands
-                    .iter()
-                    .filter_map(|operand| match operand {
-                        Arm64Operand::Register { register, .. } => Some(*register),
-                        _ => None,
-                    })
-                    .any(|reg| {
-                        preheader
-                            .operations
-                            .iter()
-                            .any(|later| later.address > op.address && writes(later, reg))
-                    })
-                {
-                    return None;
-                }
-                omitted.insert(op.address);
-                Some(expression.to_owned())
-            });
-        let expression = expression.unwrap_or_else(|| name.to_owned());
+            }) {
+                return None;
+            }
+            omitted.insert(init.operation.address);
+            Some(init.expression)
+        });
+        let expression = expression.unwrap_or(name);
         if counter.subtract {
-            expression
+            expression.to_owned()
         } else {
             format!("0 - ({expression})")
+        }
+    }
+
+    fn omit_unused_setup(
+        &self,
+        preheader: &IrBlock,
+        before: &Block,
+        body: &[Line],
+        live_after: u128,
+        captures: &BTreeMap<u64, String>,
+        omitted: &mut BTreeSet<u64>,
+    ) {
+        if preheader.operations.iter().any(|op| !known(op)) {
+            return;
+        }
+        for op in preheader.operations.iter().rev() {
+            let Some(Arm64Effect::Compute {
+                destination: Register::General { index },
+                operator: "copy" | "const" | "lsl" | "add" | "sub" | "and",
+                width: 64,
+                sets_flags: false,
+                ..
+            }) = op.arm64_effect
+            else {
+                continue;
+            };
+            if live_after & (1 << index) != 0
+                || omitted.contains(&op.address)
+                || captures.contains_key(&op.address)
+            {
+                continue;
+            }
+            let name = self.register_name(usize::from(index));
+            if body.iter().any(|line| uses(&line.text, &name)) {
+                continue;
+            }
+            let mut at = before
+                .body
+                .iter()
+                .filter(|line| line.address == Some(op.address));
+            if !at.next().is_some_and(|line| {
+                line.text
+                    .strip_prefix(&name)
+                    .is_some_and(|tail| tail.starts_with(" = "))
+            }) || at.next().is_some()
+            {
+                continue;
+            }
+            let used = before
+                .body
+                .iter()
+                .filter(|line| {
+                    line.address
+                        .is_some_and(|address| address > op.address && !omitted.contains(&address))
+                })
+                .any(|line| {
+                    let text = line
+                        .address
+                        .and_then(|address| captures.get(&address))
+                        .unwrap_or(&line.text);
+                    uses(text, &name)
+                });
+            if !used {
+                omitted.insert(op.address);
+            }
         }
     }
 }

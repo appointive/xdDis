@@ -181,6 +181,8 @@ The AArch64 NEON IR records element widths, lane counts, accumulator reads, tran
 
 The AArch64 C view also recovers element indices from fixed counter steps and memory strides. In counted loops that share a single final test, it can carry the index through several blocks and merge pointer offsets that agree on all incoming paths. It follows local pointer copies, retains branch-dependent updates, and uses matching debug types to express array accesses and calculated tail offsets. The renderer preserves the first iteration of post-tested loops and retains pointer values still used after the loop.
 
+When a shorter vector loop or a scalar tail starts at a computed element offset, the C view can continue indexing from that element. It checks which register value formed the address and whether the stride uses the same units as the counter. When every supported entry path guarantees a nonempty interval, the test moves into the `for` header.
+
 For fixed AArch64 call frames, the C view can omit verified register saves, frame setup, and stack adjustments. It can place outgoing constants in the call expression and represent independently written outgoing arguments as C variables. The renderer keeps explicit memory when an alias may escape or when code reads a stack area that a callee may overwrite. The disassembly and IR retain the underlying instructions.
 
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.

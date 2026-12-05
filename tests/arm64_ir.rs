@@ -390,6 +390,90 @@ fn aarch64_multiblock_counted_loops_preserve_earlier_exits() {
 }
 
 #[test]
+fn aarch64_counted_range_uses_only_cursors_based_on_the_same_start_version() {
+    let words = [
+        0xeb02_007f, // cmp x3, x2
+        0x5400_0120, // b.eq ret
+        0xcb03_0048, // sub x8, x2, x3
+        0x8b03_0409, // add x9, x0, x3, lsl #1
+        0x8b03_042a, // add x10, x1, x3, lsl #1
+        0xaa1f_03e3, // mov x3, xzr
+        0x3cc1_0540, // ldr q0, [x10], #16
+        0x3c81_0520, // str q0, [x9], #16
+        0xf100_2108, // subs x8, x8, #8
+        0x54ff_ffa1, // b.ne ldr
+        0xd65f_03c0, // ret
+    ];
+    let code = arm64_c(&words).to_string();
+    assert!(code.contains("x8 = x3;"), "{code}");
+    assert!(
+        code.contains("for (uint64_t i = x8, end = arg_2; i != end; i += 8)"),
+        "{code}"
+    );
+    assert!(
+        code.contains("__neon_load128(arg_1 + i * 2)")
+            && code.contains("__neon_store128(arg_0 + i * 2, v0)"),
+        "{code}"
+    );
+
+    let mut different_stride = words;
+    different_stride[3] = 0x8b03_0809; // add x9, x0, x3, lsl #2
+    let code = arm64_c(&different_stride).to_string();
+    assert!(code.contains("__neon_load128(arg_1 + i * 2)"), "{code}");
+    assert!(
+        code.contains("__neon_store128(x9, v0)") && code.contains("x9 = x9 + 16;"),
+        "{code}"
+    );
+
+    let mut different_version = words;
+    different_version[3..6].rotate_right(1); // Overwrite x3 before it forms the addresses.
+    let code = arm64_c(&different_version).to_string();
+    assert!(
+        code.contains("for (uint64_t i = 0, end = x8; i != end; i += 8)"),
+        "{code}"
+    );
+    assert!(
+        code.contains("__neon_load128(x10 + i * 2)")
+            && code.contains("__neon_store128(x9 + i * 2, v0)"),
+        "{code}"
+    );
+}
+
+#[test]
+fn aarch64_counted_range_requires_a_nonempty_interval_on_each_entry_path() {
+    let words = [
+        0xb400_0084, // cbz x4, reset
+        0xeb02_007f, // cmp x3, x2
+        0x5400_0160, // b.eq ret
+        0x1400_0003, // b setup
+        0xaa1f_03e3, // reset: mov x3, xzr
+        0xb400_0102, // cbz x2, ret
+        0xcb03_0048, // setup: sub x8, x2, x3
+        0x8b03_0409, // add x9, x0, x3, lsl #1
+        0x8b03_042a, // add x10, x1, x3, lsl #1
+        0x3cc1_0540, // ldr q0, [x10], #16
+        0x3c81_0520, // str q0, [x9], #16
+        0xf100_2108, // subs x8, x8, #8
+        0x54ff_ffa1, // b.ne ldr
+        0xd65f_03c0, // ret
+    ];
+    let code = arm64_c(&words).to_string();
+    assert!(
+        code.contains("for (uint64_t i = x3, end = arg_2; i != end; i += 8)"),
+        "{code}"
+    );
+
+    let mut unguarded = words;
+    unguarded[5] = 0xd503_201f; // nop: the reset path can enter with exactly zero work.
+    let code = arm64_c(&unguarded).to_string();
+    assert!(
+        code.contains("for (uint64_t i = x3, end = (arg_2) - 8; ; i += 8)"),
+        "{code}"
+    );
+    assert!(code.contains("if (i == end) break;"), "{code}");
+}
+
+#[test]
 fn aarch64_decodes_and_lifts_half_precision_scalars() {
     use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
 

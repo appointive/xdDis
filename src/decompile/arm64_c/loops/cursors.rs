@@ -1,7 +1,7 @@
 use super::{
     Arm64Effect, Arm64Operand, Block, Exit, IrBlock, IrOperation, Printer, Register, assignment,
-    bare_register, displacement, iteration::Iteration, memory, register_index, register_mask,
-    targets, uses, word_offsets, writes,
+    bare_register, displacement, iteration::Iteration, memory, ranges::Affine, register_index,
+    register_mask, targets, uses, word_offsets, writes,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -14,16 +14,19 @@ pub(super) struct Cursor {
 
 struct Pointer<'a> {
     name: &'a str,
-    element_size: i64,
+    base: String,
+    element_size: Option<i64>,
     bias: i64,
     omitted: BTreeSet<u64>,
     capture: Option<OffsetCapture>,
+    absolute: bool,
 }
 
 struct OffsetCapture {
     address: u64,
     expression: String,
     elements: bool,
+    origin: Option<Affine>,
 }
 
 impl Printer<'_> {
@@ -35,6 +38,7 @@ impl Printer<'_> {
         live_after: u128,
         index: &str,
         span: &str,
+        start: Option<Affine>,
         omitted: &mut BTreeSet<u64>,
     ) -> Vec<Cursor> {
         if iteration.counter.width != 64 {
@@ -59,13 +63,14 @@ impl Printer<'_> {
                 if live_after & register_mask(reg) != 0 || reg == iteration.counter.register {
                     return None;
                 }
-                let pointer = (!uses(span, &name))
+                let mut pointer = (!uses(span, &name))
                     .then(|| {
-                        self.typed_cursor(
+                        self.initial_cursor(
                             iteration.preheader,
                             &blocks[&iteration.preheader.address],
                             reg,
                             &name,
+                            start.is_some(),
                         )
                     })
                     .flatten();
@@ -75,7 +80,8 @@ impl Printer<'_> {
                     base,
                     &names,
                     index,
-                    pointer.as_ref(),
+                    &mut pointer,
+                    start,
                     live_in,
                     live_in.get(&iteration.header).copied().unwrap_or(u128::MAX) | live_after,
                 )?;
@@ -97,12 +103,13 @@ impl Printer<'_> {
             .collect()
     }
 
-    fn typed_cursor<'a>(
+    fn initial_cursor<'a>(
         &'a self,
         preheader: &IrBlock,
         before: &Block,
         reg: Register,
         name: &str,
+        allow_untyped: bool,
     ) -> Option<Pointer<'a>> {
         let mut definitions = preheader
             .operations
@@ -161,36 +168,44 @@ impl Printer<'_> {
             return None;
         }
         let parameter = self.parameter(root)?;
-        let element_size = i64::try_from(parameter.source_type.as_ref()?.pointee_size?).ok()?;
-        if element_size <= 0 {
+        let element_size = parameter
+            .source_type
+            .as_ref()
+            .and_then(|ty| ty.pointee_size)
+            .and_then(|size| i64::try_from(size).ok())
+            .filter(|&size| size > 0);
+        if !allow_untyped && element_size.is_none() {
             return None;
         }
         let root_expression = super::super::parameter_value(parameter, 64);
         let (expected, capture) = if let Some(offset) = offset {
             let expression = self.operand(offset, 64);
-            let elements = element_size == 1
-                || (element_size as u64).is_power_of_two()
-                    && alignment(offset, &preheader.operations[..position])
-                        >= (element_size as u64).trailing_zeros();
+            let aligned = element_size.filter(|&size| {
+                size == 1
+                    || (size as u64).is_power_of_two()
+                        && alignment(offset, &preheader.operations[..position])
+                            >= (size as u64).trailing_zeros()
+            });
             let capture = OffsetCapture {
                 address: initializer.address,
-                expression: if elements && element_size != 1 {
+                expression: if let Some(size) = aligned.filter(|&size| size != 1) {
                     let term = if matches!(offset, Arm64Operand::Register { shift: Some(shift), .. } if shift.operation == "lsl")
                     {
                         expression.clone()
                     } else {
                         format!("({expression})")
                     };
-                    format!("(int64_t){term} / {element_size}")
+                    format!("(int64_t){term} / {size}")
                 } else {
                     expression.clone()
                 },
-                elements,
+                elements: aligned.is_some(),
+                origin: Affine::before(offset, &preheader.operations[..position]),
             };
             (format!("{root_expression} + {expression}"), Some(capture))
         } else {
             omitted.insert(initializer.address);
-            (displacement(root_expression, constant), None)
+            (displacement(root_expression.clone(), constant), None)
         };
         if assignment(before, initializer.address, name)? != expected
             || before
@@ -211,10 +226,12 @@ impl Printer<'_> {
         }
         Some(Pointer {
             name: &parameter.name,
+            base: root_expression,
             element_size,
             bias,
             omitted,
             capture,
+            absolute: false,
         })
     }
 }
@@ -335,7 +352,8 @@ impl Cursor {
         root: usize,
         names: &[String; 31],
         index: &str,
-        pointer: Option<&Pointer<'_>>,
+        pointer: &mut Option<Pointer<'_>>,
+        absolute_start: Option<Affine>,
         live_in: &BTreeMap<u64, u128>,
         live_on_boundary: u128,
     ) -> Option<Self> {
@@ -482,9 +500,19 @@ impl Cursor {
         if accesses.is_empty() || delta <= 0 || delta % step != 0 {
             return None;
         }
+        let scale = delta / step;
+        if let Some(start) = absolute_start {
+            let pointer = pointer.as_mut()?;
+            let capture = pointer.capture.take()?;
+            pointer.bias = pointer
+                .bias
+                .wrapping_add(capture.origin?.rebase(start, scale)?);
+            pointer.omitted.insert(capture.address);
+            pointer.absolute = true;
+        }
         for access in accesses {
             let address =
-                render_address(&names[root], index, delta / step, access.offset, pointer)?;
+                render_address(&names[root], index, scale, access.offset, pointer.as_ref())?;
             let mut text = blocks[&access.block].body[access.row].text.clone();
             text.replace_range(access.argument, &address);
             lines.insert((access.block, access.row), Some(text));
@@ -537,12 +565,11 @@ fn render_address(
 ) -> Option<String> {
     if let Some(pointer) = pointer {
         let bias = bias.checked_add(pointer.bias)?;
-        if scale % pointer.element_size == 0 && bias % pointer.element_size == 0 {
-            let index = scaled(
-                index,
-                scale / pointer.element_size,
-                bias / pointer.element_size,
-            );
+        if let Some(size) = pointer
+            .element_size
+            .filter(|size| scale % size == 0 && bias % size == 0)
+        {
+            let index = scaled(index, scale / size, bias / size);
             match &pointer.capture {
                 Some(capture) if capture.elements => {
                     return Some(format!(
@@ -551,7 +578,7 @@ fn render_address(
                     ));
                 }
                 None => {
-                    let index = if bias < 0 {
+                    let index = if bias < 0 || pointer.absolute {
                         format!("(int64_t)({index})")
                     } else {
                         index
@@ -564,11 +591,14 @@ fn render_address(
         let index = scaled(index, scale, bias);
         return Some(match &pointer.capture {
             Some(capture) if capture.elements => format!(
-                "(uintptr_t){} + {name} * {} + {index}",
-                pointer.name, pointer.element_size
+                "{} + {name} * {} + {index}",
+                pointer.base,
+                pointer
+                    .element_size
+                    .expect("known element size for a typed capture")
             ),
-            Some(_) => format!("(uintptr_t){} + {name} + {index}", pointer.name),
-            None => format!("(uintptr_t){} + {index}", pointer.name),
+            Some(_) => format!("{} + {name} + {index}", pointer.base),
+            None => format!("{} + {index}", pointer.base),
         });
     }
     Some(format!("{name} + {}", scaled(index, scale, bias)))
