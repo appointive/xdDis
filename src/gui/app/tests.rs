@@ -1675,7 +1675,7 @@ fn binary_search_opens_from_its_shortcut_and_jumps_to_an_instruction() {
 }
 
 #[test]
-fn aarch64_listing_renders_named_targets_and_explains_pseudocode_scope() {
+fn aarch64_listing_and_pseudocode_show_the_same_named_call() {
     let bytes: Vec<_> = [0x9400_0002_u32, 0xd65f_03c0, 0xd65f_03c0]
         .into_iter()
         .flat_map(u32::to_le_bytes)
@@ -1701,7 +1701,11 @@ fn aarch64_listing_renders_named_targets_and_explains_pseudocode_scope() {
     assert!(text_center(&output, "bl #0x1008  ; sub_1008", 300.0).is_some());
     let tab = text_center(&output, "C Pseudocode", 300.0).unwrap();
     let output = click(&mut app, &context, tab);
-    assert!(text_center(&output, "C pseudocode for x86, x86-64 and RISC-V", 300.0).is_some());
+    assert!(matches!(app.pane, Pane::Pseudocode));
+    let output = wait_for_text(&mut app, &context, output, "    __call(sub_1008);", 350.0);
+    let line = text_center(&output, "    __call(sub_1008);", 350.0).unwrap();
+    click(&mut app, &context, line);
+    assert_eq!(app.location.map(|location| location.address), Some(0x1000));
 }
 
 #[test]

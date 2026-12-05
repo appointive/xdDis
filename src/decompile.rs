@@ -1,4 +1,5 @@
 mod arm64_abi;
+mod arm64_c;
 mod arm64_ir;
 mod calls;
 mod ir;
@@ -169,6 +170,9 @@ pub fn decompile_with_debug(
     abi: Abi,
     symbols: Option<&DebugSymbols>,
 ) -> Option<DecompiledFunction> {
+    if mode == Mode::Arm64 {
+        return arm64_c::decompile(report, entry, symbols);
+    }
     if mode.is_riscv() {
         return riscv_c::decompile(report, mode, entry, symbols);
     }
@@ -531,6 +535,60 @@ struct Writer {
 }
 
 impl Writer {
+    fn native_body(
+        &mut self,
+        entry: u64,
+        blocks: &BTreeMap<u64, Block>,
+        recovered: &BTreeMap<u64, Block>,
+    ) -> (Range<usize>, bool) {
+        self.resume_points.extend(
+            blocks
+                .values()
+                .chain(recovered.values())
+                .filter_map(|block| match block.exit {
+                    Exit::DecodeGap { resume_at, .. } => Some(resume_at),
+                    _ => None,
+                }),
+        );
+        let start = self.lines.len();
+        if !structure::render_native(self, blocks, entry) {
+            self.lines.truncate(start);
+            let addresses = std::iter::once(entry)
+                .chain(blocks.keys().copied().filter(|&address| address != entry));
+            for address in addresses {
+                self.labeled_block(blocks, address);
+            }
+        }
+        let recovery_start = self.lines.len();
+        if !recovered.is_empty() {
+            self.line(None, "");
+            self.indented(
+                1,
+                None,
+                "/* Recovered code. Incoming machine state is unknown. */",
+            );
+            for &address in recovered.keys() {
+                self.labeled_block(recovered, address);
+            }
+        }
+        let recovery_end = self.lines.len();
+        let uses_goto = self
+            .lines
+            .iter()
+            .any(|line| line.text.contains("goto loc_"));
+        (
+            (recovery_start + 1).min(recovery_end)..recovery_end,
+            uses_goto,
+        )
+    }
+
+    fn labeled_block(&mut self, blocks: &BTreeMap<u64, Block>, address: u64) {
+        let block = &blocks[&address];
+        self.line(Some(address), format!("loc_{address:x}:"));
+        self.body(block, 1);
+        self.exit(block, blocks, 1);
+    }
+
     fn line(&mut self, address: Option<u64>, text: impl Into<String>) {
         self.lines.push(Line {
             address,

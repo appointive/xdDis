@@ -1,6 +1,6 @@
 # xdDis product ideas
 
-xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. The desktop app has disassembly, IR, C pseudocode for x86 and RISC-V, control-flow graphs, cross-references, binary search, and a WebAssembly plugin catalog. The decompiler can use matching PDB and DWARF symbols.
+xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. The desktop app has disassembly, IR, C pseudocode for x86, AArch64, and RISC-V, control-flow graphs, cross-references, binary search, and a WebAssembly plugin catalog. The decompiler can use matching PDB and DWARF symbols.
 
 ## Next release
 
@@ -133,6 +133,7 @@ cargo test --locked --release --features gui --bin xddis-gui checkpoint_formats_
 - [ ] **Expand eBPF metadata and data references.** Map relocatable DWARF addresses to synthetic sections, read BTF and BTF.ext, and follow pointers described by data-section relocations.
 - [x] **Lift AArch64 scalar operations into the IR.** Emit integer arithmetic, bitfields, selects, scalar memory accesses, and branch predicates as structured effects. Preserve access widths, base writeback, and the original instruction addresses in text and JSON.
 - [x] **Observe AArch64 integer inputs and return candidates.** Track incoming register and stack reads, fixed frame offsets across blocks, and writes to the primary integer result register. Keep paired transfer offsets and drop stale facts across calls, ambiguous writes, and decode gaps. Verify optimized ELF, PE, and Mach-O builds, including packed 32-bit stack arguments on macOS.
-- [ ] **Extend pseudocode to AArch64.** Use observed inputs, frame slots, and result candidates to render scalar C. Recover call arguments and results, bind debug names and types to storage, and extend the model to SIMD, variadic calls, and aggregates.
+- [x] **Render scalar AArch64 C pseudocode.** Show observed inputs and return expressions, independent leaf stack slots, fixed scalar debug signatures, structured branches and loops, and switches with signed case values. Keep decode-gap navigation and address links for folded instructions.
+- [ ] **Extend AArch64 C recovery.** Recover call arguments and results, bind debug locals to storage, and handle more frame layouts, SIMD, variadic calls, and aggregates.
 - [ ] **Compare builds side by side.** Match functions by symbols and normalized instructions, highlight changed blocks, and leave ambiguous matches for manual review.
 - [x] **Expose a versioned WebAssembly plugin API.** Let local modules read a selected function, its instructions, blocks, and cross-references and return address-linked findings. Run modules from the desktop catalog or CLI.

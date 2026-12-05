@@ -159,17 +159,21 @@ pub(super) fn annotate(
             if matches!(instruction.flow, Flow::Jump { target: None }) {
                 observed.transfer(&state, instruction);
             }
-            if allow_integer_result
-                && matches!(terminal.exit, IrExit::Return { .. })
+            if matches!(terminal.exit, IrExit::Return { .. })
                 && cpu::word(instruction).is_some_and(cpu::is_abi_return)
             {
-                terminal.arm64_result = state.result_width.map(|width| Arm64Result {
-                    width,
-                    constant: match state.values[0] {
-                        Some(Value::Constant(value)) => Some(value),
-                        _ => None,
-                    },
-                });
+                if let Some(Value::Stack(offset)) = state.values[STACK_POINTER] {
+                    terminal.arm64_return_sp_offset = Some(offset);
+                }
+                if allow_integer_result {
+                    terminal.arm64_result = state.result_width.map(|width| Arm64Result {
+                        width,
+                        constant: match state.values[0] {
+                            Some(Value::Constant(value)) => Some(value),
+                            _ => None,
+                        },
+                    });
+                }
             }
         }
     }

@@ -4,7 +4,7 @@ use super::{
     RiscVIntegerOperator as Operator, RiscVStackArgumentSource, RiscVStackWord, ValueType,
     Variable, Writer, identifier, is_c_identifier, lift_ir, replace_word_once,
     riscv_abi::{A0, ArgumentLayout, IntegerAbi, Location, scalar},
-    structure, switches, word_offsets,
+    switches, word_offsets,
 };
 use crate::{
     analysis::Analysis,
@@ -119,49 +119,17 @@ pub(super) fn decompile(
     );
     let mut text = Writer {
         lines: Vec::new(),
-        resume_points: blocks
-            .values()
-            .chain(recovered.values())
-            .filter_map(|block| match block.exit {
-                Exit::DecodeGap { resume_at, .. } => Some(resume_at),
-                _ => None,
-            })
-            .collect(),
+        resume_points: BTreeSet::new(),
     };
     text.line(None, format!("{header} {{"));
     let locals = printer.declare(&mut text, blocks.values().chain(recovered.values()));
-    let start = text.lines.len();
-    if !structure::render_native(&mut text, &blocks, entry) {
-        text.lines.truncate(start);
-        for address in
-            std::iter::once(entry).chain(blocks.keys().copied().filter(|&address| address != entry))
-        {
-            render_label(&mut text, &blocks, address);
-        }
-    }
-    let recovery_start = text.lines.len();
-    if !recovered.is_empty() {
-        text.line(None, "");
-        text.indented(
-            1,
-            None,
-            "/* Recovered code. Incoming machine state is unknown. */",
-        );
-        for &address in recovered.keys() {
-            render_label(&mut text, &recovered, address);
-        }
-    }
-    let recovery_end = text.lines.len();
-    let uses_goto = text
-        .lines
-        .iter()
-        .any(|line| line.text.contains("goto loc_"));
+    let (recovered_lines, uses_goto) = text.native_body(entry, &blocks, &recovered);
     text.line(None, "}");
     Some(DecompiledFunction {
         name,
         lines: text.lines,
         source_aliases: printer.aliases,
-        recovered_lines: (recovery_start + 1).min(recovery_end)..recovery_end,
+        recovered_lines,
         opaque_instructions: printer.opaque,
         unresolved_conditions: printer.unresolved_conditions,
         uses_goto,
@@ -169,13 +137,6 @@ pub(super) fn decompile(
         locals,
         debug_format: return_type.and(symbols.map(|symbols| symbols.format)),
     })
-}
-
-fn render_label(text: &mut Writer, blocks: &BTreeMap<u64, Block>, address: u64) {
-    let block = &blocks[&address];
-    text.line(Some(address), format!("loc_{address:x}:"));
-    text.body(block, 1);
-    text.exit(block, blocks, 1);
 }
 
 fn has_wide_returns(ir: &IrFunction) -> bool {

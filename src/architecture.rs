@@ -48,7 +48,7 @@ impl Mode {
     }
 
     pub fn supports_pseudocode(self) -> bool {
-        self.is_x86() || self.is_riscv()
+        self.is_x86() || self.is_riscv() || self == Self::Arm64
     }
 
     pub(crate) fn instruction_alignment(self) -> u64 {

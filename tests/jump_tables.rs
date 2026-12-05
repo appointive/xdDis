@@ -476,6 +476,13 @@ fn aarch64_signed_tables_preserve_default_cases_and_callbacks() {
             ir.to_string()
                 .contains(&format!("-3:bb_{:x}", narrow.case_targets[0]))
         );
+        let c = xddis::decompile::decompile(&report, image.mode, ir.entry).unwrap();
+        let text = c.to_string();
+        assert!(text.contains("case -3:\n            case -1:"), "{text}");
+        assert!(
+            text.contains("case -2:") && text.contains("default:"),
+            "{text}"
+        );
         let (_, wide) = report.jump_tables.last_key_value().unwrap();
         assert_eq!(wide.case_targets[2], wide.default_target);
         assert_eq!(wide.selector.as_ref().unwrap().register, "x0");

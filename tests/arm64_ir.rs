@@ -1,8 +1,8 @@
 use xddis::{
-    analysis::{Options, analyze},
+    analysis::{Analysis, Options, analyze},
     decompile::{
         Abi, Arm64Address, Arm64Effect, Arm64Input, Arm64Operand, Arm64Predicate, Arm64Register,
-        Arm64Result, Arm64StackAccess, IrExit, IrFunction, lift_ir,
+        Arm64Result, Arm64StackAccess, DecompiledFunction, IrExit, IrFunction, decompile, lift_ir,
     },
     image::{Image, Mode},
 };
@@ -10,10 +10,129 @@ use xddis::{
 const BASE: u64 = 0x4000;
 
 fn arm64_ir(words: &[u32]) -> IrFunction {
+    with_arm64(words, |report| {
+        lift_ir(report, Mode::Arm64, BASE, Abi::Unknown, None).unwrap()
+    })
+}
+
+fn arm64_c(words: &[u32]) -> DecompiledFunction {
+    with_arm64(words, |report| {
+        decompile(report, Mode::Arm64, BASE).unwrap()
+    })
+}
+
+fn with_arm64<T>(words: &[u32], render: impl FnOnce(&Analysis) -> T) -> T {
     let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
     let image = Image::raw(&bytes, Mode::Arm64, BASE).unwrap();
     let report = analyze(&image, &[], Options::default()).unwrap();
-    lift_ir(&report, image.mode, BASE, Abi::Unknown, None).unwrap()
+    render(&report)
+}
+
+#[test]
+fn aarch64_c_structures_scalar_conditions_and_loops() {
+    let c = arm64_c(&[
+        0x6b01_001f, // cmp w0, w1
+        0x5400_0063, // b.lo alternate
+        0x1100_0400, // add w0, w0, #1
+        0xd65f_03c0, // ret
+        0x4a01_0000, // alternate: eor w0, w0, w1
+        0xd65f_03c0, // ret
+    ]);
+    let text = c.to_string();
+    assert!(text.contains("if (result < arg_1)"), "{text}");
+    assert!(
+        text.contains("return result ^ arg_1;") && text.contains("return result + 1;"),
+        "{text}"
+    );
+    assert!(!c.uses_goto && c.opaque_instructions == 0 && c.unresolved_conditions == 0);
+    assert_eq!(c.display_address(BASE + 8), BASE + 12);
+
+    let c = arm64_c(&[
+        0x2a1f_03e8, // mov w8, wzr
+        0x3400_0080, // cbz w0, exit
+        0x0b00_0108, // loop: add w8, w8, w0
+        0x7100_0400, // subs w0, w0, #1
+        0x54ff_ffc1, // b.ne loop
+        0x2a08_03e0, // exit: mov w0, w8
+        0xd65f_03c0, // ret
+    ]);
+    let text = c.to_string();
+    assert!(
+        text.contains("do {") && text.contains("while (result != 0);"),
+        "{text}"
+    );
+    assert!(text.contains("return w8;") && !c.uses_goto, "{text}");
+}
+
+#[test]
+fn aarch64_c_reconstructs_stack_locals_and_disjoint_parameter_slots() {
+    let c = arm64_c(&[
+        0xd100_43ff, // sub sp, sp, #16
+        0xb940_13e8, // ldr w8, [sp, #16]
+        0x0b06_0108, // add w8, w8, w6
+        0xb900_0fe8, // str w8, [sp, #12]
+        0x3400_00c2, // cbz w2, alternate
+        0xb940_1be8, // ldr w8, [sp, #24]
+        0xb940_0fe9, // ldr w9, [sp, #12]
+        0x0b08_0120, // add w0, w9, w8
+        0x9100_43ff, // add sp, sp, #16
+        0xd65f_03c0, // ret
+        0x5280_0220, // alternate: mov w0, #17
+        0x9100_43ff, // add sp, sp, #16
+        0xd65f_03c0, // ret
+    ]);
+    let text = c.to_string();
+    assert_eq!(c.locals.len(), 1);
+    assert_eq!(c.locals[0].name, "local_4");
+    assert!(text.contains("w8 = arg_stack_0_32 + arg_6;"), "{text}");
+    assert!(text.contains("return local_4 + arg_stack_8_32;"), "{text}");
+    assert!(text.contains("return 17;"), "{text}");
+    assert!(!text.contains("sp =") && !text.contains("__read"), "{text}");
+    assert_eq!(c.display_address(BASE), BASE + 8);
+
+    let c = arm64_c(&[0xd100_43ff, 0x5280_0220, 0xd65f_03c0]);
+    assert!(c.to_string().contains("sp = sp - 16;"));
+}
+
+#[test]
+fn aarch64_c_preserves_inline_flags_and_navigation_after_decode_gaps() {
+    let flags = arm64_c(&[
+        0x6b01_001f, // cmp w0, w1
+        0x1a81_2000, // csel w0, w0, w1, hs
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(
+        flags.contains("nzcv = __sub_flags32(result, arg_1);"),
+        "{flags}"
+    );
+    assert!(
+        flags.contains("return __nzcv_hs(nzcv) ? result : arg_1;"),
+        "{flags}"
+    );
+
+    let recovered = arm64_c(&[
+        0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+        0x5280_0120, // mov w0, #9
+        0xffff_ffff, // unknown
+        0xb940_13e9, // ldr w9, [sp, #16]
+        0x0b09_0049, // add w9, w2, w9
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+        0xd65f_03c0, // ret
+    ]);
+    let gap = recovered
+        .lines
+        .iter()
+        .find_map(|line| line.decode_gap)
+        .unwrap();
+    assert_eq!(gap.resume_at, BASE + 12);
+    assert!(
+        recovered.lines[recovered.recovered_lines]
+            .iter()
+            .any(|line| {
+                line.address == Some(gap.resume_at) && line.text.contains("__read32(sp + 16)")
+            })
+    );
 }
 
 #[test]

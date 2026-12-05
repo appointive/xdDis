@@ -115,6 +115,9 @@ pub struct IrTerminator {
     pub arm64_condition: Option<Arm64Predicate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_result: Option<Arm64Result>,
+    /// Known displacement from entry SP at an ordinary AArch64 return.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_return_sp_offset: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_result: Option<RiscVResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,6 +291,7 @@ pub fn lift_ir(
                         riscv_result: None,
                         arm64_condition: None,
                         arm64_result: None,
+                        arm64_return_sp_offset: None,
                         riscv_call: None,
                     },
                 }
@@ -353,6 +357,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                 riscv_result: None,
                 arm64_condition: None,
                 arm64_result: None,
+                arm64_return_sp_offset: None,
                 riscv_call: None,
                 exit: IrExit::DecodeGap {
                     resume_at: *resume_at,
@@ -500,6 +505,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             exit,
             arm64_condition,
             arm64_result: None,
+            arm64_return_sp_offset: None,
             riscv_result: None,
             riscv_call: None,
         },

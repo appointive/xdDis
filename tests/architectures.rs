@@ -545,7 +545,11 @@ fn aarch64_tracks_branches_calls_and_pc_relative_data() {
         ]
     );
     assert!(!report.instructions.contains_key(&0x4020));
-    assert!(decompile(&report, Mode::Arm64, 0x4000).is_none());
+    let c = decompile(&report, Mode::Arm64, 0x4000).unwrap().to_string();
+    assert!(
+        c.contains("__call(sub_4014);") && c.contains("__image_address(0x4020)"),
+        "{c}"
+    );
 
     let split = analyze(&image, &[0x4018], Options::default()).unwrap();
     assert_eq!(split.instructions[&0x4018].memory_target, None);

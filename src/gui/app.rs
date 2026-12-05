@@ -2209,7 +2209,7 @@ impl App {
                 if !workspace.mode.supports_pseudocode() {
                     centered_text(
                         ui,
-                        "C pseudocode for x86, x86-64 and RISC-V",
+                        "C pseudocode for x86, x86-64, AArch64 and RISC-V",
                         "Use Disassembly or Graph to inspect this function.",
                     );
                     return false;

@@ -164,7 +164,7 @@ pub enum Arm64Effect {
     Nop,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Arm64Predicate {
     Flags {

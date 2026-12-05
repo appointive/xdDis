@@ -4,7 +4,7 @@
 
 **A disassembler and static analysis workbench written in Rust.**
 
-Open a binary, follow a branch or cross-reference, and inspect the same address in disassembly, intermediate representation (IR), or a control-flow graph. On x86, x86-64, and RISC-V, you can also follow the reconstructed C pseudocode back to its instructions. Both the desktop app and the CLI use xdDis's built-in Rust decoders.
+Open a binary, follow a branch or cross-reference, and inspect the same address in disassembly, intermediate representation (IR), or a control-flow graph. On x86, x86-64, AArch64, and RISC-V, you can also follow the reconstructed C pseudocode back to its instructions. Both the desktop app and the CLI use xdDis's built-in Rust decoders.
 
 [Quick start](#quick-start) · [Desktop](#desktop-workflow) · [Command line](#command-line) · [Architecture support](#architecture-support) · [Plugins](#plugins-and-project-resources)
 
@@ -39,7 +39,7 @@ target\release\xddis-gui.exe program.exe
 
 1. Choose **File → Open Binary** or drop a binary into the window. Analysis runs in the background.
 2. Select a function in **Explorer** or use **Go to Function** (`Ctrl+P`). Switch between open function tabs to restore the previous view, selection, and scroll position.
-3. Inspect the same function in **Disassembly**, **IR**, **Graph**, or **Cross-References**. For x86, x86-64, and RISC-V, **C Pseudocode** shows reconstructed code and **Split View** keeps the disassembly and pseudocode in sync.
+3. Inspect the same function in **Disassembly**, **IR**, **Graph**, or **Cross-References**. For x86, x86-64, AArch64, and RISC-V, **C Pseudocode** shows reconstructed code and **Split View** keeps the disassembly and pseudocode in sync.
 
 ![xdDis showing a recovered switch statement and its argument types in the C Pseudocode view](docs/images/xddis-desktop.png)
 
@@ -106,7 +106,7 @@ The examples use `xddis` on your PATH. You can substitute the executable path fr
 | `xddis info program.exe` | Image layout, entry point, symbols, and imports |
 | `xddis disasm program.exe --count 24` | Instruction bytes and assembly from the entry point |
 | `xddis analyze program.exe --format json` | Versioned report with functions, blocks, references, and decode issues |
-| `xddis decompile program.exe --at main` | C pseudocode for the selected x86, x86-64, or RISC-V function |
+| `xddis decompile program.exe --at main` | C pseudocode for the selected x86, x86-64, AArch64, or RISC-V function |
 | `xddis decompile program.exe --emit ir` | Address-linked IR from the entry point |
 | `xddis cfg program.exe --format dot` | Control-flow graph in Graphviz DOT format |
 | `xddis xrefs program.exe --to main` | References to the specified symbol, address, or import |
@@ -131,7 +131,7 @@ Run `xddis <command> --help` for the options available to each command. Use `--e
 | Architecture | Binary formats | IR | C pseudocode |
 | --- | --- | --- | --- |
 | x86 and x86-64 | PE, ELF, Mach-O, raw | Lifted operations and control flow | Yes |
-| AArch64 | PE, ELF, Mach-O, raw | Typed scalar integer operations, memory access, and control flow | — |
+| AArch64 | PE, ELF, Mach-O, raw | Typed scalar integer operations, memory access, and control flow | Scalar integer operations and structured control flow |
 | RISC-V 32 and 64 | ELF, raw | Typed integer operations and control flow | Integer operations and structured control flow |
 | LoongArch64 | ELF, raw | Control flow with assembly | — |
 | eBPF (little-endian) | Raw, linked and relocatable ELF | Control flow with assembly | — |
@@ -170,6 +170,8 @@ AArch64 switch recovery recognizes guarded relative tables with 8-, 16-, and 32-
 AArch64 IR describes scalar arithmetic, logical operations, bitfields, register selects, and ordinary integer loads and stores. It distinguishes `sp` from the zero register, shows sign and zero extension, and records the order of paired transfers and base writeback. Conditional branches show the register test or NZCV condition. Text and JSON retain instruction addresses, and operations outside this coverage keep their assembly text.
 
 AArch64 IR also reports observed integer inputs in `x0`–`x7` and on the incoming stack, together with the width of each observed access. It resolves fixed stack and frame-pointer references relative to entry `sp`, including paired transfers, and marks candidates for an integer result in `w0` or `x0` at ordinary returns. These observations can be partial. For example, a call can invalidate an incoming register before its next read, and a load from a slot overwritten on one incoming path supplies no evidence for a stack argument.
+
+AArch64 C pseudocode uses those observations to show integer arguments, return expressions, and independent stack slots in leaf functions. Matching debug information provides parameter names and types for supported register-only scalar signatures. The C view renders regular branches, loops, and recovered switches with their original case values and default target. Intrinsics and assembly mark machine effects that still need lifting, and decode gaps remain navigable in Split View.
 
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.
 
