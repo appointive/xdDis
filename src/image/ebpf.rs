@@ -101,6 +101,7 @@ pub(super) fn read<'a>(file: &object::File<'a>) -> Result<Image<'a>> {
         function_starts: Vec::new(),
         warnings: Vec::new(),
         arm64_code_pointers: BTreeMap::new(),
+        arm64_readonly_ranges: Vec::new(),
         code_regions: Vec::new(),
         ebpf_relocations: None,
     };

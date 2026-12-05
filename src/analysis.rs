@@ -7,11 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 
+mod arm64_returns;
 mod checkpoint_delta;
 mod imports;
 mod indirect_calls;
 mod jump_table;
 mod resync;
+mod selector_ranges;
 
 pub use checkpoint_delta::CheckpointDelta;
 
@@ -148,8 +150,31 @@ pub struct IndirectCall {
     /// Ordered slot targets, including duplicates. An unguarded index may
     /// select additional addresses outside the observed relocation run.
     pub targets: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector_range: Option<SelectorRange>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub caller_ranges: Vec<CallerRange>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct SelectorRange {
+    pub first: u32,
+    pub last: u32,
+}
+
+impl SelectorRange {
+    const ALL: Self = Self {
+        first: 0,
+        last: u32::MAX,
+    };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CallerRange {
+    pub source: u64,
+    pub range: SelectorRange,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -175,11 +200,25 @@ impl IndirectCall {
                     "relocation candidates"
                 };
                 let suffix = if self.truncated { ", truncated" } else { "" };
-                format!(
+                let mut label = format!(
                     "call table {:#x} ({} slots, {evidence}{suffix})",
                     self.pointer_address,
                     self.targets.len()
-                )
+                );
+                use std::fmt::Write as _;
+                if let Some(range) = self.selector_range {
+                    let _ = write!(label, " index {}..={}", range.first, range.last);
+                }
+                if let [caller] = self.caller_ranges.as_slice() {
+                    let _ = write!(
+                        label,
+                        " index {}..={} from {:#x}",
+                        caller.range.first, caller.range.last, caller.source
+                    );
+                } else if !self.caller_ranges.is_empty() {
+                    let _ = write!(label, " ({} caller ranges)", self.caller_ranges.len());
+                }
+                label
             }
         }
     }
@@ -915,7 +954,7 @@ impl Analyzer<'_, '_> {
         let mut saved = None;
         loop {
             progress(self.progress(Phase::RecoveringIndirectCalls, limit), None)?;
-            let calls = indirect_calls::find(self.image, &self.report);
+            let mut calls = indirect_calls::find(self.image, &self.report);
             if may_decode && !self.report.is_partial() {
                 let old_functions = self.report.functions.len();
                 for call in calls.values() {
@@ -945,6 +984,9 @@ impl Analyzer<'_, '_> {
                     continue;
                 }
             }
+            if !self.report.is_partial() {
+                selector_ranges::annotate(self.image, &self.report, &mut calls);
+            }
             for (&source, call) in &calls {
                 self.reference(source, call.pointer_address, ReferenceKind::Memory);
                 let kind = if call.index.is_some() {
@@ -952,7 +994,12 @@ impl Analyzer<'_, '_> {
                 } else {
                     ReferenceKind::Call
                 };
-                for &target in &call.targets {
+                let reachable = call
+                    .selector_range
+                    .map_or(call.targets.as_slice(), |range| {
+                        &call.targets[range.first as usize..=range.last as usize]
+                    });
+                for &target in reachable {
                     self.reference(source, target, kind);
                 }
             }

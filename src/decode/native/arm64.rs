@@ -77,6 +77,39 @@ pub(in crate::decode) fn adr_offset(word: u32) -> i64 {
     signed((bits(word, 5, 19) << 2) | bits(word, 29, 2), 21)
 }
 
+pub(in crate::decode) fn logical_immediate(word: u32) -> Option<u64> {
+    let wide = word >> 31 != 0;
+    let n = bits(word, 22, 1);
+    if word & 0x1f80_0000 != 0x1200_0000 || (!wide && n != 0) {
+        return None;
+    }
+    let imms = bits(word, 10, 6);
+    let length = ((n << 6) | (!imms & 63)).checked_ilog2()?;
+    if length == 0 {
+        return None;
+    }
+    let element = 1u32 << length;
+    let levels = element - 1;
+    let ones = (imms & levels) + 1;
+    if ones == element {
+        return None;
+    }
+    let rotation = bits(word, 16, 6) & levels;
+    let pattern = (1u64 << ones) - 1;
+    let element_mask = u64::MAX >> (64 - element);
+    let rotated = if rotation == 0 {
+        pattern
+    } else {
+        ((pattern >> rotation) | (pattern << (element - rotation))) & element_mask
+    };
+    let width = if wide { 64 } else { 32 };
+    Some(
+        (0..width)
+            .step_by(element as usize)
+            .fold(0, |value, shift| value | (rotated << shift)),
+    )
+}
+
 pub(crate) fn elf_plt_slot(entry: u64, bytes: &[u8]) -> Option<u64> {
     let mut words = bytes
         .chunks_exact(4)

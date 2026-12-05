@@ -530,7 +530,16 @@ fn draw_node(
             );
         }
         if let Some((_, call)) = workspace.report.block_indirect_calls(block).next() {
-            let label = if call.index.is_some() {
+            let label = if let Some(range) = call.selector_range {
+                format!("Indirect call · index {}–{}", range.first, range.last)
+            } else if let [caller] = call.caller_ranges.as_slice() {
+                format!(
+                    "Index {}–{} · caller {:#x}",
+                    caller.range.first, caller.range.last, caller.source
+                )
+            } else if !call.caller_ranges.is_empty() {
+                format!("Indirect call · {} caller ranges", call.caller_ranges.len())
+            } else if call.index.is_some() {
                 format!("Indirect call · {} slots", call.targets.len())
             } else {
                 format!("Indirect call → {:#x}", call.targets[0])

@@ -104,6 +104,8 @@ pub struct Image<'a> {
     #[serde(skip)]
     pub(crate) arm64_code_pointers: BTreeMap<u64, u64>,
     #[serde(skip)]
+    arm64_readonly_ranges: Vec<std::ops::Range<u64>>,
+    #[serde(skip)]
     code_regions: Vec<usize>,
     #[serde(skip)]
     ebpf_relocations: Option<ebpf::Relocations>,
@@ -183,6 +185,7 @@ impl<'a> Image<'a> {
             function_starts: Vec::new(),
             warnings: Vec::new(),
             arm64_code_pointers: BTreeMap::new(),
+            arm64_readonly_ranges: Vec::new(),
             code_regions: Vec::new(),
             ebpf_relocations: None,
         };
@@ -192,6 +195,7 @@ impl<'a> Image<'a> {
         if let object::File::Elf64(file) = &file {
             image.runtime_main = elf_startup::find_main(&image, file);
             if image.mode == Mode::Arm64 {
+                image.arm64_readonly_ranges = elf_dynamic::arm64_readonly_ranges(file);
                 match elf_dynamic::arm64_code_pointers(&image, file) {
                     Ok(pointers) => image.arm64_code_pointers = pointers,
                     Err(error) => image
@@ -244,6 +248,7 @@ impl<'a> Image<'a> {
             function_starts: Vec::new(),
             warnings: Vec::new(),
             arm64_code_pointers: BTreeMap::new(),
+            arm64_readonly_ranges: Vec::new(),
             code_regions: Vec::new(),
             ebpf_relocations: None,
         };
@@ -505,6 +510,15 @@ impl<'a> Image<'a> {
             return None;
         }
         region.code(address)?.get(..size)
+    }
+
+    pub(crate) fn arm64_readonly_data(&self, address: u64, size: usize) -> Option<&'a [u8]> {
+        let end = address.checked_add(size as u64)?;
+        self.arm64_readonly_ranges
+            .iter()
+            .any(|range| range.start <= address && end <= range.end)
+            .then(|| self.file_data_at(address, size))
+            .flatten()
     }
 
     fn file_data_from(&self, address: u64) -> Option<&'a [u8]> {

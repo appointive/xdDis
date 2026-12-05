@@ -4,8 +4,9 @@ use object::{
 };
 use xddis::{
     analysis::{
-        Analysis, AnalysisStart, CheckpointDelta, Control, FunctionSource, IndirectCall, Options,
-        ReferenceKind, analyze, analyze_incremental, analyze_with_checkpoints,
+        Analysis, AnalysisStart, CallerRange, CheckpointDelta, Control, FunctionSource,
+        IndirectCall, Options, ReferenceKind, SelectorRange, analyze, analyze_incremental,
+        analyze_with_checkpoints,
     },
     decode::Flow,
     decompile::{Abi, IrExit, decompile_with_abi, lift_ir},
@@ -37,6 +38,9 @@ const ARM64_START_RELR: &[u8] = include_bytes!("fixtures/elf-imports/start-arm64
 // Add --pack-dyn-relocs=relr to generate call-tables-arm64-relr.so.
 const ARM64_TABLE_RELA: &[u8] = include_bytes!("fixtures/elf-imports/call-tables-arm64-rela.so");
 const ARM64_TABLE_RELR: &[u8] = include_bytes!("fixtures/elf-imports/call-tables-arm64-relr.so");
+// zig cc -target aarch64-linux-gnu -c selector-arm64.S -o selector.o
+// zig ld.lld -shared -s --no-relax --pack-dyn-relocs=relr selector.o -o selector-arm64.so
+const ARM64_SELECTOR: &[u8] = include_bytes!("fixtures/elf-imports/selector-arm64.so");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -784,4 +788,87 @@ fn arm64_callback_targets_preserve_incremental_checkpoint_work() {
     assert_eq!(resumed.instructions, full.instructions);
     assert_eq!(resumed.references, full.references);
     assert_eq!(resumed.indirect_calls, full.indirect_calls);
+}
+
+#[test]
+fn aarch64_selector_tracks_helper_returns_and_keeps_caller_context_separate() {
+    for bytes in [ARM64_SELECTOR, &without_sections(ARM64_SELECTOR)] {
+        let image = Image::parse(bytes).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let entry = |name| image.resolve(name).unwrap();
+        let caller = entry("via_helper") + 12;
+        let dispatcher = report.instructions[&caller].flow.target().unwrap();
+        let (_, contextual) = indirect_in(&report, dispatcher).unwrap();
+        assert!(contextual.selector_range.is_none());
+        assert_eq!(
+            contextual.caller_ranges,
+            [
+                CallerRange {
+                    source: caller,
+                    range: SelectorRange { first: 0, last: 2 }
+                },
+                CallerRange {
+                    source: entry("via_constant") + 8,
+                    range: SelectorRange { first: 1, last: 1 }
+                },
+            ]
+        );
+        assert_eq!(contextual.targets.len(), 4);
+
+        let (source, direct) = indirect_in(&report, entry("direct_selector")).unwrap();
+        assert_eq!(
+            direct.selector_range,
+            Some(SelectorRange { first: 0, last: 2 })
+        );
+        assert!(direct.caller_ranges.is_empty());
+        assert_eq!(direct.targets, contextual.targets);
+        assert!(
+            report
+                .references_to(direct.targets[1])
+                .iter()
+                .any(|reference| {
+                    reference.source == source && reference.kind == ReferenceKind::CallCandidate
+                })
+        );
+        assert!(
+            report
+                .references_to(direct.targets[3])
+                .iter()
+                .all(|reference| reference.source != source)
+        );
+
+        let (_, volatile) = indirect_in(&report, entry("volatile_selector")).unwrap();
+        assert!(volatile.selector_range.is_none());
+        assert!(volatile.caller_ranges.is_empty());
+        let ir = lift_ir(&report, Mode::Arm64, dispatcher, Abi::SystemV64, None).unwrap();
+        assert!(ir.to_string().contains("2 caller ranges"));
+    }
+}
+
+#[test]
+fn aarch64_selector_rebuilds_bounds_after_resuming_partial_analysis() {
+    let bytes = without_sections(ARM64_SELECTOR);
+    let image = Image::parse(&bytes).unwrap();
+    let full = analyze(&image, &[], Options::default()).unwrap();
+    let options = Options {
+        max_instructions: full.instructions.len() - 3,
+        ..Options::default()
+    };
+    let (partial, checkpoint) =
+        analyze_incremental(&image, &[], options, None, |_| Ok(())).unwrap();
+    assert!(partial.is_partial());
+    assert!(
+        partial
+            .indirect_calls
+            .values()
+            .all(|call| call.selector_range.is_none() && call.caller_ranges.is_empty())
+    );
+    let (resumed, next) =
+        analyze_incremental(&image, &[], Options::default(), checkpoint.as_ref(), |_| {
+            Ok(())
+        })
+        .unwrap();
+    assert!(checkpoint.is_some() && next.is_none());
+    assert_eq!(resumed.indirect_calls, full.indirect_calls);
+    assert_eq!(resumed.references, full.references);
 }

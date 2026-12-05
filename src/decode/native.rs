@@ -2,6 +2,7 @@ use super::{Flow, Instruction};
 use crate::image::Mode;
 
 pub(super) mod arm64;
+pub(crate) mod arm64_values;
 mod ebpf;
 pub(in crate::decode) mod loongarch;
 pub(super) mod riscv;

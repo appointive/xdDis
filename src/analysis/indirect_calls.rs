@@ -45,6 +45,8 @@ pub(super) fn find(image: &Image<'_>, report: &Analysis) -> BTreeMap<u64, Indire
                         pointer_address: slot,
                         index: None,
                         targets: vec![target],
+                        selector_range: None,
+                        caller_ranges: Vec::new(),
                         truncated: false,
                     }
                 }
@@ -129,6 +131,8 @@ fn read_table(image: &Image<'_>, table: u64, index: CallTableIndex) -> Option<In
         pointer_address: table,
         index: Some(index),
         targets,
+        selector_range: None,
+        caller_ranges: Vec::new(),
         truncated,
     })
 }

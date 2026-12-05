@@ -1,0 +1,337 @@
+use super::Analysis;
+use crate::{
+    decode::{
+        Flow, Instruction,
+        arm64_values::{CALL_CLOBBERS, FLAGS, Offset, ValueOp, register_mask, value_op, word},
+    },
+    image::Image,
+};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+const STATE_LIMIT: usize = 150_000;
+const HELPER_INSTRUCTIONS: usize = 2048;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
+struct State {
+    registers: [u64; 31],
+    known: u32,
+    nzcv: Option<u8>,
+}
+
+impl State {
+    fn get(&self, reg: u8) -> Option<u64> {
+        match reg {
+            0..=30 if self.known & (1 << reg) != 0 => Some(self.registers[usize::from(reg)]),
+            31 => Some(0),
+            _ => None,
+        }
+    }
+
+    fn set(&mut self, reg: u8, value: Option<u64>) {
+        if reg >= 31 {
+            return;
+        }
+        self.registers[usize::from(reg)] = value.unwrap_or(0);
+        self.known = (self.known & !(1 << reg)) | (u32::from(value.is_some()) << reg);
+    }
+
+    fn clobber(&mut self, mut writes: u32) {
+        while writes != 0 {
+            self.set(writes.trailing_zeros() as u8, None);
+            writes &= writes - 1;
+        }
+    }
+
+    fn keep_live(&mut self, mask: u32) {
+        self.clobber(self.known & !mask);
+        if mask & FLAGS == 0 {
+            self.nzcv = None;
+        }
+    }
+
+    fn offset(&self, offset: Offset) -> Option<u64> {
+        match offset {
+            Offset::Immediate(value) => Some(value as u64),
+            Offset::Register { reg, option, shift } => {
+                let value = self.get(reg)?;
+                let extended = match option {
+                    2 => u64::from(value as u32),
+                    6 => (value as i32 as i64) as u64,
+                    _ => value,
+                };
+                Some(extended << shift)
+            }
+        }
+    }
+
+    fn step(&mut self, operation: ValueOp, image: &Image<'_>) -> Option<()> {
+        match operation {
+            ValueOp::Preserve => {}
+            ValueOp::Clobber(writes) => self.clobber(writes),
+            ValueOp::Unknown => return None,
+            ValueOp::Constant { dst, value } => self.set(dst, Some(value)),
+            ValueOp::Copy { dst, src, wide } => {
+                self.set(dst, self.get(src).map(|value| truncate(value, wide)));
+            }
+            ValueOp::MovePart {
+                dst,
+                mask,
+                value,
+                wide,
+            } => {
+                self.set(
+                    dst,
+                    self.get(dst)
+                        .map(|old| truncate((old & !mask) | value, wide)),
+                );
+            }
+            ValueOp::ShiftRight {
+                dst,
+                src,
+                shift,
+                wide,
+            } => {
+                self.set(
+                    dst,
+                    self.get(src).map(|value| truncate(value, wide) >> shift),
+                );
+            }
+            ValueOp::Logic {
+                dst,
+                src,
+                op,
+                value,
+                wide,
+            } => {
+                let result = self.get(src).map(|src| {
+                    truncate(
+                        match op {
+                            1 => src | value,
+                            2 => src ^ value,
+                            _ => src & value,
+                        },
+                        wide,
+                    )
+                });
+                if op == 3 {
+                    let sign = if wide { 1 << 63 } else { 1 << 31 };
+                    self.nzcv = result.map(|value| {
+                        (u8::from(value & sign != 0) << 3) | (u8::from(value == 0) << 2)
+                    });
+                }
+                self.set(dst, result);
+            }
+            ValueOp::AddSub {
+                dst,
+                left,
+                right,
+                wide,
+                sub,
+                flags,
+            } => {
+                let operands = self.get(left).zip(self.offset(right));
+                let value = operands.map(|(left, right)| {
+                    let left = truncate(left, wide);
+                    let right = truncate(right, wide);
+                    let value = truncate(
+                        if sub {
+                            left.wrapping_sub(right)
+                        } else {
+                            left.wrapping_add(right)
+                        },
+                        wide,
+                    );
+                    let sign = if wide { 1 << 63 } else { 1 << 31 };
+                    let carry = if sub { left >= right } else { value < left };
+                    let overflow = if sub {
+                        (left ^ right) & (left ^ value) & sign != 0
+                    } else {
+                        !(left ^ right) & (left ^ value) & sign != 0
+                    };
+                    let nzcv = (u8::from(value & sign != 0) << 3)
+                        | (u8::from(value == 0) << 2)
+                        | (u8::from(carry) << 1)
+                        | u8::from(overflow);
+                    (value, nzcv)
+                });
+                if flags {
+                    self.nzcv = value.map(|(_, flags)| flags);
+                }
+                self.set(dst, value.map(|(value, _)| value));
+            }
+            ValueOp::Load {
+                dst,
+                base,
+                bytes,
+                offset,
+                writeback,
+            } => {
+                let original = self.get(base);
+                let address = original
+                    .zip(self.offset(offset))
+                    .map(|(base, offset)| base.wrapping_add(offset));
+                let value = address
+                    .and_then(|address| image.arm64_readonly_data(address, usize::from(bytes)))
+                    .map(|data| {
+                        let mut raw = [0; 8];
+                        raw[..data.len()].copy_from_slice(data);
+                        u64::from_le_bytes(raw)
+                    });
+                if let Some(delta) = writeback {
+                    if dst == base {
+                        return None;
+                    }
+                    self.set(base, original.map(|base| base.wrapping_add_signed(delta)));
+                }
+                self.set(dst, value);
+            }
+        }
+        Some(())
+    }
+
+    fn conditional(&self, word: u32) -> Option<bool> {
+        let reg = (word & 31) as u8;
+        let wide = word >> 31 != 0;
+        match word & 0x7e00_0000 {
+            0x3400_0000 => {
+                let zero = truncate(self.get(reg)?, wide) == 0;
+                return Some(zero ^ (word & 0x0100_0000 != 0));
+            }
+            0x3600_0000 => {
+                let bit = ((word >> 19) & 31) | (u32::from(wide) << 5);
+                let zero = self.get(reg)? & (1 << bit) == 0;
+                return Some(zero ^ (word & 0x0100_0000 != 0));
+            }
+            _ => {}
+        }
+        if word & 0xff00_0000 != 0x5400_0000 {
+            return None;
+        }
+        let nzcv = self.nzcv?;
+        let (n, z, c, v) = (nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
+        let condition = word & 15;
+        let matched = match condition >> 1 {
+            0 => z,
+            1 => c,
+            2 => n,
+            3 => v,
+            4 => c && !z,
+            5 => n == v,
+            6 => !z && n == v,
+            _ => return Some(true),
+        };
+        Some(matched ^ (condition & 1 != 0))
+    }
+}
+
+fn truncate(value: u64, wide: bool) -> u64 {
+    if wide { value } else { u64::from(value as u32) }
+}
+
+// Keep distinct proven constants at loop joins. Unknown branch conditions
+// explore both paths, and an unknown return or exhausted budget ends the proof.
+pub(super) fn values(image: &Image<'_>, report: &Analysis, entry: u64) -> Option<BTreeSet<u32>> {
+    let instructions: BTreeMap<u64, &Instruction> = report
+        .reachable_blocks(entry)
+        .into_iter()
+        .flat_map(|address| report.block_instructions(&report.blocks[&address]))
+        .take(HELPER_INSTRUCTIONS + 1)
+        .map(|instruction| (instruction.address, instruction))
+        .collect();
+    if instructions.len() > HELPER_INSTRUCTIONS {
+        return None;
+    }
+    let live = liveness(&instructions)?;
+    let mut pending = vec![(entry, State::default())];
+    let mut seen = HashSet::new();
+    let mut returns = BTreeSet::new();
+    while let Some((address, mut state)) = pending.pop() {
+        state.keep_live(*live.get(&address)?);
+        if !seen.insert((address, state)) {
+            continue;
+        }
+        if seen.len() > STATE_LIMIT {
+            return None;
+        }
+        let instruction = instructions.get(&address)?;
+        let next = instruction.end();
+        match instruction.flow {
+            Flow::Next => {
+                state.step(value_op(instruction), image)?;
+                pending.push((next, state));
+            }
+            Flow::Call { .. } => {
+                state.clobber(CALL_CLOBBERS);
+                state.nzcv = None;
+                pending.push((next, state));
+            }
+            Flow::Jump {
+                target: Some(target),
+            } => pending.push((target, state)),
+            Flow::Jump { target: None } => return None,
+            Flow::Conditional { target } => {
+                let condition = state.conditional(word(instruction)?);
+                if condition != Some(true) {
+                    pending.push((next, state));
+                }
+                if condition != Some(false) {
+                    pending.push((target, state));
+                }
+            }
+            Flow::Return => {
+                if !matches!(word(instruction)?, 0xd65f_03c0 | 0xd65f_0bff | 0xd65f_0fff) {
+                    return None;
+                }
+                returns.insert(state.get(0)? as u32);
+            }
+            Flow::Stop => {}
+        }
+    }
+    (!returns.is_empty()).then_some(returns)
+}
+
+fn liveness(instructions: &BTreeMap<u64, &Instruction>) -> Option<BTreeMap<u64, u32>> {
+    let mut live: BTreeMap<_, _> = instructions.keys().map(|&address| (address, 0)).collect();
+    loop {
+        let mut changed = false;
+        for (&address, &instruction) in instructions.iter().rev() {
+            let next = instruction.end();
+            let get = |location: u64| live.get(&location).copied().unwrap_or(u32::MAX);
+            let required = match instruction.flow {
+                Flow::Next => {
+                    let op = value_op(instruction);
+                    let outputs = op.writes_mask();
+                    let after = get(next);
+                    (after & !outputs)
+                        | if after & outputs != 0 {
+                            op.reads_mask()
+                        } else {
+                            0
+                        }
+                }
+                Flow::Call { .. } => get(next) & !(CALL_CLOBBERS | FLAGS),
+                Flow::Jump {
+                    target: Some(target),
+                } => get(target),
+                Flow::Jump { target: None } => u32::MAX,
+                Flow::Conditional { target } => {
+                    let branch = word(instruction)?;
+                    let tested = if matches!(branch & 0x7e00_0000, 0x3400_0000 | 0x3600_0000) {
+                        register_mask((branch & 31) as u8)
+                    } else {
+                        FLAGS
+                    };
+                    tested | get(target) | get(next)
+                }
+                Flow::Return => 1,
+                Flow::Stop => 0,
+            };
+            let old = live.get_mut(&address)?;
+            changed |= *old != required;
+            *old = required;
+        }
+        if !changed {
+            return Some(live);
+        }
+    }
+}

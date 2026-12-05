@@ -221,6 +221,18 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     if let Some(text) = shifted_register(word, rd, rn, wide) {
         return Some(next(text));
     }
+    if let Some(value) = semantics::logical_immediate(word) {
+        let op = bits(word, 29, 2) as usize;
+        let source = reg(rn, wide, false);
+        let value = immediate(value);
+        let text = if op == 3 && rd == 31 {
+            format!("tst {source}, #{value}")
+        } else {
+            let name = ["and", "orr", "eor", "ands"][op];
+            format!("{name} {}, {source}, #{value}", reg(rd, wide, op != 3))
+        };
+        return Some(next(text));
+    }
     if word & 0x1f80_0000 == 0x1100_0000 {
         let subtract = bits(word, 30, 1) != 0;
         let flags = bits(word, 29, 1) != 0;

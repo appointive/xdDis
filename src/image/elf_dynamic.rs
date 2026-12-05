@@ -254,6 +254,33 @@ pub(super) fn arm64_code_pointers(
         .collect())
 }
 
+pub(super) fn arm64_readonly_ranges(file: &ElfFile64<'_>) -> Vec<std::ops::Range<u64>> {
+    let Ok(tables) = Tables::read(file) else {
+        return Vec::new();
+    };
+    if tables.is_some_and(|tables| {
+        tables.get(elf::DT_TEXTREL).is_some()
+            || tables.get(elf::DT_FLAGS).unwrap_or(0) & u64::from(elf::DF_TEXTREL) != 0
+    }) {
+        return Vec::new();
+    }
+    let endian = file.endian();
+    file.elf_program_headers()
+        .iter()
+        .filter_map(|segment| {
+            let flags = segment.p_flags(endian);
+            if segment.p_type(endian) != elf::PT_LOAD
+                || flags & (elf::PF_R | elf::PF_W) != elf::PF_R
+            {
+                return None;
+            }
+            let start = segment.p_vaddr(endian);
+            let size = segment.p_filesz(endian).min(segment.p_memsz(endian));
+            Some(start..start.checked_add(size)?)
+        })
+        .collect()
+}
+
 pub(super) fn relocated_code_pointer(
     image: &Image<'_>,
     file: &ElfFile64<'_>,
@@ -359,6 +386,8 @@ impl Tables {
                         | elf::DT_VERNEEDNUM
                         | DT_RELRSZ
                         | DT_RELRENT
+                        | elf::DT_TEXTREL
+                        | elf::DT_FLAGS
                 )
             {
                 let value = entry.d_val(endian).into();

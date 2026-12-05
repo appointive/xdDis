@@ -4,6 +4,25 @@ use xddis::{
 };
 
 #[test]
+fn renders_aarch64_logical_immediates_and_rejects_reserved_masks() {
+    let mut decoder = Disassembler::new(Mode::Arm64, Syntax::Intel);
+    for (word, expected) in [
+        (0x1200_0463u32, "and w3, w3, #3"),
+        (0xb200_9d28, "orr x8, x9, #0xff00ff00ff00ff"),
+        (0xd241_05ac, "eor x12, x13, #0x8000000000000001"),
+        (0x7201_00ff, "tst w7, #0x80000000"),
+    ] {
+        assert_eq!(
+            decoder.decode(&word.to_le_bytes(), 0x1000).unwrap().text,
+            expected
+        );
+    }
+    for reserved in [0x1240_0463u32, 0x1200_fc63] {
+        assert!(decoder.decode(&reserved.to_le_bytes(), 0x1000).is_err());
+    }
+}
+
+#[test]
 fn renders_loongarch64_integer_memory_and_control_flow() {
     use xddis::decode::Flow;
     let mut decoder = Disassembler::new(Mode::LoongArch64, Syntax::Intel);
