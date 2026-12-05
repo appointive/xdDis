@@ -2,9 +2,9 @@ use super::{Image, Mode, Symbol, elf_imports, lossy_name};
 use anyhow::{Context, Result, bail, ensure};
 use object::{
     Endianness, StringTable, elf,
-    endian::U32,
+    endian::{U32, U64},
     pod::{Pod, from_bytes, slice_from_all_bytes, slice_from_bytes},
-    read::elf::{Dyn, ElfFile, FileHeader, ProgramHeader, Rel, Rela, Sym},
+    read::elf::{Dyn, ElfFile, ElfFile64, FileHeader, ProgramHeader, Rel, Rela, Sym},
 };
 use std::collections::{BTreeMap, btree_map::Entry};
 use std::mem::size_of;
@@ -16,6 +16,7 @@ const TABLE_ADDRESSES: &[u32] = &[
     elf::DT_SYMTAB,
     elf::DT_RELA,
     elf::DT_REL,
+    DT_RELR,
     elf::DT_JMPREL,
     elf::DT_VERSYM,
     elf::DT_VERNEED,
@@ -25,6 +26,11 @@ const TABLE_ADDRESSES: &[u32] = &[
     elf::DT_PREINIT_ARRAY,
     elf::DT_PLTGOT,
 ];
+
+// Standard ELF dynamic tags absent from the current object crate's constants.
+const DT_RELRSZ: u32 = 35;
+const DT_RELR: u32 = 36;
+const DT_RELRENT: u32 = 37;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Version<'a> {
@@ -37,18 +43,9 @@ pub(super) fn read<'a, Elf: FileHeader<Endian = Endianness>>(
     file: &ElfFile<'a, Elf>,
 ) -> Result<()> {
     let endian = file.endian();
-    let mut segments = file
-        .elf_program_headers()
-        .iter()
-        .filter(|segment| segment.p_type(endian) == elf::PT_DYNAMIC);
-    let Some(segment) = segments.next() else {
+    let Some(tables) = Tables::read(file)? else {
         return Ok(());
     };
-    ensure!(segments.next().is_none(), "multiple PT_DYNAMIC segments");
-    let entries = segment
-        .dynamic(endian, file.data())?
-        .context("missing PT_DYNAMIC entries")?;
-    let tables = Tables::new(entries, endian)?;
     if tables.get(elf::DT_SYMTAB).is_none() {
         return Ok(());
     }
@@ -163,6 +160,60 @@ pub(super) fn read<'a, Elf: FileHeader<Endian = Endianness>>(
     Ok(())
 }
 
+pub(super) fn relocated_code_pointer(
+    image: &Image<'_>,
+    file: &ElfFile64<'_>,
+    slot: u64,
+) -> Result<Option<u64>> {
+    let Some(bytes) = image.file_data_at(slot, 8) else {
+        return Ok(None);
+    };
+    let Some(tables) = Tables::read(file)? else {
+        return Ok(None);
+    };
+    // Both supported 64-bit ABIs use RELA for ordinary dynamic relocations.
+    if tables.get(elf::DT_RELSZ).unwrap_or(0) != 0 {
+        return Ok(None);
+    }
+    let kind = match image.mode {
+        Mode::Arm64 => elf::R_AARCH64_RELATIVE,
+        Mode::X64 => elf::R_X86_64_RELATIVE,
+        _ => return Ok(None),
+    };
+    let mut explicit = None;
+    for (address, size) in [
+        (elf::DT_RELA, elf::DT_RELASZ),
+        (elf::DT_JMPREL, elf::DT_PLTRELSZ),
+    ] {
+        if tables.get(size).unwrap_or(0) == 0 {
+            continue;
+        }
+        ensure!(
+            tables.relocation_type(address)? == elf::DT_RELA,
+            "invalid ELF64 DT_PLTREL"
+        );
+        let rows = tables.relocations::<elf::Rela64<_>>(image, address, size, elf::DT_RELAENT)?;
+        for row in rows
+            .iter()
+            .filter(|row| row.r_offset(tables.endian) == slot)
+        {
+            if explicit.is_some()
+                || row.r_type(tables.endian, false) != kind
+                || row.r_sym(tables.endian, false) != 0
+            {
+                return Ok(None);
+            }
+            explicit = Some(row.r_addend(tables.endian) as u64);
+        }
+    }
+    let packed = tables.has_packed_relative_at(image, slot)?;
+    match (explicit, packed) {
+        (Some(address), false) => Ok(Some(address)),
+        (None, true) => Ok(Some(u64::from_le_bytes(bytes.try_into().unwrap()))),
+        _ => Ok(None),
+    }
+}
+
 struct Tables {
     values: BTreeMap<u32, u64>,
     endian: Endianness,
@@ -175,6 +226,22 @@ const RELOCATIONS: [(u32, u32); 3] = [
 ];
 
 impl Tables {
+    fn read<Elf: FileHeader<Endian = Endianness>>(file: &ElfFile<'_, Elf>) -> Result<Option<Self>> {
+        let endian = file.endian();
+        let mut segments = file
+            .elf_program_headers()
+            .iter()
+            .filter(|segment| segment.p_type(endian) == elf::PT_DYNAMIC);
+        let Some(segment) = segments.next() else {
+            return Ok(None);
+        };
+        ensure!(segments.next().is_none(), "multiple PT_DYNAMIC segments");
+        let entries = segment
+            .dynamic(endian, file.data())?
+            .context("missing PT_DYNAMIC entries")?;
+        Self::new(entries, endian).map(Some)
+    }
+
     fn new<D: Dyn<Endian = Endianness>>(entries: &[D], endian: Endianness) -> Result<Self> {
         let mut values = BTreeMap::new();
         for entry in entries {
@@ -196,6 +263,8 @@ impl Tables {
                         | elf::DT_PLTRELSZ
                         | elf::DT_PLTREL
                         | elf::DT_VERNEEDNUM
+                        | DT_RELRSZ
+                        | DT_RELRENT
                 )
             {
                 let value = entry.d_val(endian).into();
@@ -442,5 +511,31 @@ impl Tables {
         );
         slice_from_all_bytes(self.sized_bytes(image, address, size)?)
             .map_err(|_| anyhow::anyhow!("invalid ELF relocations"))
+    }
+
+    fn has_packed_relative_at(&self, image: &Image<'_>, slot: u64) -> Result<bool> {
+        if self.get(DT_RELRSZ).unwrap_or(0) == 0 {
+            return Ok(false);
+        }
+        ensure!(self.get(DT_RELRENT) == Some(8), "invalid ELF64 DT_RELRENT");
+        let entries = self.relocations::<U64<_>>(image, DT_RELR, DT_RELRSZ, DT_RELRENT)?;
+        let mut next = None;
+        let mut found = false;
+        for entry in entries {
+            let entry = entry.get(self.endian);
+            let (matches, following) = if entry & 1 == 0 {
+                (entry == slot, entry.checked_add(8))
+            } else {
+                let base = next.context("ELF RELR bitmap has no base address")?;
+                let matches = slot.checked_sub(base).is_some_and(|offset| {
+                    offset < 63 * 8 && offset % 8 == 0 && entry & (2 << (offset / 8)) != 0
+                });
+                (matches, base.checked_add(63 * 8))
+            };
+            ensure!(!found || !matches, "duplicate ELF RELR slot");
+            found |= matches;
+            next = Some(following.context("ELF RELR address overflows")?);
+        }
+        Ok(found)
     }
 }

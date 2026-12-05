@@ -1,13 +1,12 @@
 use super::{Analysis, Function, FunctionSource, Reference, ReferenceKind};
 use crate::{
     decode::{
-        Arm64ImportTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot, x86_import_operand,
+        Arm64ImportTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot, x64_thunk_slot,
+        x86_import_operand,
     },
     image::{Format, Image, Mode},
 };
 use std::collections::{BTreeMap, BTreeSet};
-
-const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
 
 pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
     if report.import_slots.is_empty() || !matches!(image.mode, Mode::X64 | Mode::Arm64) {
@@ -56,16 +55,7 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
             let slot = if image.mode == Mode::Arm64 {
                 arm64_elf_plt_slot(entry, bytes)?
             } else {
-                let jump = if bytes.starts_with(&ENDBR64) {
-                    entry.checked_add(ENDBR64.len() as u64)?
-                } else {
-                    entry
-                };
-                let instruction = image.decode_at(&mut decoder, jump).ok()?;
-                if instruction.flow != (Flow::Jump { target: None }) {
-                    return None;
-                }
-                x86_import_operand(&instruction, image.mode)?
+                x64_thunk_slot(&mut decoder, entry, bytes)?
             };
             function_slot(report, slot).map(|slot| (entry, slot))
         })

@@ -145,6 +145,28 @@ pub(crate) fn x86_import_operand(instruction: &Instruction, mode: Mode) -> Optio
         .then_some(slot)
 }
 
+pub(crate) fn x64_thunk_slot(
+    decoder: &mut Disassembler,
+    mut entry: u64,
+    mut bytes: &[u8],
+) -> Option<u64> {
+    if let Some(tail) = bytes.strip_prefix(&[0xf3, 0x0f, 0x1e, 0xfa]) {
+        entry = entry.checked_add(4)?;
+        bytes = tail;
+    }
+    let instruction = decoder.decode(bytes, entry).ok()?;
+    if instruction.flow != (Flow::Jump { target: None }) {
+        return None;
+    }
+    x86_import_operand(&instruction, Mode::X64)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum AddressOrigin {
+    Address(u64),
+    Load(u64),
+}
+
 pub(crate) use native::MemoryReferences;
 
 pub(crate) fn paired_transfer(

@@ -517,6 +517,13 @@ fn show_image(out: &mut impl Write, image: &Image<'_>) -> Result<()> {
         image.mode.label(),
         image.base
     )?;
+    if let Some(main) = &image.runtime_main {
+        writeln!(
+            out,
+            "  Application entry {:#x} (callback passed at {:#x})",
+            main.address, main.transfer
+        )?;
+    }
     writeln!(out, "\nRegions")?;
     for region in image.regions() {
         let access = if region.executable { "exec" } else { "data" };

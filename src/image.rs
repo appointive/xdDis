@@ -13,6 +13,7 @@ pub use crate::architecture::Mode;
 mod ebpf;
 mod elf_dynamic;
 mod elf_imports;
+mod elf_startup;
 mod metadata;
 mod pe_imports;
 
@@ -77,11 +78,19 @@ impl Import {
 }
 
 #[derive(Debug, Serialize)]
+pub struct RuntimeMain {
+    pub address: u64,
+    pub transfer: u64,
+}
+
+#[derive(Debug, Serialize)]
 pub struct Image<'a> {
     pub format: Format,
     pub mode: Mode,
     pub base: u64,
     pub entry: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_main: Option<RuntimeMain>,
     regions: Vec<Region<'a>>,
     symbols: Vec<Symbol>,
     #[serde(skip)]
@@ -162,6 +171,7 @@ impl<'a> Image<'a> {
             mode,
             base,
             entry: None,
+            runtime_main: None,
             regions: read_regions(&file, slice_offset)?,
             symbols: Vec::new(),
             exports: Vec::new(),
@@ -176,6 +186,9 @@ impl<'a> Image<'a> {
         image.index_code()?;
         image.entry = entry.filter(|&address| image.code_at(address).is_some());
         image.load_metadata(&file);
+        if let object::File::Elf64(file) = &file {
+            image.runtime_main = elf_startup::find_main(&image, file);
+        }
         image.read_platform_starts(&file);
         Ok(image)
     }
@@ -202,6 +215,7 @@ impl<'a> Image<'a> {
             mode,
             base,
             entry: Some(base),
+            runtime_main: None,
             regions: vec![Region {
                 name: ".raw".into(),
                 address: base,
@@ -547,10 +561,13 @@ impl<'a> Image<'a> {
             return Ok(address);
         }
         let mut matches = self.symbols.iter().filter(|symbol| symbol.name == query);
-        let address = matches
-            .next()
-            .ok_or_else(|| anyhow!("unknown symbol {query:?}"))?
-            .address;
+        let address = if let Some(symbol) = matches.next() {
+            symbol.address
+        } else if let ("main", Some(main)) = (query, &self.runtime_main) {
+            return Ok(main.address);
+        } else {
+            return Err(anyhow!("unknown symbol {query:?}"));
+        };
         ensure!(
             matches.all(|symbol| symbol.address == address),
             "ambiguous symbol {query:?}; use its address"

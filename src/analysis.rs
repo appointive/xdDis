@@ -69,6 +69,7 @@ pub enum FunctionSource {
     DirectCall,
     Fallback,
     ImportThunk,
+    RuntimeMain,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,6 +150,7 @@ pub enum ReferenceKind {
     Branch,
     Memory,
     Import,
+    Callback,
 }
 
 impl ReferenceKind {
@@ -158,6 +160,7 @@ impl ReferenceKind {
             Self::Branch => "branch",
             Self::Memory => "memory",
             Self::Import => "import",
+            Self::Callback => "callback",
         }
     }
 }
@@ -507,11 +510,26 @@ fn run_analysis(
     }
     let scan = if let AnalysisStart::Restore(checkpoint) | AnalysisStart::Resume(checkpoint) = start
     {
+        let includes_main = image.runtime_main.as_ref().is_some_and(|main| {
+            checkpoint
+                .functions
+                .get(&main.address)
+                .is_some_and(|function| function.sources.contains(&FunctionSource::RuntimeMain))
+        });
+        if includes_main {
+            analyzer.add_runtime_main();
+        }
         analyzer
             .restore(checkpoint, options)
             .map_err(InvalidCheckpoint)?;
+        // Older checkpoints retain their original queue and code in snapshot
+        // view. Schedule the newly discovered entry only when decoding resumes.
+        if !includes_main && matches!(start, AnalysisStart::Resume(_)) {
+            analyzer.add_runtime_main();
+        }
         checkpoint.jump_tables.clone()
     } else {
+        analyzer.add_runtime_main();
         None
     };
     if let AnalysisStart::Restore(checkpoint) = start {
@@ -545,6 +563,24 @@ fn run_analysis(
         add_native_references(image.mode, &mut analyzer.report);
     }
     imports::resolve_thunks(image, &mut analyzer.report);
+    if let Some(main) = &image.runtime_main {
+        if analyzer
+            .report
+            .import_transfers
+            .contains_key(&main.transfer)
+            && analyzer
+                .report
+                .functions
+                .get(&main.address)
+                .is_some_and(|function| function.sources.contains(&FunctionSource::RuntimeMain))
+        {
+            analyzer.report.references.push(Reference {
+                source: main.transfer,
+                target: main.address,
+                kind: ReferenceKind::Callback,
+            });
+        }
+    }
     analyzer.report.references.sort_unstable();
     analyzer.report.references.dedup();
     Ok((analyzer.report, saved))
@@ -817,6 +853,17 @@ impl Analyzer<'_, '_> {
             .insert(source);
         if self.leaders.insert(address) {
             self.pending.push_back(address);
+        }
+    }
+
+    fn add_runtime_main(&mut self) {
+        if let Some(main) = &self.image.runtime_main {
+            self.add_function(main.address, FunctionSource::RuntimeMain);
+            if let Some(function) = self.report.functions.get_mut(&main.address) {
+                if function.name == format!("sub_{:x}", main.address) {
+                    function.name = "main".into();
+                }
+            }
         }
     }
 

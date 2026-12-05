@@ -129,6 +129,7 @@ fn reference_row(
         ReferenceKind::Branch => ("Branch", BLUE),
         ReferenceKind::Memory => ("Memory", AMBER),
         ReferenceKind::Import => ("Import", ACCENT),
+        ReferenceKind::Callback => ("Callback", ACCENT),
     };
     cell(ui, rect, 166.0, 89.0, kind, color, false);
     let text = &workspace.report.instructions[&reference.source].text;

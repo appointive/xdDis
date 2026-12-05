@@ -3,7 +3,10 @@ use object::{
     read::elf::{Dyn, ElfFile64, ProgramHeader},
 };
 use xddis::{
-    analysis::{FunctionSource, Options, ReferenceKind, analyze, analyze_incremental},
+    analysis::{
+        AnalysisStart, Control, FunctionSource, Options, ReferenceKind, analyze,
+        analyze_incremental, analyze_with_checkpoints,
+    },
     decode::Flow,
     decompile::{Abi, IrExit, decompile_with_abi, lift_ir},
     image::{Image, Mode},
@@ -24,6 +27,11 @@ const ARM64: &[u8] = include_bytes!("fixtures/elf-imports/imports-arm64.so");
 // -mbranch-protection=standard, then link it with the matching libc.so.6 using
 // zig ld.lld -shared -s --eh-frame-hdr -z force-bti -z pac-plt.
 const ARM64_PAC: &[u8] = include_bytes!("fixtures/elf-imports/imports-arm64-pac-bti.so");
+// zig cc -target aarch64-linux-gnu -c start-arm64.S -o start-arm64.o
+// zig ld.lld -pie -s --no-relax start-arm64.o libc.so.6 -o start-arm64-rela.elf
+// Add --pack-dyn-relocs=relr to generate start-arm64-relr.elf.
+const ARM64_START_RELA: &[u8] = include_bytes!("fixtures/elf-imports/start-arm64-rela.elf");
+const ARM64_START_RELR: &[u8] = include_bytes!("fixtures/elf-imports/start-arm64-relr.elf");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -519,4 +527,128 @@ fn aarch64_plt_validates_bti_pac_and_the_shared_slot_offset() {
     let report = analyze(&image, &[], Options::default()).unwrap();
     assert!(!report.import_thunks.contains_key(&thunk));
     assert!(!report.import_transfers.contains_key(&(thunk + 20)));
+}
+
+#[test]
+fn stripped_elf_startup_seeds_main_from_glibc_arguments() {
+    for (bytes, mode, relative_main) in [
+        (PIE, Mode::X64, 0x30),
+        (ARM64_START_RELA, Mode::Arm64, 0x30),
+        (ARM64_START_RELR, Mode::Arm64, 0x30),
+    ] {
+        for bytes in [bytes, &without_sections(bytes)] {
+            let image = Image::parse(bytes).unwrap();
+            let entry = image.entry.unwrap();
+            let main = image.runtime_main.as_ref().unwrap();
+            assert_eq!(image.mode, mode);
+            assert_eq!(main.address, entry + relative_main);
+            assert_eq!(image.resolve("main").unwrap(), main.address);
+            assert!(
+                image
+                    .symbols_at(main.address)
+                    .all(|symbol| symbol.name != "main")
+            );
+
+            let report = analyze(&image, &[], Options::default()).unwrap();
+            let function = &report.functions[&main.address];
+            assert_eq!(function.name, "main");
+            assert!(function.sources.contains(&FunctionSource::RuntimeMain));
+            assert!(report.blocks.contains_key(&main.address));
+            assert!(report.references_to(main.address).iter().any(|reference| {
+                reference.source == main.transfer && reference.kind == ReferenceKind::Callback
+            }));
+            assert_eq!(
+                report.import_at_transfer(main.transfer).unwrap().1.name,
+                "__libc_start_main"
+            );
+        }
+    }
+}
+
+#[test]
+fn aarch64_startup_rejects_non_relative_pointer_and_clobbered_argument() {
+    let bytes = without_sections(ARM64_START_RELA);
+    let image = Image::parse(&bytes).unwrap();
+    let entry = image.entry.unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let slot = report.instructions[&(entry + 7 * 4)].memory_target.unwrap();
+    let (_, rela_address) = dynamic_tag(&bytes, elf::DT_RELA);
+    let (_, rela_size) = dynamic_tag(&bytes, elf::DT_RELASZ);
+    let table = window_at(&bytes, rela_address);
+    let index = bytes[table..table + rela_size as usize]
+        .chunks_exact(24)
+        .position(|row| u64::from_le_bytes(row[..8].try_into().unwrap()) == slot)
+        .unwrap();
+    let info = table + 24 * index + 8;
+    let mut unresolved = bytes.clone();
+    unresolved[info..info + 8].copy_from_slice(&u64::from(elf::R_AARCH64_IRELATIVE).to_le_bytes());
+    assert!(Image::parse(&unresolved).unwrap().runtime_main.is_none());
+
+    let mut clobbered = bytes;
+    let offset = window_at(&clobbered, entry + 8 * 4);
+    // movz w0, #0 replaces the callback before the glibc call.
+    clobbered[offset..offset + 4].copy_from_slice(&0x5280_0000u32.to_le_bytes());
+    assert!(Image::parse(&clobbered).unwrap().runtime_main.is_none());
+}
+
+#[test]
+fn aarch64_startup_rejects_a_malformed_relr_bitmap() {
+    let mut bytes = without_sections(ARM64_START_RELR);
+    let (_, relr_address) = dynamic_tag(&bytes, 36);
+    let table = window_at(&bytes, relr_address);
+    bytes[table] |= 1;
+    assert!(Image::parse(&bytes).unwrap().runtime_main.is_none());
+}
+
+#[test]
+fn runtime_main_migrates_an_older_analysis_queue_on_resume() {
+    let bytes = without_sections(ARM64_START_RELA);
+    let image = Image::parse(&bytes).unwrap();
+    let main = image.runtime_main.as_ref().unwrap().address;
+    let mut legacy = Image::parse(&bytes).unwrap();
+    legacy.runtime_main = None;
+    let limited = Options {
+        max_instructions: 8,
+        ..Options::default()
+    };
+    let (old_report, old_checkpoint) =
+        analyze_incremental(&legacy, &[], limited, None, |_| Ok(())).unwrap();
+    let old_checkpoint = old_checkpoint.unwrap();
+    assert!(!old_report.functions.contains_key(&main));
+
+    let (restored, snapshot) = analyze_with_checkpoints(
+        &image,
+        &[],
+        limited,
+        AnalysisStart::Restore(&old_checkpoint),
+        |_, _| Ok(Control::Continue),
+    )
+    .unwrap();
+    assert_eq!(restored.functions, old_report.functions);
+    assert_eq!(restored.instructions, old_report.instructions);
+    assert_eq!(snapshot.as_ref(), Some(&old_checkpoint));
+
+    let (resumed, next) = analyze_incremental(
+        &image,
+        &[],
+        Options::default(),
+        Some(&old_checkpoint),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let full = analyze(&image, &[], Options::default()).unwrap();
+    assert!(next.is_none());
+    assert_eq!(resumed.functions, full.functions);
+    assert_eq!(resumed.instructions, full.instructions);
+    assert_eq!(resumed.references, full.references);
+
+    let (_, checkpoint) = analyze_incremental(&image, &[], limited, None, |_| Ok(())).unwrap();
+    let (resumed, next) =
+        analyze_incremental(&image, &[], Options::default(), checkpoint.as_ref(), |_| {
+            Ok(())
+        })
+        .unwrap();
+    assert!(checkpoint.is_some() && next.is_none());
+    assert_eq!(resumed.functions, full.functions);
+    assert_eq!(resumed.references, full.references);
 }

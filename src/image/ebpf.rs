@@ -91,6 +91,7 @@ pub(super) fn read<'a>(file: &object::File<'a>) -> Result<Image<'a>> {
         mode: Mode::Ebpf,
         base: regions.first().map_or(BASE, |region| region.address),
         entry: None,
+        runtime_main: None,
         regions,
         symbols: symbols(file, &sections),
         exports: Vec::new(),

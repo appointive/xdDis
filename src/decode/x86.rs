@@ -4,12 +4,14 @@ mod read;
 mod registers;
 #[path = "render/x86.rs"]
 mod render;
+mod startup;
 
 pub(crate) use effects::{InstructionInfo, InstructionInfoFactory, OpAccess, RflagsBits};
 pub(super) use read::decode;
 pub(crate) use read::x86_envelope_length;
 pub(crate) use registers::Register;
 pub(super) use render::format;
+pub(crate) use startup::X64FirstArgument;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SimdLane {

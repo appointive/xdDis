@@ -1,5 +1,5 @@
 use super::{bits, signed};
-use crate::decode::{Flow, Instruction};
+use crate::decode::{AddressOrigin as Origin, Flow, Instruction};
 
 const AUTIA1716: u32 = 0xd503_219f;
 
@@ -105,12 +105,6 @@ pub(crate) fn elf_plt_slot(entry: u64, bytes: &[u8]) -> Option<u64> {
         .map(|page| page.wrapping_add(u64::from(bits(add, 10, 12))))
 }
 
-#[derive(Clone, Copy)]
-enum Origin {
-    Address(u64),
-    Load(u64),
-}
-
 // Keep provenance inside a decoded block. Any instruction with unmodeled
 // effects ends the proof, and a call clears all registers before fallthrough.
 #[derive(Default)]
@@ -120,6 +114,10 @@ pub(crate) struct Arm64ImportTracker {
 }
 
 impl Arm64ImportTracker {
+    pub(crate) fn first_argument(&self) -> Option<Origin> {
+        self.registers[0]
+    }
+
     pub(crate) fn transfer_slot(&mut self, instruction: &Instruction) -> Option<u64> {
         if self.next != Some(instruction.address) {
             self.registers.fill(None);

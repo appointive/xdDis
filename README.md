@@ -145,6 +145,8 @@ For ELF images without section headers, xdDis maps code from `PT_LOAD`, recovers
 
 Function discovery uses entry points, symbols, executable exports, and supported metadata such as PE exception tables, ELF `.eh_frame`, and Mach-O `LC_FUNCTION_STARTS`. Analysis follows direct control flow. On AArch64 and RISC-V, selected PC-relative instruction sequences can also provide code or data references. On x86-64, bounds-checked tables of relative offsets or absolute pointers can be recovered as ordered switch destinations. IR and JSON preserve slot order, including repeated destinations. The C view can group cases and recover a default branch and selector offsets.
 
+On AArch64 and x86-64 ELF executables, xdDis can discover `main` by tracing the callback passed to a versioned glibc `__libc_start_main` import. It verifies executable targets from direct address calculations and GOT pointers backed by RELA or RELR records, including in files without section headers. The recovered function is available in the function list and through `--at main`. Cross-references record its runtime callback.
+
 Instruction coverage varies by extension. Analysis reports overlapping instruction boundaries and decode issues. When there is enough evidence to resume after an unknown encoding, the recovered code is shown separately with a resume marker. Register and flag inference stops at the gap. Indirect targets may remain unresolved.
 
 Without matching debug information, the C view infers common integer and pointer types from Windows x64, System V x64, and x86 stack calling conventions. Unsupported operations may appear as `__asm(...)`, and control flow that cannot be structured may retain labels and jumps.
