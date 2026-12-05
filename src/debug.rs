@@ -34,7 +34,6 @@ pub struct DebugSymbols {
     pub format: DebugFormat,
     pub path: PathBuf,
     functions: BTreeMap<u64, DebugEntry>,
-    riscv_reduced_abi: bool,
 }
 
 #[derive(Debug)]
@@ -111,7 +110,6 @@ impl DebugSymbols {
                     format: DebugFormat::Dwarf,
                     path: image_path.to_owned(),
                     functions,
-                    riscv_reduced_abi: riscv_reduced_abi(&image),
                 }));
             }
         }
@@ -150,7 +148,6 @@ impl DebugSymbols {
             format: DebugFormat::Pdb,
             path: path.to_owned(),
             functions,
-            riscv_reduced_abi: false,
         })
     }
 
@@ -184,7 +181,6 @@ impl DebugSymbols {
             format: DebugFormat::Dwarf,
             path: path.to_owned(),
             functions,
-            riscv_reduced_abi: riscv_reduced_abi(image),
         })
     }
 
@@ -206,10 +202,6 @@ impl DebugSymbols {
             .is_some_and(|entry| entry.default_calling_convention)
     }
 
-    pub(crate) fn has_standard_riscv_calling_convention(&self, address: u64) -> bool {
-        !self.riscv_reduced_abi && self.has_default_calling_convention(address)
-    }
-
     pub fn address(&self, name: &str) -> Result<Option<u64>> {
         let mut matches = self
             .functions
@@ -224,12 +216,6 @@ impl DebugSymbols {
         );
         Ok(Some(address))
     }
-}
-
-fn riscv_reduced_abi(image: &object::File<'_>) -> bool {
-    image.architecture() == Architecture::Riscv32
-        && matches!(image.flags(), object::FileFlags::Elf { e_flags, .. }
-            if e_flags & object::elf::EF_RISCV_RVE != 0)
 }
 
 fn safe_basename(bytes: &[u8]) -> Option<String> {
@@ -400,7 +386,6 @@ mod tests {
         let mut debug = DebugSymbols {
             format: DebugFormat::Pdb,
             path: "fixture.pdb".into(),
-            riscv_reduced_abi: false,
             functions: BTreeMap::from([(
                 0x100e,
                 DebugEntry {
@@ -461,7 +446,6 @@ mod tests {
         let debug = DebugSymbols {
             format: DebugFormat::Pdb,
             path: PathBuf::from("fixture.pdb"),
-            riscv_reduced_abi: false,
             functions: BTreeMap::from([(
                 0x1000,
                 DebugEntry {

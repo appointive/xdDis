@@ -1,4 +1,4 @@
-use super::{Effect, IrExit, Operand, Operator};
+use super::{Effect, IntegerAbi, IrExit, Operand, Operator};
 use crate::decompile::{IrBlock, IrOperation, RiscVStackWord};
 use std::{collections::BTreeMap, ops::Range};
 
@@ -8,7 +8,7 @@ const FP: u32 = 8;
 
 /// Recognize a complete frame in one returning block whose saved slots are
 /// inaccessible to the live body and to calls' outgoing arguments.
-pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
+pub(super) fn body(block: &IrBlock, abi: IntegerAbi) -> Option<Range<usize>> {
     let tail = block.terminator.riscv_call.as_ref();
     if block.recovered || tail.is_none() && !matches!(block.terminator.exit, IrExit::Return { .. })
     {
@@ -23,47 +23,80 @@ pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
     if ops.len() < 5 {
         return None;
     }
-    let frame = add_immediate(&ops[0], SP, SP, xlen)?.checked_neg()?;
-    if frame <= 0 || add_immediate(ops.last()?, SP, SP, xlen)? != frame {
+    let frame = add_immediate(&ops[0], SP, SP, abi.xlen)?.checked_neg()?;
+    if frame <= 0 || add_immediate(ops.last()?, SP, SP, abi.xlen)? != frame {
         return None;
     }
-    let has_fp = ops.len() >= 7 && add_immediate(&ops[3], FP, SP, xlen) == Some(frame);
-    let saved = if has_fp { &[RA, FP][..] } else { &[RA][..] };
-    let first = 1 + saved.len() + usize::from(has_fp);
-    let end = ops.len() - 1 - saved.len();
-    let saves = &ops[1..1 + saved.len()];
-    let restores = &ops[end..ops.len() - 1];
-    let word = i64::from(xlen / 8);
-    let mut slots = Vec::new();
-    for &register in saved {
-        let save = saves.iter().find(|op| matches!(op.riscv_effect,
-            Some(Effect::Store { source, base: SP, width, .. }) if source == register && width == xlen))?;
+    let word = i64::from(abi.xlen / 8);
+    let mut slots: BTreeMap<u32, Range<i64>> = BTreeMap::new();
+    for save in &ops[1..] {
+        let Some(Effect::Store {
+            source: register,
+            base: SP,
+            width,
+            ..
+        }) = save.riscv_effect
+        else {
+            break;
+        };
+        if width != abi.xlen
+            || !matches!(register, RA | 8 | 9) && (abi.ilp32e || !matches!(register, 18..=27))
+        {
+            break;
+        }
         let slot = save.stack_access?;
+        let end = slot.offset.checked_add(word)?;
         if slot.entry_register != Some(register)
             || slot.offset < -frame
-            || slot.offset.checked_add(word)? > 0
+            || end > 0
+            || slots.contains_key(&register)
+            || slots
+                .values()
+                .any(|other| slot.offset < other.end && other.start < end)
         {
             return None;
         }
-        let restored = restores.iter().any(|op| matches!(op.riscv_effect,
-            Some(Effect::Load { destination, base: SP, width, .. }) if destination == register && width == xlen)
-            && op.stack_access.is_some_and(|access| access.offset == slot.offset && access.width == slot.width));
-        if !restored {
+        slots.insert(register, slot.offset..end);
+    }
+    if !slots.contains_key(&RA) {
+        return None;
+    }
+    let first = 1 + slots.len();
+    let has_fp = slots.contains_key(&FP)
+        && ops
+            .get(first)
+            .and_then(|op| add_immediate(op, FP, SP, abi.xlen))
+            == Some(frame);
+    let first = first + usize::from(has_fp);
+    let end = ops.len().checked_sub(1 + slots.len())?;
+    if first > end {
+        return None;
+    }
+    let mut restores = slots.clone();
+    for op in &ops[end..ops.len() - 1] {
+        let Some(Effect::Load {
+            destination,
+            base: SP,
+            width,
+            ..
+        }) = op.riscv_effect
+        else {
+            return None;
+        };
+        let slot = restores.remove(&destination)?;
+        if width != abi.xlen
+            || op
+                .stack_access
+                .is_none_or(|access| access.offset != slot.start)
+        {
             return None;
         }
-        slots.push(slot.offset..slot.offset + word);
-    }
-    if let [ra, fp] = slots.as_slice()
-        && ra.start < fp.end
-        && fp.start < ra.end
-    {
-        return None;
     }
     let keeps_frame_slots = |argument: &RiscVStackWord| {
         argument.entry_offset.is_some_and(|offset| {
             offset.checked_add(word).is_some_and(|end| {
                 slots
-                    .iter()
+                    .values()
                     .all(|slot| offset >= slot.end || slot.start >= end)
             })
         })
@@ -89,7 +122,7 @@ pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
         {
             continue;
         }
-        let protected = |register| matches!(register, RA | SP) || has_fp && register == FP;
+        let protected = |register| register == SP || has_fp && register == FP;
         match op.riscv_effect? {
             Effect::Binary {
                 destination,
@@ -114,7 +147,7 @@ pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
                 let access = op.stack_access?;
                 let end = access.offset.checked_add(i64::from(access.width / 8))?;
                 if slots
-                    .iter()
+                    .values()
                     .any(|slot| access.offset < slot.end && slot.start < end)
                 {
                     return None;

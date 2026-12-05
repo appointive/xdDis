@@ -18,6 +18,8 @@ pub struct IrFunction {
     pub entry: u64,
     pub name: String,
     pub architecture: Mode,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub riscv_ilp32e: bool,
     pub blocks: Vec<IrBlock>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub riscv_inputs: Vec<RiscVInput>,
@@ -33,7 +35,8 @@ impl IrFunction {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>();
-        Some(format!("// Observed ABI inputs ({})", inputs.join(", ")))
+        let abi = if self.riscv_ilp32e { "ILP32E" } else { "ABI" };
+        Some(format!("// Observed {abi} inputs ({})", inputs.join(", ")))
     }
 }
 
@@ -280,7 +283,7 @@ pub fn lift_ir(
         let return_width = debug
             .and_then(|function| function.return_type.as_ref())
             .filter(|_| {
-                symbols.is_some_and(|symbols| symbols.has_standard_riscv_calling_convention(entry))
+                symbols.is_some_and(|symbols| symbols.has_default_calling_convention(entry))
             })
             .and_then(|ty| super::riscv_abi::scalar(ty, mode.bitness()))
             .map(|ty| ty.bits(mode.bitness()));
@@ -292,6 +295,7 @@ pub fn lift_ir(
         entry,
         name,
         architecture: mode,
+        riscv_ilp32e: mode == Mode::RiscV32 && report.riscv_ilp32e,
         blocks,
         riscv_inputs,
     })
@@ -540,10 +544,11 @@ impl fmt::Display for IrFunction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(
             f,
-            "fn {} @ {:#x} [{}]",
+            "fn {} @ {:#x} [{}{}]",
             self.name.escape_debug(),
             self.entry,
-            self.architecture.label()
+            self.architecture.label(),
+            if self.riscv_ilp32e { ", ILP32E" } else { "" }
         )?;
         if let Some(header) = self.input_header() {
             writeln!(f, "{header}")?;

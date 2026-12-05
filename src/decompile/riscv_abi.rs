@@ -5,12 +5,42 @@ use super::{
 use crate::{
     debug::DebugType,
     decode::{Instruction, riscv, riscv_gpr},
+    image::Mode,
 };
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt, ops::Range};
 
 pub(super) const A0: u32 = 10;
-pub(super) const ARG_REGISTERS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct IntegerAbi {
+    pub xlen: u32,
+    pub ilp32e: bool,
+}
+
+impl IntegerAbi {
+    pub fn new(mode: Mode, ilp32e: bool) -> Self {
+        Self {
+            xlen: mode.bitness(),
+            ilp32e: mode == Mode::RiscV32 && ilp32e,
+        }
+    }
+
+    pub fn argument_registers(self) -> u32 {
+        if self.ilp32e { 6 } else { 8 }
+    }
+
+    pub fn clobbers(self, register: u32) -> bool {
+        matches!(register, 1 | 5..=7 | 10..=17 | 28..=31)
+            || self.ilp32e && matches!(register, 18..=27)
+    }
+
+    fn argument_bit(self, register: u32) -> Option<u8> {
+        (A0..A0 + self.argument_registers())
+            .contains(&register)
+            .then(|| 1 << (register - A0))
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Location {
@@ -28,24 +58,24 @@ impl fmt::Display for Location {
 }
 
 pub(super) struct ArgumentLayout {
-    xlen: u32,
+    abi: IntegerAbi,
     register: u32,
     stack: i64,
 }
 
 impl ArgumentLayout {
-    pub fn new(xlen: u32) -> Self {
+    pub fn new(abi: IntegerAbi) -> Self {
         Self {
-            xlen,
+            abi,
             register: A0,
             stack: 0,
         }
     }
 
     pub fn scalar(&mut self, ty: ValueType) -> (Location, Option<Location>) {
-        let wide = ty.bits(self.xlen) > self.xlen;
-        if wide && self.register == A0 + ARG_REGISTERS as u32 {
-            let alignment = i64::from(self.xlen / 4);
+        let wide = ty.bits(self.abi.xlen) > self.abi.xlen;
+        if wide && !self.abi.ilp32e && self.register == A0 + self.abi.argument_registers() {
+            let alignment = i64::from(self.abi.xlen / 4);
             self.stack = (self.stack + alignment - 1) & !(alignment - 1);
         }
         let low = self.word();
@@ -54,13 +84,13 @@ impl ArgumentLayout {
     }
 
     fn word(&mut self) -> Location {
-        if self.register < A0 + ARG_REGISTERS as u32 {
+        if self.register < A0 + self.abi.argument_registers() {
             let register = self.register;
             self.register += 1;
             Location::Register(register)
         } else {
             let offset = self.stack;
-            self.stack += i64::from(self.xlen / 8);
+            self.stack += i64::from(self.abi.xlen / 8);
             Location::Stack(offset)
         }
     }
@@ -109,6 +139,7 @@ pub struct RiscVResult {
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct AbiState {
+    pub convention: IntegerAbi,
     incoming: u8,
     pub result_defined: bool,
     /// Bytes at or above the entry SP which may have changed on any path.
@@ -116,17 +147,19 @@ pub(super) struct AbiState {
 }
 
 impl AbiState {
-    pub fn unknown() -> Self {
+    pub fn unknown(convention: IntegerAbi) -> Self {
         Self {
+            convention,
             incoming: 0,
             result_defined: false,
             stack_writes: None,
         }
     }
 
-    pub fn entry() -> Self {
+    pub fn entry(convention: IntegerAbi) -> Self {
         Self {
-            incoming: u8::MAX,
+            convention,
+            incoming: u8::MAX >> (8 - convention.argument_registers()),
             result_defined: false,
             stack_writes: Some(Vec::new()),
         }
@@ -148,7 +181,7 @@ impl AbiState {
     }
 
     pub fn write_register(&mut self, register: u32, entry_value: bool, result: bool) {
-        if let Some(bit) = argument_bit(register) {
+        if let Some(bit) = self.convention.argument_bit(register) {
             self.incoming &= !bit;
             if entry_value {
                 self.incoming |= bit;
@@ -160,7 +193,7 @@ impl AbiState {
     }
 
     pub fn call(&mut self) {
-        *self = Self::unknown();
+        *self = Self::unknown(self.convention);
     }
 
     pub fn stack_unknown(&mut self) {
@@ -296,7 +329,11 @@ impl Observations {
     }
 
     fn register(&mut self, state: &AbiState, register: u32, address: u64) {
-        if argument_bit(register).is_some_and(|bit| state.incoming & bit != 0) {
+        if state
+            .convention
+            .argument_bit(register)
+            .is_some_and(|bit| state.incoming & bit != 0)
+        {
             let first = self.register_reads.entry(register).or_insert(address);
             *first = (*first).min(address);
         }
@@ -338,10 +375,4 @@ pub(super) fn preserves_destination(
             (Operator::Add, Operand::Register(register)) if left == 0 => destination == register,
             _ => false,
         }
-}
-
-fn argument_bit(register: u32) -> Option<u8> {
-    (A0..A0 + ARG_REGISTERS as u32)
-        .contains(&register)
-        .then(|| 1 << (register - A0))
 }

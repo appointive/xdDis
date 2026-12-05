@@ -152,6 +152,8 @@ RISC-V IR shows stack accesses relative to the stack pointer on entry, so differ
 
 RV32 and RV64 C pseudocode translates the integer IR into assignments, conditions, and structured branches, loops, and switches. It uses observed ABI locations for inferred inputs and matching DWARF names and types for supported scalar signatures. Calls and tail calls can use those signatures or known versioned glibc imports to display arguments and return values. The RV32 view reconstructs fixed 64-bit integer arguments from register pairs, split register and stack values, or aligned stack pairs. It combines both return registers for known 64-bit results. The C view uses incoming parameter names and constants when it can prove their values, and can represent private outgoing stack stores as local assignments. Machine effects, calls with unresolved signatures, and decode gaps have explicit markers.
 
+For ELF binaries marked ILP32E, xdDis uses `a0` through `a5` and four-byte stack alignment, including for 64-bit arguments split across a register and the stack. The ABI is detected from the ELF header and applies to IR inference even when DWARF is unavailable.
+
 For the standard RISC-V integer calling convention, the IR lists observed incoming argument registers and reads from proven unmodified incoming stack locations. It shows each outgoing argument's register or stack offset and reports proved constants and forwarded stack inputs at the call instruction. At a normal return, an `a0` value written locally or supplied by a recognized call can be shown as an integer result candidate, with its constant value when proved. This evidence is available in the desktop IR and JSON export.
 
 <details>

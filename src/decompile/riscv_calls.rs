@@ -1,6 +1,6 @@
 use super::{
     IrBlock, IrExit, ValueType, calls, identifier,
-    riscv_abi::{A0, ArgumentLayout, Location, scalar},
+    riscv_abi::{A0, ArgumentLayout, IntegerAbi, Location, scalar},
 };
 use crate::{
     analysis::Analysis,
@@ -282,7 +282,7 @@ fn resolve(
     }
     let symbols = symbols?;
     let function = symbols.function(target)?;
-    if !symbols.has_standard_riscv_calling_convention(target)
+    if !symbols.has_default_calling_convention(target)
         || !function.parameters_known
         || function.variadic
     {
@@ -302,7 +302,7 @@ fn resolve(
     };
     let mut arguments = Vec::new();
     let mut stack_arguments = Vec::new();
-    let mut layout = ArgumentLayout::new(xlen);
+    let mut layout = ArgumentLayout::new(IntegerAbi::new(mode, report.riscv_ilp32e));
     for parameter in &function.parameters {
         let debug_type = parameter.value_type.as_ref()?;
         let ty = scalar(debug_type, xlen)?;

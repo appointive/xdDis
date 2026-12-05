@@ -2,7 +2,7 @@ use super::{
     IrBlock, IrExit, IrOperation, RiscVCall, RiscVInput, RiscVIntegerEffect as Effect,
     RiscVIntegerOperand as Operand, RiscVIntegerOperator as Operator, RiscVResult,
     RiscVStackArgumentSource,
-    riscv_abi::{A0, AbiState, Observations, preserves_destination},
+    riscv_abi::{A0, AbiState, IntegerAbi, Observations, preserves_destination},
 };
 use crate::{
     analysis::{Analysis, EdgeKind},
@@ -60,12 +60,13 @@ pub(super) fn annotate(
     let Some(&entry) = indexes.get(&entry) else {
         return Vec::new();
     };
+    let abi = IntegerAbi::new(mode, report.riscv_ilp32e);
     let mut inputs = vec![None; blocks.len()];
-    inputs[entry] = Some(State::entry());
+    inputs[entry] = Some(State::entry(abi));
     let mut pending = VecDeque::from([entry]);
     let mut queued = vec![false; blocks.len()];
     queued[entry] = true;
-    let unknown = State::unknown();
+    let unknown = State::unknown(abi);
     while let Some(index) = pending.pop_front() {
         queued[index] = false;
         let block = &blocks[index];
@@ -199,23 +200,23 @@ struct State {
 }
 
 impl State {
-    fn unknown() -> Self {
+    fn unknown(abi: IntegerAbi) -> Self {
         let mut registers = [Value::Unknown; 32];
         registers[0] = Value::Constant(0);
         Self {
             registers,
             spills: BTreeMap::new(),
-            abi: AbiState::unknown(),
+            abi: AbiState::unknown(abi),
         }
     }
 
-    fn entry() -> Self {
-        let mut state = Self::unknown();
+    fn entry(abi: IntegerAbi) -> Self {
+        let mut state = Self::unknown(abi);
         for (index, register) in state.registers.iter_mut().enumerate().skip(1) {
             *register = Value::Entry(index as u32);
         }
         state.registers[SP] = Value::Stack(0);
-        state.abi = AbiState::entry();
+        state.abi = AbiState::entry(abi);
         state
     }
 
@@ -304,12 +305,11 @@ impl State {
                 return Some(stack_access(offset, width, entry));
             }
             None if matches!(instruction.flow, Flow::Call { .. }) => {
-                // RISC-V psABI preserves SP and s0-s11. A callee can access a
-                // spill through an escaped pointer or its incoming stack args.
-                for register in [
-                    1, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17, 28, 29, 30, 31,
-                ] {
-                    self.registers[register] = Value::Unknown;
+                // A callee can access a spill through an escaped pointer or its incoming stack args.
+                for (register, value) in self.registers.iter_mut().enumerate() {
+                    if matches!(register, 3 | 4) || self.abi.convention.clobbers(register as u32) {
+                        *value = Value::Unknown;
+                    }
                 }
                 self.spills.clear();
                 self.abi.call();
@@ -404,7 +404,7 @@ impl State {
                 _ => {}
             }
         }
-        *self = Self::unknown();
+        *self = Self::unknown(self.abi.convention);
     }
 
     fn get(&self, register: u32) -> Value {

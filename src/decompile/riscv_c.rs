@@ -3,7 +3,7 @@ use super::{
     RiscVInput, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
     RiscVIntegerOperator as Operator, RiscVStackArgumentSource, RiscVStackWord, ValueType,
     Variable, Writer, identifier, is_c_identifier, lift_ir, replace_word_once,
-    riscv_abi::{A0, ARG_REGISTERS, ArgumentLayout, Location, scalar},
+    riscv_abi::{A0, ArgumentLayout, IntegerAbi, Location, scalar},
     structure, switches, word_offsets,
 };
 use crate::{
@@ -28,9 +28,8 @@ pub(super) fn decompile(
 ) -> Option<DecompiledFunction> {
     let ir = lift_ir(report, mode, entry, Abi::Unknown, symbols)?;
     let debug = symbols.and_then(|symbols| symbols.function(entry));
-    let standard = debug.filter(|_| {
-        symbols.is_some_and(|symbols| symbols.has_standard_riscv_calling_convention(entry))
-    });
+    let standard = debug
+        .filter(|_| symbols.is_some_and(|symbols| symbols.has_default_calling_convention(entry)));
     let return_type = standard
         .and_then(|function| function.return_type.as_ref())
         .filter(|ty| ty.is_void || scalar(ty, mode.bitness()).is_some());
@@ -242,6 +241,7 @@ struct SwitchInput {
 struct Printer<'a> {
     report: &'a Analysis,
     mode: Mode,
+    abi: IntegerAbi,
     result: ResultKind,
     signature: Option<&'a DebugFunction>,
     return_type: Option<&'a DebugType>,
@@ -272,6 +272,7 @@ impl<'a> Printer<'a> {
         let mut printer = Self {
             report,
             mode,
+            abi: IntegerAbi::new(mode, ir.riscv_ilp32e),
             result,
             signature,
             return_type,
@@ -315,7 +316,7 @@ impl<'a> Printer<'a> {
                 .map(|call| call.name.as_str())
                 .collect();
             let mut used = BTreeSet::new();
-            let mut layout = ArgumentLayout::new(mode.bitness());
+            let mut layout = ArgumentLayout::new(printer.abi);
             for (index, parameter) in debug.parameters.iter().enumerate() {
                 // Reserve machine register and generated names for the pseudocode body.
                 let source = &parameter.name;
@@ -607,7 +608,7 @@ impl<'a> Printer<'a> {
             .filter(|instruction| {
                 terminal.riscv_call.is_some() || riscv::is_abi_return(instruction)
             })
-            .and_then(|_| frame::body(block, self.mode.bitness()))
+            .and_then(|_| frame::body(block, self.abi))
         {
             let first = operations
                 .get(live.start)
@@ -833,7 +834,7 @@ impl<'a> Printer<'a> {
                 .register_names
                 .iter()
                 .filter(|(register, _)| {
-                    (!is_call || matches!(**register, 1 | 5..=7 | 10..=17 | 28..=31))
+                    (!is_call || self.abi.clobbers(**register))
                         && !(A0..A0 + result_words).contains(register)
                 })
                 .filter(|(register, _)| after.is_none_or(|live| live.contains(register)))
@@ -1164,7 +1165,7 @@ impl<'a> Printer<'a> {
 
     fn capture_argument(&mut self, transfer: u64, argument: &RiscVStackWord) -> String {
         let word = i64::from(self.mode.bitness() / 8);
-        let index = ARG_REGISTERS as i64 + argument.offset / word + 1;
+        let index = i64::from(self.abi.argument_registers()) + argument.offset / word + 1;
         let base = format!("stack_arg_{index}");
         let name = if self
             .outgoing_arguments

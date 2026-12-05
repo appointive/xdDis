@@ -1,11 +1,11 @@
 use std::path::Path;
 use xddis::{
-    analysis::{Options, analyze},
+    analysis::{AnalysisStart, Control, Options, analyze, analyze_with_checkpoints},
     debug::DebugSymbols,
     decompile::{
         Abi, RiscVHighWord, RiscVInput, RiscVStackArgumentSource, decompile_with_debug, lift_ir,
     },
-    image::Image,
+    image::{Image, Mode},
 };
 
 // For both widths, cross-compile the source with Clang -O2 -ffreestanding -fPIC.
@@ -330,28 +330,210 @@ fn recovers_outgoing_stack_slots_and_forwarded_inputs() {
 }
 
 #[test]
-fn reduced_register_elf_does_not_use_the_eight_register_signature() {
-    let (path, bytes) = FIXTURES[0];
-    let mut bytes = bytes.to_vec();
-    // e_flags in the ELF32 header. Mark this test copy as using the reduced ABI.
-    bytes[36] |= object::elf::EF_RISCV_RVE as u8;
-    let image = Image::parse(&bytes).unwrap();
+fn rv32e_recovers_scalar_calls_and_keeps_its_abi_after_resume() {
+    // Clang -O2 -ffreestanding for rv32ec/ilp32e with -g on the C sources.
+    // Link with LLD -m elf32lriscv --no-relax -e call_embedded.
+    let bytes = include_bytes!("fixtures/riscv-calls/calls-rv32e.elf");
+    let image = Image::parse(bytes).unwrap();
     let mode = image.mode;
-    let debug = DebugSymbols::load_for_mode(Path::new(path), &bytes, None, mode)
+    assert_eq!(mode, Mode::RiscV32);
+    assert!(image.riscv_ilp32e);
+    let debug = DebugSymbols::load_for_mode(Path::new("calls-rv32e.elf"), bytes, None, mode)
         .unwrap()
         .unwrap();
     let report = analyze(&image, &[], Options::default()).unwrap();
-    let entry = debug.address("call_stack").unwrap().unwrap();
-    let ir = lift_ir(&report, mode, entry, Abi::Unknown, Some(&debug)).unwrap();
-    let ops = ir.blocks.iter().flat_map(|block| &block.operations);
-    assert!(
-        ops.clone()
-            .any(|operation| operation.text == "call consume_stack")
+    assert!(report.riscv_ilp32e);
+    let entry = |name| {
+        image
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.name == name)
+            .unwrap()
+            .address
+    };
+    let lift = |name, symbols| lift_ir(&report, mode, entry(name), Abi::Unknown, symbols).unwrap();
+    let c = |name| {
+        decompile_with_debug(&report, mode, entry(name), Abi::Unknown, Some(&debug)).unwrap()
+    };
+    let ir = lift("call_embedded", Some(&debug));
+    assert!(ir.riscv_ilp32e);
+    assert_eq!(serde_json::to_value(&ir).unwrap()["riscv_ilp32e"], true);
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| op.riscv_call.as_ref())
+        .unwrap();
+    assert_eq!(call.name, "sum_embedded");
+    assert_eq!(
+        call.arguments
+            .iter()
+            .map(|arg| arg.register)
+            .collect::<Vec<_>>(),
+        [10, 11, 12, 13, 14, 15]
     );
-    assert!(
-        !ops.into_iter()
-            .any(|operation| operation.riscv_call.is_some())
+    assert_eq!(
+        call.stack_arguments
+            .iter()
+            .map(|arg| arg.low.offset)
+            .collect::<Vec<_>>(),
+        [0, 4]
     );
+    let text = c("call_embedded").to_string();
+    assert!(
+        text.contains("sum_embedded(")
+            && text.contains("stack_arg_7")
+            && text.contains("stack_arg_8"),
+        "{text}"
+    );
+    assert!(!text.contains("__stack_address"), "{text}");
+
+    let bare = lift("sum_embedded", None);
+    assert!(bare.input_header().unwrap().contains("ILP32E"));
+    assert!(bare.riscv_inputs.iter().any(|entry| matches!(
+        entry,
+        RiscVInput::Stack {
+            offset: 0,
+            width: 32,
+            ..
+        }
+    )));
+    assert!(bare.riscv_inputs.iter().any(|entry| matches!(
+        entry,
+        RiscVInput::Stack {
+            offset: 4,
+            width: 32,
+            ..
+        }
+    )));
+    assert!(!bare.riscv_inputs.iter().any(|entry| matches!(
+        entry,
+        RiscVInput::Register {
+            register: 16..=17,
+            ..
+        }
+    )));
+
+    let ir = lift("call_embedded_pair", Some(&debug));
+    let call = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| op.riscv_call.as_ref())
+        .unwrap();
+    let split = call.arguments.last().unwrap();
+    assert_eq!(split.register, 15);
+    assert!(matches!(&split.high, Some(RiscVHighWord::Stack(word)) if word.offset == 0));
+    let [stacked, tag] = call.stack_arguments.as_slice() else {
+        panic!("{call:?}")
+    };
+    let high = stacked.high.as_ref().unwrap();
+    assert_eq!(
+        (stacked.low.offset, high.offset, tag.low.offset),
+        (4, 8, 12)
+    );
+    assert_eq!(
+        stacked.low.source,
+        Some(RiscVStackArgumentSource::Constant { value: 0x9abc_def0 })
+    );
+    assert_eq!(
+        high.source,
+        Some(RiscVStackArgumentSource::Constant { value: 0x8765_4321 })
+    );
+    let text = c("call_embedded_pair").to_string();
+    assert!(
+        text.contains("0x876543219abcdef0ULL") && !text.contains("__stack_address"),
+        "{text}"
+    );
+    let signature = c("merge_embedded");
+    assert_eq!(signature.parameters[5].location, "a5/stack[0x0]");
+    assert_eq!(signature.parameters[6].location, "stack[0x4]/stack[0x8]");
+    assert_eq!(signature.parameters[7].location, "stack[0xc]");
+    let text = c("forward_embedded_pair").to_string();
+    assert!(
+        text.contains(", (unsigned long long)stacked,") && !text.contains("__stack_address"),
+        "{text}"
+    );
+
+    let tail = lift("jump_embedded_pair", Some(&debug));
+    assert!(tail.to_string().contains("a5/sp[0x0]: unsigned long long"));
+    let text = c("jump_embedded_pair").to_string();
+    assert!(
+        text.starts_with("uint64_t jump_embedded_pair(") && text.contains("return merge_embedded("),
+        "{text}"
+    );
+
+    let (_, checkpoint) = analyze_with_checkpoints(
+        &image,
+        &[],
+        Options {
+            max_instructions: 4,
+            ..Options::default()
+        },
+        AnalysisStart::Fresh,
+        |_, _| Ok(Control::Continue),
+    )
+    .unwrap();
+    let checkpoint = checkpoint.unwrap();
+    let (resumed, _) = analyze_with_checkpoints(
+        &image,
+        &[],
+        Options::default(),
+        AnalysisStart::Resume(&checkpoint),
+        |_, _| Ok(Control::Continue),
+    )
+    .unwrap();
+    let resumed_ir = lift_ir(&resumed, mode, tail.entry, Abi::Unknown, Some(&debug)).unwrap();
+    assert_eq!(resumed_ir.to_string(), tail.to_string());
+}
+
+#[test]
+fn ilp32e_treats_extended_registers_as_temporaries() {
+    for (saved, reduced_constant) in [(9, Some(42)), (18, None)] {
+        let code: Vec<_> = [
+            0x00080513u32,              // mv a0, a6
+            0x02a00013 | (saved << 7),  // li s1 or s2, 42
+            0x00c000ef,                 // jal ra, 0x1014
+            0x00000513 | (saved << 15), // mv a0, s1 or s2
+            0x00008067,                 // ret
+            0x00008067,                 // callee: ret
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        let image = Image::raw(&code, Mode::RiscV32, 0x1000).unwrap();
+        let mut report = analyze(&image, &[], Options::default()).unwrap();
+        let full = lift_ir(&report, image.mode, 0x1000, Abi::Unknown, None).unwrap();
+        assert!(
+            full.riscv_inputs
+                .iter()
+                .any(|input| matches!(input, RiscVInput::Register { register: 16, .. }))
+        );
+        assert_eq!(
+            full.blocks
+                .iter()
+                .find_map(|block| block.terminator.riscv_result)
+                .unwrap()
+                .constant,
+            Some(42)
+        );
+        report.riscv_ilp32e = true;
+        let reduced = lift_ir(&report, image.mode, 0x1000, Abi::Unknown, None).unwrap();
+        assert!(reduced.riscv_inputs.is_empty());
+        assert_eq!(
+            reduced
+                .blocks
+                .iter()
+                .find_map(|block| block.terminator.riscv_result)
+                .unwrap()
+                .constant,
+            reduced_constant
+        );
+        let text = decompile_with_debug(&report, image.mode, 0x1000, Abi::Unknown, None)
+            .unwrap()
+            .to_string();
+        assert_eq!(text.contains("18, &s2"), saved == 18, "{text}");
+    }
 }
 
 #[test]

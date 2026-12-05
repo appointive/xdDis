@@ -89,6 +89,7 @@ pub(super) fn read<'a>(file: &object::File<'a>) -> Result<Image<'a>> {
     let mut image = Image {
         format: Format::Elf,
         mode: Mode::Ebpf,
+        riscv_ilp32e: false,
         base: regions.first().map_or(BASE, |region| region.address),
         entry: None,
         runtime_main: None,

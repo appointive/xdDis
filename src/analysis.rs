@@ -342,6 +342,8 @@ impl DecodeIssue {
 
 #[derive(Debug, Default, Serialize)]
 pub struct Analysis {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub riscv_ilp32e: bool,
     pub functions: BTreeMap<u64, Function>,
     pub instructions: BTreeMap<u64, Instruction>,
     pub blocks: BTreeMap<u64, Block>,
@@ -623,6 +625,7 @@ fn run_analysis(
     let mut analyzer = Analyzer {
         image,
         report: Analysis {
+            riscv_ilp32e: image.riscv_ilp32e,
             import_slots: image.import_slots.clone(),
             ..Analysis::default()
         },

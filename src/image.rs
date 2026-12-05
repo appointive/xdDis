@@ -88,6 +88,9 @@ pub struct RuntimeMain {
 pub struct Image<'a> {
     pub format: Format,
     pub mode: Mode,
+    /// The ELF image uses the reduced RISC-V integer calling convention.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub riscv_ilp32e: bool,
     pub base: u64,
     pub entry: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -174,6 +177,9 @@ impl<'a> Image<'a> {
         let mut image = Self {
             format,
             mode,
+            riscv_ilp32e: mode == Mode::RiscV32
+                && matches!(file.flags(), object::FileFlags::Elf { e_flags, .. }
+                    if e_flags & elf::EF_RISCV_RVE != 0),
             base,
             entry: None,
             runtime_main: None,
@@ -252,6 +258,7 @@ impl<'a> Image<'a> {
         let mut image = Self {
             format: Format::Raw,
             mode,
+            riscv_ilp32e: false,
             base,
             entry: Some(base),
             runtime_main: None,
