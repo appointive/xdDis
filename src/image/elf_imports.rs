@@ -28,33 +28,22 @@ pub(super) fn read(
         };
         imports.insert(
             index.0,
-            Import {
-                name: lossy_name(name),
-                library: version
-                    .and_then(|version| version.file())
-                    .map_or_else(String::new, lossy_name),
-                version: version.map(|version| lossy_name(version.name())),
-                function: match symbol.st_type() {
-                    elf::STT_FUNC | elf::STT_GNU_IFUNC => Some(true),
-                    elf::STT_OBJECT | elf::STT_TLS => Some(false),
-                    _ => None,
-                },
-            },
+            import(
+                name,
+                version.and_then(|version| version.file()),
+                version.map(|version| version.name()),
+                symbol.st_type(),
+            ),
         );
     }
 
-    let mut slots = BTreeMap::new();
-    let mut ambiguous = BTreeSet::new();
+    let mut slots = Slots::default();
     if let Some(relocations) = file.dynamic_relocations() {
         for (address, relocation) in relocations {
             let RelocationFlags::Elf { r_type } = relocation.flags() else {
                 continue;
             };
-            if !matches!(r_type, elf::R_X86_64_JUMP_SLOT | elf::R_X86_64_GLOB_DAT)
-                || relocation.addend() != 0
-                || image.file_data_at(address, 8).is_none()
-                || ambiguous.contains(&address)
-            {
+            if relocation.addend() != 0 {
                 continue;
             }
             let RelocationTarget::Symbol(SymbolIndex(index)) = relocation.target() else {
@@ -65,31 +54,72 @@ pub(super) fn read(
             else {
                 continue;
             };
-            if !matches!(
-                symbol.st_type(),
-                elf::STT_NOTYPE | elf::STT_OBJECT | elf::STT_FUNC | elf::STT_GNU_IFUNC
-            ) {
-                continue;
-            }
-            let mut import = import.clone();
-            // JUMP_SLOT identifies a function even if the assembler omitted STT_FUNC.
-            if r_type == elf::R_X86_64_JUMP_SLOT {
-                if import.function == Some(false) {
-                    continue;
-                }
-                import.function = Some(true);
-            }
-            match slots.entry(address) {
-                Entry::Vacant(slot) => {
-                    slot.insert(import);
-                }
-                Entry::Occupied(slot) if slot.get() != &import => {
-                    slot.remove();
-                    ambiguous.insert(address);
-                }
-                Entry::Occupied(_) => {}
-            }
+            slots.insert(image, address, r_type, symbol.st_type(), import);
         }
     }
-    Ok((imports.into_values().collect(), slots))
+    Ok((imports.into_values().collect(), slots.entries))
+}
+
+pub(super) fn import(
+    name: &[u8],
+    library: Option<&[u8]>,
+    version: Option<&[u8]>,
+    symbol_type: u8,
+) -> Import {
+    Import {
+        name: lossy_name(name),
+        library: library.map_or_else(String::new, lossy_name),
+        version: version.map(lossy_name),
+        function: match symbol_type {
+            elf::STT_FUNC | elf::STT_GNU_IFUNC => Some(true),
+            elf::STT_OBJECT | elf::STT_TLS => Some(false),
+            _ => None,
+        },
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Slots {
+    pub entries: BTreeMap<u64, Import>,
+    ambiguous: BTreeSet<u64>,
+}
+
+impl Slots {
+    pub fn insert(
+        &mut self,
+        image: &Image<'_>,
+        address: u64,
+        kind: u32,
+        symbol_type: u8,
+        import: &Import,
+    ) {
+        if !matches!(kind, elf::R_X86_64_JUMP_SLOT | elf::R_X86_64_GLOB_DAT)
+            || !matches!(
+                symbol_type,
+                elf::STT_NOTYPE | elf::STT_OBJECT | elf::STT_FUNC | elf::STT_GNU_IFUNC
+            )
+            || self.ambiguous.contains(&address)
+            || image.file_data_at(address, 8).is_none()
+        {
+            return;
+        }
+        let mut import = import.clone();
+        // JUMP_SLOT identifies a function even if the assembler omitted STT_FUNC.
+        if kind == elf::R_X86_64_JUMP_SLOT {
+            if import.function == Some(false) {
+                return;
+            }
+            import.function = Some(true);
+        }
+        match self.entries.entry(address) {
+            Entry::Vacant(slot) => {
+                slot.insert(import);
+            }
+            Entry::Occupied(slot) if slot.get() != &import => {
+                slot.remove();
+                self.ambiguous.insert(address);
+            }
+            Entry::Occupied(_) => {}
+        }
+    }
 }

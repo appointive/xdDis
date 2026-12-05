@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use crate::architecture::Mode;
 
 mod ebpf;
+mod elf_dynamic;
 mod elf_imports;
 mod metadata;
 mod pe_imports;
@@ -257,6 +258,22 @@ impl<'a> Image<'a> {
     }
 
     fn load_metadata(&mut self, file: &object::File<'a>) {
+        let sectionless = match file {
+            object::File::Elf32(file) if file.elf_section_table().is_empty() => {
+                Some(elf_dynamic::read(self, file))
+            }
+            object::File::Elf64(file) if file.elf_section_table().is_empty() => {
+                Some(elf_dynamic::read(self, file))
+            }
+            _ => None,
+        };
+        if let Some(result) = sectionless {
+            if let Err(error) = result {
+                self.warnings
+                    .push(format!("could not read ELF dynamic symbols: {error}"));
+            }
+            return;
+        }
         for symbol in file.symbols().chain(file.dynamic_symbols()) {
             if !symbol.is_definition()
                 || !matches!(symbol.kind(), SymbolKind::Text | SymbolKind::Data)
@@ -460,6 +477,23 @@ impl<'a> Image<'a> {
             return None;
         }
         region.code(address)?.get(..size)
+    }
+
+    fn file_data_from(&self, address: u64) -> Option<&'a [u8]> {
+        let next_region = self
+            .regions
+            .partition_point(|region| region.address <= address);
+        let (previous, next) = self.regions.split_at(next_region);
+        let mut matches = previous.iter().filter_map(|region| region.code(address));
+        let data = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let end = next
+            .iter()
+            .find(|region| region.file_size != 0)
+            .map_or(u64::MAX, |region| region.address);
+        Some(&data[..(end - address).min(data.len() as u64) as usize])
     }
 
     pub fn regions(&self) -> &[Region<'a>] {

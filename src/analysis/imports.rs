@@ -34,7 +34,11 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
             Flow::Jump {
                 target: Some(target),
             } if report.functions.contains_key(&target)
-                || plt.iter().any(|region| region.contains(&target)) =>
+                || plt.iter().any(|region| region.contains(&target))
+                || (matches!(image.format, Format::Elf)
+                    && image
+                        .code_at(target)
+                        .is_some_and(|bytes| is_plt_entry(target, bytes))) =>
             {
                 candidates.insert(target);
             }
@@ -101,4 +105,56 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
             })
         }));
     report.import_thunks = thunks;
+}
+
+// A tail jump may be the only reference to a PLT entry. Without a section
+// name or a discovered function, require an x86-64 linker stub layout before
+// treating its target as a function rather than an internal block.
+fn is_plt_entry(address: u64, bytes: &[u8]) -> bool {
+    let classic = matches!(
+        bytes.get(..16),
+        Some([0xff, 0x25, _, _, _, _, 0x68, _, _, _, _, 0xe9, ..])
+    );
+    let cet = matches!(
+        bytes.get(..16),
+        Some(
+            [
+                0xf3,
+                0x0f,
+                0x1e,
+                0xfa,
+                0xff,
+                0x25,
+                _,
+                _,
+                _,
+                _,
+                0x66,
+                0x0f,
+                0x1f,
+                0x44,
+                0x00,
+                0x00
+            ] | [
+                0xf3,
+                0x0f,
+                0x1e,
+                0xfa,
+                0xf2,
+                0xff,
+                0x25,
+                _,
+                _,
+                _,
+                _,
+                0x0f,
+                0x1f,
+                0x44,
+                0x00,
+                0x00
+            ]
+        )
+    );
+    let compact = matches!(bytes.get(..8), Some([0xff, 0x25, _, _, _, _, 0x66, 0x90]));
+    ((classic || cet) && address % 16 == 0) || (compact && address % 8 == 0)
 }

@@ -1,7 +1,10 @@
 use super::{Format, Image};
 use anyhow::{Context, Result, anyhow, bail};
-use gimli::{BaseAddresses, CieOrFde, EhFrame, LittleEndian, UnwindSection};
-use object::{Bytes, Endianness, Object, ObjectSection, macho};
+use gimli::{BaseAddresses, CieOrFde, EhFrame, EhFrameHdr, LittleEndian, UnwindSection};
+use object::{
+    Bytes, Endianness, Object, ObjectSection, elf, macho,
+    read::elf::{ElfFile, FileHeader, ProgramHeader},
+};
 
 impl<'a> Image<'a> {
     pub(super) fn read_platform_starts(&mut self, file: &object::File<'a>) {
@@ -10,7 +13,7 @@ impl<'a> Image<'a> {
                 let result = self.read_elf_unwind(file);
                 self.unwind_starts.sort_unstable();
                 self.unwind_starts.dedup();
-                (".eh_frame", result)
+                ("ELF unwind metadata", result)
             }
             Format::MachO => ("LC_FUNCTION_STARTS", self.read_macho_starts(file)),
             _ => return,
@@ -23,7 +26,11 @@ impl<'a> Image<'a> {
 
     fn read_elf_unwind(&mut self, file: &object::File<'a>) -> Result<()> {
         let Some(section) = file.section_by_name(".eh_frame") else {
-            return Ok(());
+            return match file {
+                object::File::Elf32(file) => self.read_elf_unwind_header(file),
+                object::File::Elf64(file) => self.read_elf_unwind_header(file),
+                _ => Ok(()),
+            };
         };
         let bytes = section.data()?;
         let mut frame = EhFrame::new(bytes, LittleEndian);
@@ -53,6 +60,61 @@ impl<'a> Image<'a> {
         if ignored > 0 {
             self.warnings
                 .push(format!("could not decode {ignored} .eh_frame entries"));
+        }
+        Ok(())
+    }
+
+    fn read_elf_unwind_header<Elf: FileHeader<Endian = Endianness>>(
+        &mut self,
+        file: &ElfFile<'a, Elf>,
+    ) -> Result<()> {
+        let endian = file.endian();
+        let Some(segment) = file
+            .elf_program_headers()
+            .iter()
+            .find(|segment| segment.p_type(endian) == elf::PT_GNU_EH_FRAME)
+        else {
+            return Ok(());
+        };
+        let bytes = segment
+            .data(endian, file.data())
+            .map_err(|_| anyhow!("invalid PT_GNU_EH_FRAME file range"))?;
+        let address_size = size_of::<Elf::Word>() as u8;
+        let bases = BaseAddresses::default().set_eh_frame_hdr(segment.p_vaddr(endian).into());
+        let header = EhFrameHdr::new(bytes, LittleEndian).parse(&bases, address_size)?;
+        let Some(table) = header.table() else {
+            return Ok(());
+        };
+        let address = header.eh_frame_ptr().direct()?;
+        let bytes = self
+            .file_data_from(address)
+            .context("unmapped ELF unwind frame address")?;
+        let bases = bases.set_eh_frame(address);
+        let mut frame = EhFrame::new(bytes, LittleEndian);
+        frame.set_address_size(address_size);
+        let mut entries = table.iter(&bases);
+        let mut ignored = 0;
+        while let Some((start, pointer)) = entries.next()? {
+            let Ok(start) = start.direct() else {
+                ignored += 1;
+                continue;
+            };
+            if self.code_at(start).is_none() {
+                continue;
+            }
+            let fde = table
+                .pointer_to_offset(pointer)
+                .and_then(|offset| frame.fde_from_offset(&bases, offset, EhFrame::cie_from_offset));
+            if fde.is_ok_and(|fde| fde.initial_address() == start && fde.len() != 0) {
+                self.unwind_starts.push(start);
+            } else {
+                ignored += 1;
+            }
+        }
+        if ignored != 0 {
+            self.warnings.push(format!(
+                "could not validate {ignored} ELF unwind index entries"
+            ));
         }
         Ok(())
     }
