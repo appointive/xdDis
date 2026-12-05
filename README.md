@@ -24,13 +24,13 @@ The build shows the animated cat in an interactive terminal and keeps Cargo's co
 
 | Platform | Open the desktop app | Check the CLI |
 | --- | --- | --- |
-| Windows (PowerShell) | `./target/release/xddis-gui.exe` | `./target/release/xddis.exe --help` |
+| Windows (Command Prompt) | `target\release\xddis-gui.exe` | `target\release\xddis.exe --help` |
 | Linux or macOS | `./target/release/xddis-gui` | `./target/release/xddis --help` |
 
 Pass custom Cargo options after `--` to replace the default build options. For example, `cargo build-xddis -- --release --locked --bin xddis` builds only the CLI. You can also pass a binary path as the first argument when launching the desktop app.
 
-```powershell
-./target/release/xddis-gui.exe ./program.exe
+```bat
+target\release\xddis-gui.exe program.exe
 ```
 
 ## Desktop workflow
@@ -122,7 +122,7 @@ xddis disasm program.exe --syntax att --count 16
 xddis cfg code.bin --raw riscv64 --base 0x80000000
 ```
 
-Use a Unix shell or PowerShell 7.4 or later for the redirection examples. Run `xddis <command> --help` for the options available to each command. Use `--entry` to add analysis starting points and `--max-instructions` to adjust the default 250,000-instruction budget.
+Run `xddis <command> --help` for the options available to each command. Use `--entry` to add analysis starting points and `--max-instructions` to adjust the default 250,000-instruction budget.
 
 ## Architecture support
 

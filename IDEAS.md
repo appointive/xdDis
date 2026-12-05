@@ -54,9 +54,9 @@ Current archives are 12–15% smaller than the previous incremental archives and
 
 To reproduce a run, point the benchmark at a built executable and its matching PDB. Use the same command with the debug artifacts for the second build. [Benchmark source](src/gui/session/journal/benchmark.rs)
 
-```powershell
-$env:XDDIS_BENCH_EXE = (Resolve-Path 'target/release/xddis-gui.exe').Path
-$env:XDDIS_BENCH_PDB = (Resolve-Path 'target/release/xddis_gui.pdb').Path
+```bat
+set "XDDIS_BENCH_EXE=%CD%\target\release\xddis-gui.exe"
+set "XDDIS_BENCH_PDB=%CD%\target\release\xddis_gui.pdb"
 cargo test --locked --release --features gui --bin xddis-gui checkpoint_formats_on_large_binaries -- --ignored --nocapture --test-threads=1
 ```
 

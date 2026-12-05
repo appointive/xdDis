@@ -10,7 +10,7 @@ The catalog stores local copies under `%LOCALAPPDATA%\xdDis\plugins` on Windows,
 
 Use the CLI to run a module directly from disk. This also works with the bundled example source.
 
-```powershell
+```sh
 xddis plugin program.exe --module examples/plugins/indirect-transfers.wat --at entry --format json
 ```
 
