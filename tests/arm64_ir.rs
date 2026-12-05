@@ -269,6 +269,95 @@ fn aarch64_counted_loops_recover_indices_and_preserve_entry_conditions() {
 }
 
 #[test]
+fn aarch64_pointer_end_loops_preserve_guards_and_first_iteration() {
+    let rendered = arm64_c(&[
+        0xaa00_03e9, // mov x9, x0
+        0x8b02_080a, // add x10, x0, x2, lsl #2
+        0xeb0a_013f, // cmp x9, x10
+        0x5400_00e0, // b.eq ret
+        0xb840_452c, // ldr w12, [x9], #4
+        0x3400_004c, // cbz w12, str
+        0x1100_098c, // add w12, w12, #2
+        0xb800_442c, // str w12, [x1], #4
+        0xeb0a_013f, // cmp x9, x10
+        0x54ff_ff61, // b.ne ldr
+        0xd65f_03c0, // ret
+    ]);
+    let code = rendered.to_string();
+    assert!(
+        code.contains("x9 = arg_0;") && code.contains("if (x9 != x10)"),
+        "{code}"
+    );
+    assert!(
+        code.contains("end = x10 - (arg_0); i != end; i += 4"),
+        "{code}"
+    );
+    assert!(
+        code.contains("__read32(arg_0 + i)") && code.contains("if (w12 != 0)"),
+        "{code}"
+    );
+    assert!(
+        code.contains("__write32(arg_1 + i, w12)") && !code.contains("goto "),
+        "{code}"
+    );
+    assert_eq!(rendered.source_aliases[&(BASE + 32)], BASE + 16);
+
+    let code = arm64_c(&[
+        0xaa00_03e9, // mov x9, x0
+        0x2a1f_03e8, // mov w8, wzr
+        0xb840_452c, // ldr w12, [x9], #4
+        0x0b0c_0108, // add w8, w8, w12
+        0xeb01_013f, // cmp x9, x1
+        0x54ff_ffa1, // b.ne ldr
+        0x2a08_03e0, // mov w0, w8
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(code.contains("end = arg_1 - (x9) - 4; ; i += 4"), "{code}");
+    assert!(
+        code.find("__read32").unwrap() < code.find("if (i == end) break;").unwrap(),
+        "{code}"
+    );
+}
+
+#[test]
+fn aarch64_pointer_end_loops_preserve_observable_cursor_values() {
+    let code = arm64_c(&[
+        0xaa00_03e9, // mov x9, x0
+        0xb840_452c, // ldr w12, [x9], #4
+        0xeb01_013f, // cmp x9, x1
+        0xb800_444c, // str w12, [x2], #4
+        0x54ff_ffa1, // b.ne ldr
+        0xaa09_03e0, // mov x0, x9
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(
+        code.contains("do {") && code.contains("x9 = x9 + 4;") && code.contains("return x9;"),
+        "{code}"
+    );
+
+    let code = arm64_c(&[
+        0xaa00_03e9, // mov x9, x0
+        0xb940_012c, // ldr w12, [x9]
+        0xeb01_013f, // cmp x9, x1
+        0x9100_1129, // add x9, x9, #4
+        0xb800_444c, // str w12, [x2], #4
+        0x54ff_ff81, // b.ne ldr
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(
+        code.contains("do {") && code.contains("while (__nzcv_ne(nzcv))"),
+        "{code}"
+    );
+    assert!(
+        code.find("__sub_flags64(x9, arg_1)").unwrap() < code.find("x9 = x9 + 4;").unwrap(),
+        "{code}"
+    );
+}
+
+#[test]
 fn aarch64_counted_loops_keep_flags_observed_after_the_loop() {
     let code = arm64_c(&[
         0xb400_00a2, // cbz x2, ret

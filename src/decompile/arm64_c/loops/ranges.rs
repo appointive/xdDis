@@ -179,15 +179,31 @@ impl AbsoluteRange {
         let earlier = preheader
             .operations
             .partition_point(|op| op.address < self.initializer);
-        let mut budget = 64;
-        rewind(
-            self.registers.map(Value::register),
-            &preheader.operations[..earlier],
-        )
-        .is_some_and(|values| {
-            guarded_on_entry(preheader.address, values, entry, incoming, &mut budget)
-        })
+        nonempty_pair(preheader, self.registers, earlier, entry, incoming)
     }
+}
+
+pub(super) fn nonempty_pair(
+    preheader: &IrBlock,
+    registers: [Register; 2],
+    earlier: usize,
+    entry: u64,
+    incoming: &BTreeMap<u64, Vec<&IrBlock>>,
+) -> bool {
+    let mut budget = 64;
+    rewind(
+        registers.map(Value::register),
+        &preheader.operations[..earlier],
+    )
+    .is_some_and(|values| guarded_on_entry(preheader.address, values, entry, incoming, &mut budget))
+}
+
+pub(super) fn nonempty_on_edge(
+    preheader: &IrBlock,
+    successor: u64,
+    registers: [Register; 2],
+) -> bool {
+    edge_compares_unequal(preheader, successor, registers.map(Value::register))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

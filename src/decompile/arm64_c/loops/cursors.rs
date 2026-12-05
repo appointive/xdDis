@@ -1,7 +1,10 @@
 use super::{
-    Arm64Effect, Arm64Operand, Block, Exit, IrBlock, IrOperation, Printer, Register, assignment,
-    bare_register, displacement, iteration::Iteration, memory, ranges::Affine, register_index,
-    register_mask, targets, uses, word_offsets, writes,
+    Arm64Effect, Arm64Operand, Block, Exit, IrBlock, IrExit, IrOperation, Printer, Register,
+    assignment, bare_register, displacement,
+    iteration::{Iteration, LoopTest},
+    memory,
+    ranges::Affine,
+    register_index, register_mask, targets, uses, word_offsets, writes,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -10,6 +13,14 @@ pub(super) struct Cursor {
     pub(super) lines: BTreeMap<(u64, usize), Option<String>>,
     pub(super) updates: Vec<u64>,
     pub(super) capture: Option<(u64, String)>,
+}
+
+pub(super) struct PointerCursors {
+    pub(super) start: String,
+    pub(super) unit: i64,
+    pub(super) advance: i64,
+    pub(super) cursors: Vec<Cursor>,
+    pub(super) omitted: BTreeSet<u64>,
 }
 
 struct Pointer<'a> {
@@ -30,6 +41,130 @@ struct OffsetCapture {
 }
 
 impl Printer<'_> {
+    pub(super) fn pointer_cursors(
+        &self,
+        iteration: &Iteration<'_>,
+        blocks: &BTreeMap<u64, Block>,
+        live_in: &BTreeMap<u64, u128>,
+        live_after: u128,
+        index: &str,
+        root: Register,
+        limit: Register,
+        entry: u64,
+        incoming: &BTreeMap<u64, Vec<&IrBlock>>,
+    ) -> Option<PointerCursors> {
+        let root = general_index(root)?;
+        let limit = general_index(limit)?;
+        // A guarded preheader may have another use of the original pointer on
+        // its bypass edge. Do not remove or repurpose address assignments there.
+        let editable_setup = matches!(iteration.preheader.terminator.exit, IrExit::Jump { .. });
+        let names = std::array::from_fn(|index| self.register_name(index));
+        let live_on_boundary =
+            live_in.get(&iteration.header).copied().unwrap_or(u128::MAX) | live_after;
+        let proof =
+            CursorProof::verify(iteration, blocks, root, &names, live_in, live_on_boundary)?;
+        let mut omitted = BTreeSet::new();
+        let mut pointer = self
+            .pointer_seed(
+                iteration.preheader,
+                blocks,
+                root,
+                &names[root],
+                entry,
+                incoming,
+            )
+            .filter(|pointer| pointer.capture.is_none());
+        let start = pointer.as_ref().map_or_else(
+            || names[root].clone(),
+            |pointer| displacement(pointer.base.clone(), pointer.bias),
+        );
+        let advance = proof.advance;
+        let unit = pointer
+            .as_ref()
+            .and_then(|pointer| pointer.element_size)
+            .filter(|&size| advance % size == 0)
+            .unwrap_or(1);
+        let step = (advance / unit) as u64;
+        let first = proof.render(blocks, &names[root], step, index, &mut pointer, None)?;
+        if let Some(pointer) = pointer
+            && editable_setup
+        {
+            omitted.extend(pointer.omitted);
+        }
+        let mut cursors = vec![first];
+        for base in cursor_registers(iteration) {
+            if base == root || base == limit || live_after & (1 << base) != 0 {
+                continue;
+            }
+            let Some(proof) =
+                CursorProof::verify(iteration, blocks, base, &names, live_in, live_on_boundary)
+            else {
+                continue;
+            };
+            let mut pointer = self
+                .pointer_seed(
+                    iteration.preheader,
+                    blocks,
+                    base,
+                    &names[base],
+                    entry,
+                    incoming,
+                )
+                .filter(|pointer| editable_setup || pointer.capture.is_none());
+            let Some(cursor) = proof.render(blocks, &names[base], step, index, &mut pointer, None)
+            else {
+                continue;
+            };
+            cursors.push(if editable_setup {
+                with_setup(cursor, pointer, &names[base], &mut omitted)
+            } else {
+                cursor
+            });
+        }
+        Some(PointerCursors {
+            start,
+            unit,
+            advance,
+            cursors,
+            omitted,
+        })
+    }
+
+    fn pointer_seed<'a>(
+        &'a self,
+        preheader: &IrBlock,
+        blocks: &BTreeMap<u64, Block>,
+        base: usize,
+        name: &str,
+        entry: u64,
+        incoming: &BTreeMap<u64, Vec<&IrBlock>>,
+    ) -> Option<Pointer<'a>> {
+        let reg = Register::General { index: base as u8 };
+        if let Some(pointer) =
+            self.initial_cursor(preheader, &blocks[&preheader.address], reg, name, true)
+        {
+            return Some(pointer);
+        }
+        if !unchanged_on_entry(preheader, reg, entry, incoming) {
+            return None;
+        }
+        let parameter = self.parameter(base)?;
+        Some(Pointer {
+            name: &parameter.name,
+            base: super::super::parameter_value(parameter, 64),
+            element_size: parameter
+                .source_type
+                .as_ref()
+                .and_then(|ty| ty.pointee_size)
+                .and_then(|size| i64::try_from(size).ok())
+                .filter(|&size| size > 0),
+            bias: 0,
+            omitted: BTreeSet::new(),
+            capture: None,
+            absolute: false,
+        })
+    }
+
     pub(super) fn loop_cursors(
         &self,
         iteration: &Iteration<'_>,
@@ -41,26 +176,19 @@ impl Printer<'_> {
         start: Option<Affine>,
         omitted: &mut BTreeSet<u64>,
     ) -> Vec<Cursor> {
-        if iteration.counter.width != 64 {
+        let LoopTest::Counted(counter) = &iteration.test else {
+            return Vec::new();
+        };
+        if counter.width != 64 {
             return Vec::new();
         }
-        let operations = iteration.order.iter().flat_map(|block| &block.operations);
-        let bases: BTreeSet<_> = operations
-            .clone()
-            .filter_map(memory)
-            .filter_map(|mem| general_index(mem.base))
-            .chain(operations.filter_map(|op| {
-                let update = AffineCopy::from_operation(op)?;
-                (update.destination == update.source).then_some(update.source)
-            }))
-            .collect();
         let names = std::array::from_fn(|index| self.register_name(index));
-        bases
+        cursor_registers(iteration)
             .into_iter()
             .filter_map(|base| {
                 let reg = Register::General { index: base as u8 };
                 let name = self.register_name(base);
-                if live_after & register_mask(reg) != 0 || reg == iteration.counter.register {
+                if live_after & register_mask(reg) != 0 || reg == counter.register {
                     return None;
                 }
                 let mut pointer = (!uses(span, &name))
@@ -74,31 +202,17 @@ impl Printer<'_> {
                         )
                     })
                     .flatten();
-                let mut cursor = Cursor::build(
+                let proof = CursorProof::verify(
                     iteration,
                     blocks,
                     base,
                     &names,
-                    index,
-                    &mut pointer,
-                    start,
                     live_in,
                     live_in.get(&iteration.header).copied().unwrap_or(u128::MAX) | live_after,
                 )?;
-                if let Some(pointer) = pointer {
-                    omitted.extend(pointer.omitted);
-                    if let Some(capture) = pointer.capture {
-                        if capture.expression == name {
-                            omitted.insert(capture.address);
-                        } else {
-                            cursor.capture = Some((
-                                capture.address,
-                                format!("{name} = {};", capture.expression),
-                            ));
-                        }
-                    }
-                }
-                Some(cursor)
+                let cursor =
+                    proof.render(blocks, &name, counter.step, index, &mut pointer, start)?;
+                Some(with_setup(cursor, pointer, &name, omitted))
             })
             .collect()
     }
@@ -214,13 +328,14 @@ impl Printer<'_> {
                 .filter(|line| line.address == Some(initializer.address))
                 .count()
                 != 1
-            || before.body.iter().any(|line| {
-                line.address > Some(initializer.address)
-                    && !line
-                        .address
-                        .is_some_and(|address| omitted.contains(&address))
-                    && uses(&line.text, name)
-            })
+            || matches!(preheader.terminator.exit, IrExit::Jump { .. })
+                && before.body.iter().any(|line| {
+                    line.address > Some(initializer.address)
+                        && !line
+                            .address
+                            .is_some_and(|address| omitted.contains(&address))
+                        && uses(&line.text, name)
+                })
         {
             return None;
         }
@@ -236,7 +351,68 @@ impl Printer<'_> {
     }
 }
 
-fn alignment(operand: &Arm64Operand, earlier: &[IrOperation]) -> u32 {
+fn with_setup(
+    mut cursor: Cursor,
+    pointer: Option<Pointer<'_>>,
+    name: &str,
+    omitted: &mut BTreeSet<u64>,
+) -> Cursor {
+    if let Some(pointer) = pointer {
+        omitted.extend(pointer.omitted);
+        if let Some(capture) = pointer.capture {
+            if capture.expression == name {
+                omitted.insert(capture.address);
+            } else {
+                cursor.capture =
+                    Some((capture.address, format!("{name} = {};", capture.expression)));
+            }
+        }
+    }
+    cursor
+}
+
+fn unchanged_on_entry(
+    preheader: &IrBlock,
+    register: Register,
+    entry: u64,
+    incoming: &BTreeMap<u64, Vec<&IrBlock>>,
+) -> bool {
+    let mut pending = vec![preheader];
+    let mut visited = BTreeSet::new();
+    while let Some(block) = pending.pop() {
+        if !visited.insert(block.address) {
+            continue;
+        }
+        if visited.len() > 64
+            || block.recovered
+            || block.terminator.arm64_call.is_some()
+            || block.operations.iter().any(|op| writes(op, register))
+        {
+            return false;
+        }
+        if let Some(sources) = incoming.get(&block.address) {
+            pending.extend(sources.iter().copied());
+        } else if block.address != entry {
+            return false;
+        }
+    }
+    visited.contains(&entry)
+}
+
+fn cursor_registers(iteration: &Iteration<'_>) -> BTreeSet<usize> {
+    let operations = iteration.order.iter().flat_map(|block| &block.operations);
+    operations
+        .clone()
+        .filter_map(memory)
+        .filter_map(|memory| general_index(memory.base))
+        .chain(operations.filter_map(|op| {
+            let update = AffineCopy::from_operation(op)?;
+            (update.destination == update.source).then_some(update.source)
+        }))
+        .collect()
+}
+
+pub(super) fn alignment(operand: &Arm64Operand, earlier: &[IrOperation]) -> u32 {
     let Arm64Operand::Register {
         mut register,
         width: 64,
@@ -345,15 +521,19 @@ struct Access {
     offset: i64,
 }
 
-impl Cursor {
-    fn build(
+struct CursorProof {
+    lines: BTreeMap<(u64, usize), Option<String>>,
+    updates: Vec<u64>,
+    accesses: Vec<Access>,
+    advance: i64,
+}
+
+impl CursorProof {
+    fn verify(
         iteration: &Iteration<'_>,
         blocks: &BTreeMap<u64, Block>,
         root: usize,
         names: &[String; 31],
-        index: &str,
-        pointer: &mut Option<Pointer<'_>>,
-        absolute_start: Option<Affine>,
         live_in: &BTreeMap<u64, u128>,
         live_on_boundary: u128,
     ) -> Option<Self> {
@@ -373,6 +553,11 @@ impl Cursor {
                     + block.body[start..].partition_point(|line| line.address <= Some(op.address));
                 let rows = start..end;
                 start = end;
+                if matches!(&iteration.test, LoopTest::Pointer(test) if test.address == op.address)
+                {
+                    // This compare is emitted by the loop header or the final break.
+                    continue;
+                }
                 let copy =
                     AffineCopy::from_operation(op).filter(|copy| phases[copy.source].is_some());
                 let transfer = memory(op).and_then(|memory| {
@@ -495,12 +680,32 @@ impl Cursor {
                 }
             }
         }
-        let delta = last_delta?;
-        let step = i64::try_from(iteration.counter.step).ok()?;
-        if accesses.is_empty() || delta <= 0 || delta % step != 0 {
+        let advance = last_delta?;
+        if accesses.is_empty() || advance <= 0 {
             return None;
         }
-        let scale = delta / step;
+        Some(Self {
+            lines,
+            updates,
+            accesses,
+            advance,
+        })
+    }
+
+    fn render(
+        self,
+        blocks: &BTreeMap<u64, Block>,
+        root: &str,
+        step: u64,
+        index: &str,
+        pointer: &mut Option<Pointer<'_>>,
+        absolute_start: Option<Affine>,
+    ) -> Option<Cursor> {
+        let step = i64::try_from(step).ok()?;
+        if step == 0 || self.advance % step != 0 {
+            return None;
+        }
+        let scale = self.advance / step;
         if let Some(start) = absolute_start {
             let pointer = pointer.as_mut()?;
             let capture = pointer.capture.take()?;
@@ -510,16 +715,16 @@ impl Cursor {
             pointer.omitted.insert(capture.address);
             pointer.absolute = true;
         }
-        for access in accesses {
-            let address =
-                render_address(&names[root], index, scale, access.offset, pointer.as_ref())?;
+        let mut lines = self.lines;
+        for access in self.accesses {
+            let address = render_address(root, index, scale, access.offset, pointer.as_ref())?;
             let mut text = blocks[&access.block].body[access.row].text.clone();
             text.replace_range(access.argument, &address);
             lines.insert((access.block, access.row), Some(text));
         }
-        Some(Self {
+        Some(Cursor {
             lines,
-            updates,
+            updates: self.updates,
             capture: None,
         })
     }

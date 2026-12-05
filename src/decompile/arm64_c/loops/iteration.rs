@@ -1,3 +1,4 @@
+use super::pointer_ends::PointerTest;
 use super::{Counter, IrBlock, IrExit, targets};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -6,9 +7,30 @@ pub(super) struct Iteration<'a> {
     pub(super) follow: u64,
     pub(super) preheader: &'a IrBlock,
     pub(super) latch: &'a IrBlock,
-    pub(super) counter: Counter,
+    pub(super) test: LoopTest,
     // Topological order after removing the latch's back edge and exit.
     pub(super) order: Vec<&'a IrBlock>,
+}
+
+pub(super) enum LoopTest {
+    Counted(Counter),
+    Pointer(PointerTest),
+}
+
+impl LoopTest {
+    pub(super) fn address(&self) -> u64 {
+        match self {
+            Self::Counted(counter) => counter.address,
+            Self::Pointer(test) => test.address,
+        }
+    }
+
+    pub(super) fn sets_flags(&self) -> bool {
+        match self {
+            Self::Counted(counter) => counter.flags,
+            Self::Pointer(_) => true,
+        }
+    }
 }
 
 pub(super) fn predecessors(blocks: &[IrBlock]) -> BTreeMap<u64, Vec<&IrBlock>> {
@@ -50,14 +72,24 @@ pub(super) fn discover<'a>(
             } else {
                 continue;
             };
-            if !matches!(preheader.terminator.exit, IrExit::Jump { target } if target == header)
-                || preheader.terminator.arm64_call.is_some()
-            {
-                continue;
-            }
-            let Some(counter) = Counter::discover(latch, repeats_on_taken) else {
+            let Some(test) = Counter::discover(latch, repeats_on_taken)
+                .map(LoopTest::Counted)
+                .or_else(|| PointerTest::discover(latch, repeats_on_taken).map(LoopTest::Pointer))
+            else {
                 continue;
             };
+            let enters = match preheader.terminator.exit {
+                IrExit::Jump { target } => target == header,
+                IrExit::Branch { taken, other, .. } => {
+                    matches!(test, LoopTest::Pointer(_))
+                        && taken != other
+                        && (taken == header || other == header)
+                }
+                _ => false,
+            };
+            if !enters || preheader.terminator.arm64_call.is_some() {
+                continue;
+            }
             if let Some(order) = order(
                 header,
                 latch.address,
@@ -73,7 +105,7 @@ pub(super) fn discover<'a>(
                     follow,
                     preheader,
                     latch,
-                    counter,
+                    test,
                     order,
                 });
             }

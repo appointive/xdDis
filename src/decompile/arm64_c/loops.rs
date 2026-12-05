@@ -1,5 +1,6 @@
 mod cursors;
 mod iteration;
+mod pointer_ends;
 mod ranges;
 
 use super::{
@@ -8,7 +9,7 @@ use super::{
     word_offsets,
 };
 use crate::decompile::{Arm64FloatEffect, Arm64Predicate, Arm64VectorEffect};
-use iteration::Iteration;
+use iteration::{Iteration, LoopTest};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn may_have_loops(block: &IrBlock) -> bool {
@@ -37,19 +38,7 @@ impl Counter {
         };
         let operation = block.operations.iter().rev().find(|op| {
             if flags {
-                matches!(
-                    op.arm64_effect,
-                    Some(Arm64Effect::Compute {
-                        sets_flags: true,
-                        ..
-                    })
-                ) || matches!(
-                    op.arm64_float,
-                    Some(
-                        Arm64FloatEffect::Compare { .. }
-                            | Arm64FloatEffect::ConditionalCompare { .. }
-                    )
-                )
+                writes_flags(op)
             } else if let Some(Arm64Predicate::Zero { register, .. }) =
                 block.terminator.arm64_condition
             {
@@ -160,6 +149,19 @@ fn known(op: &IrOperation) -> bool {
         && (op.arm64_effect.is_some() || op.arm64_float.is_some() || op.arm64_vector.is_some())
 }
 
+fn writes_flags(op: &IrOperation) -> bool {
+    matches!(
+        op.arm64_effect,
+        Some(Arm64Effect::Compute {
+            sets_flags: true,
+            ..
+        })
+    ) || matches!(
+        op.arm64_float,
+        Some(Arm64FloatEffect::Compare { .. } | Arm64FloatEffect::ConditionalCompare { .. })
+    )
+}
+
 fn writes(op: &IrOperation, reg: Register) -> bool {
     !known(op)
         || matches!(op.arm64_effect, Some(Arm64Effect::Compute { destination, .. }) if destination == reg)
@@ -233,14 +235,11 @@ impl Printer<'_> {
         let mut names = Names::new(self, blocks);
         for iteration in iteration::discover(&ir.blocks, ir.entry, &incoming) {
             let preheader = iteration.preheader;
-            let counter = &iteration.counter;
             let header = iteration.header;
             let latch_address = iteration.latch.address;
             let live_after = live_in.get(&iteration.follow).copied().unwrap_or(u128::MAX);
-            if live_after & register_mask(counter.register) != 0
-                || (counter.flags
-                    && (live_after | live_in.get(&header).copied().unwrap_or(u128::MAX)) & FLAGS
-                        != 0)
+            let live_at_header = live_in.get(&header).copied().unwrap_or(u128::MAX);
+            if (iteration.test.sets_flags() && (live_after | live_at_header) & FLAGS != 0)
                 || !blocks.contains_key(&preheader.address)
                 || collapsed.contains_key(&preheader.address)
                 || iteration.order.iter().any(|block| {
@@ -250,9 +249,29 @@ impl Printer<'_> {
                     .order
                     .iter()
                     .flat_map(|block| &block.operations)
-                    .any(|op| {
-                        !known(op) || op.address != counter.address && writes(op, counter.register)
-                    })
+                    .any(|op| !known(op))
+            {
+                continue;
+            }
+            let LoopTest::Counted(counter) = &iteration.test else {
+                self.render_pointer_iteration(
+                    &iteration,
+                    ir.entry,
+                    &incoming,
+                    blocks,
+                    live_in,
+                    live_after,
+                    &mut names,
+                    &mut collapsed,
+                );
+                continue;
+            };
+            if live_after & register_mask(counter.register) != 0
+                || iteration
+                    .order
+                    .iter()
+                    .flat_map(|block| &block.operations)
+                    .any(|op| op.address != counter.address && writes(op, counter.register))
             {
                 continue;
             }
@@ -367,7 +386,7 @@ impl Printer<'_> {
                 );
             }
             push(&mut body, origin, "}".into());
-            let mut captures: BTreeMap<_, _> = cursors
+            let captures: BTreeMap<_, _> = cursors
                 .iter_mut()
                 .filter_map(|cursor| cursor.capture.take())
                 .chain(start_capture)
@@ -382,46 +401,69 @@ impl Printer<'_> {
                     &mut omit_before,
                 );
             }
-            self.aliases.insert(counter.address, header);
-            for cursor in &cursors {
-                for &address in &cursor.updates {
-                    if !body.iter().any(|line| line.address == Some(address)) {
-                        self.aliases.insert(address, header);
-                    }
-                }
-            }
-            for &address in &omit_before {
-                self.aliases.insert(address, header);
-            }
-            blocks
-                .get_mut(&preheader.address)
-                .unwrap()
-                .body
-                .retain_mut(|line| {
-                    let Some(address) = line.address else {
-                        return true;
-                    };
-                    if let Some(replacement) = captures.remove(&address) {
-                        line.text = replacement;
-                    }
-                    !omit_before.contains(&address)
-                });
-            for block in &iteration.order {
-                if block.address != header {
-                    blocks.remove(&block.address);
-                }
-                collapsed.insert(block.address, header);
-            }
-            blocks.insert(
-                header,
-                Block {
-                    body,
-                    exit: Exit::Goto(iteration.follow),
-                    exit_address: origin,
-                },
+            self.commit_iteration(
+                &iteration,
+                blocks,
+                body,
+                &cursors,
+                captures,
+                &omit_before,
+                &mut collapsed,
             );
         }
         collapsed
+    }
+
+    fn commit_iteration(
+        &mut self,
+        iteration: &Iteration<'_>,
+        blocks: &mut BTreeMap<u64, Block>,
+        body: Vec<Line>,
+        cursors: &[cursors::Cursor],
+        mut captures: BTreeMap<u64, String>,
+        omit_before: &BTreeSet<u64>,
+        collapsed: &mut BTreeMap<u64, u64>,
+    ) {
+        let header = iteration.header;
+        let origin = blocks[&iteration.latch.address].exit_address;
+        self.aliases.insert(iteration.test.address(), header);
+        for cursor in cursors {
+            for &address in &cursor.updates {
+                if !body.iter().any(|line| line.address == Some(address)) {
+                    self.aliases.insert(address, header);
+                }
+            }
+        }
+        for &address in omit_before {
+            self.aliases.insert(address, header);
+        }
+        blocks
+            .get_mut(&iteration.preheader.address)
+            .unwrap()
+            .body
+            .retain_mut(|line| {
+                let Some(address) = line.address else {
+                    return true;
+                };
+                if let Some(replacement) = captures.remove(&address) {
+                    line.text = replacement;
+                }
+                !omit_before.contains(&address)
+            });
+        for block in &iteration.order {
+            if block.address != header {
+                blocks.remove(&block.address);
+            }
+            collapsed.insert(block.address, header);
+        }
+        blocks.insert(
+            header,
+            Block {
+                body,
+                exit: Exit::Goto(iteration.follow),
+                exit_address: origin,
+            },
+        );
     }
 
     fn initial_count<'b>(
@@ -609,7 +651,7 @@ fn render_iteration(
                 .iter()
                 .enumerate()
                 .filter_map(|(row, line)| {
-                    if line.address == Some(iteration.counter.address) {
+                    if line.address == Some(iteration.test.address()) {
                         return None;
                     }
                     let rewritten = cursors

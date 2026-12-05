@@ -387,6 +387,89 @@ mod tests {
     };
 
     #[test]
+    fn aarch64_pointer_end_uses_elements_only_for_matching_address_residues() {
+        let u32 = DebugType::named("uint32_t", integer(4, false), Some(4));
+        let parameters = [
+            ("src", u32.clone().qualified("const").pointer(8, "*")),
+            ("dst", u32.pointer(8, "*")),
+            (
+                "count",
+                DebugType::named("size_t", integer(8, false), Some(8)),
+            ),
+        ];
+        let debug = DebugSymbols {
+            format: DebugFormat::Dwarf,
+            path: "copy.elf".into(),
+            functions: BTreeMap::from([(
+                0x1000,
+                DebugEntry {
+                    function: DebugFunction {
+                        name: "copy_to_end".into(),
+                        return_type: Some(DebugType::named("void", None, None)),
+                        parameters: parameters
+                            .into_iter()
+                            .map(|(name, ty)| DebugVariable {
+                                name: name.into(),
+                                value_type: Some(ty),
+                                locations: Vec::new(),
+                            })
+                            .collect(),
+                        locals: Vec::new(),
+                        variadic: false,
+                        parameters_known: true,
+                    },
+                    default_calling_convention: true,
+                },
+            )]),
+        };
+        let mut instructions = [
+            0x8b02_080au32, // add x10, x0, x2, lsl #2
+            0x9100_014a,    // add x10, x10, #0
+            0x1400_0001,    // b mov
+            0xaa00_03e9,    // mov x9, x0
+            0xeb0a_013f,    // cmp x9, x10
+            0x5400_00e0,    // b.eq ret
+            0xb840_452c,    // ldr w12, [x9], #4
+            0x3400_004c,    // cbz w12, str
+            0x1100_098c,    // add w12, w12, #2
+            0xb800_442c,    // str w12, [x1], #4
+            0xeb0a_013f,    // cmp x9, x10
+            0x54ff_ff61,    // b.ne ldr
+            0xd65f_03c0,    // ret
+        ];
+        let render = |words: [u32; 13]| {
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+            let report = analyze(&image, &[], Options::default()).unwrap();
+            decompile_with_debug(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&debug))
+                .unwrap()
+                .to_string()
+        };
+
+        let code = render(instructions);
+        assert!(
+            code.contains("end = (x10 - ((uintptr_t)src)) / 4; i != end; i += 1"),
+            "{code}"
+        );
+        assert!(code.contains("__read32((uintptr_t)&src[i])"), "{code}");
+        assert!(
+            code.contains("__write32((uintptr_t)&dst[i], w12)"),
+            "{code}"
+        );
+        assert!(
+            code.contains("x9 = (uintptr_t)src;") && code.contains("if (x9 != x10)"),
+            "{code}"
+        );
+
+        instructions[1] = 0x9100_054a; // add x10, x10, #1
+        let code = render(instructions);
+        assert!(
+            code.contains("end_bytes = x10 - ((uintptr_t)src); i * 4 != end_bytes; i += 1"),
+            "{code}"
+        );
+    }
+
+    #[test]
     fn aarch64_uses_debug_element_width_for_vector_loop_indices() {
         let u16 = DebugType::named("uint16_t", integer(2, false), Some(2));
         let byte_count = DebugType::named("size_t", integer(8, false), Some(8));
