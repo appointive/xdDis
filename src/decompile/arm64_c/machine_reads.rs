@@ -5,7 +5,7 @@ const READ_REGISTERS: &str = "__arm64_read_registers(";
 const READ_FLAGS: &str = "nzcv = __arm64_read_nzcv();";
 const FLAGS: u64 = 1 << 32;
 
-pub(super) fn constant_setups(ir: &IrFunction) -> BTreeSet<u64> {
+pub(super) fn disposable_assignments(ir: &IrFunction, abstract_frame: bool) -> BTreeSet<u64> {
     let has_call = ir.blocks.iter().any(|block| {
         block.terminator.arm64_call.is_some()
             || block.operations.iter().any(|op| op.arm64_call.is_some())
@@ -17,16 +17,17 @@ pub(super) fn constant_setups(ir: &IrFunction) -> BTreeSet<u64> {
         .iter()
         .flat_map(|block| &block.operations)
         .filter_map(|operation| {
-            matches!(
-                &operation.arm64_effect,
-                Some(Arm64Effect::Compute {
-                    destination: Register::General { index: 0..=7 },
-                    operator: "const",
-                    sets_flags: false,
-                    ..
-                })
-            )
-            .then_some(operation.address)
+            let Some(Arm64Effect::Compute {
+                destination: Register::General { index },
+                operator,
+                sets_flags: false,
+                ..
+            }) = &operation.arm64_effect
+            else {
+                return None;
+            };
+            (*index < 29 && abstract_frame || *index < 8 && *operator == "const")
+                .then_some(operation.address)
         })
         .collect()
 }
@@ -37,14 +38,15 @@ impl Printer<'_> {
     pub(super) fn prune_machine_reads(
         &self,
         blocks: &mut BTreeMap<u64, Block>,
-        constant_setups: &BTreeSet<u64>,
-    ) {
-        if constant_setups.is_empty()
+        disposable: &BTreeSet<u64>,
+        entry: u64,
+    ) -> u64 {
+        if disposable.is_empty()
             && !blocks
                 .values()
                 .any(|block| block.body.iter().any(|line| reads_machine(line).is_some()))
         {
-            return;
+            return u64::MAX;
         }
         let names = self
             .registers
@@ -164,19 +166,24 @@ impl Printer<'_> {
                         live & FLAGS != 0
                     }
                 } else {
-                    // This is a pure constant assignment to an argument register,
-                    // so substitution at the typed call can make it redundant.
-                    !(effect.writes & 0xff != 0
+                    // This is a pure assignment to a register whose value
+                    // is no longer read by the C view.
+                    !(effect.writes != 0
                         && effect.writes & live == 0
                         && line
                             .address
-                            .is_some_and(|address| constant_setups.contains(&address)))
+                            .is_some_and(|address| disposable.contains(&address)))
                 };
-                live = effect.apply(live);
+                if retain {
+                    live = effect.apply(live);
+                }
                 retain
             });
             block.body.reverse();
         }
+        indexes
+            .get(&entry)
+            .map_or(u64::MAX, |&index| live_in[index])
     }
 }
 

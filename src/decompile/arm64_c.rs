@@ -66,9 +66,14 @@ pub(super) fn decompile(
         };
         destination.insert(block.address, printer.block(block));
     }
-    let constant_setups = machine_reads::constant_setups(&ir);
-    printer.prune_machine_reads(&mut blocks, &constant_setups);
-    printer.prune_machine_reads(&mut recovered, &constant_setups);
+    let disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
+    let incoming_reads = printer.prune_machine_reads(&mut blocks, &disposable, entry);
+    printer.prune_machine_reads(&mut recovered, &disposable, entry);
+    let incoming_reads = if recovered.is_empty() {
+        incoming_reads
+    } else {
+        u64::MAX
+    };
     printer.link_addresses(&ir, &blocks, &recovered);
     let name = identifier(&ir.name, entry);
     let mut arguments: Vec<_> = printer
@@ -106,7 +111,11 @@ pub(super) fn decompile(
         resume_points: BTreeSet::new(),
     };
     text.line(None, format!("{header} {{"));
-    let locals = printer.declare(&mut text, blocks.values().chain(recovered.values()));
+    let locals = printer.declare(
+        &mut text,
+        blocks.values().chain(recovered.values()),
+        incoming_reads,
+    );
     let (recovered_lines, uses_goto) = text.native_body(entry, &blocks, &recovered);
     text.line(None, "}");
     Some(DecompiledFunction {
@@ -175,6 +184,7 @@ impl<'a> Printer<'a> {
         result_type: Option<&'a DebugType>,
         result_width: Option<u8>,
     ) -> Self {
+        let frame = Frame::from_ir(report, ir);
         let mut registers = Registers::default();
         let mut keep_flags = false;
         let mut selectors = BTreeMap::new();
@@ -193,7 +203,9 @@ impl<'a> Printer<'a> {
         for block in &ir.blocks {
             for operation in &block.operations {
                 let instruction = &report.instructions[&operation.address];
-                keep_flags |= registers.operation(&operation.arm64_effect, instruction);
+                if !frame.omit_instructions.contains(&operation.address) {
+                    keep_flags |= registers.operation(operation, instruction, &frame);
+                }
                 if let Some(call) = &operation.arm64_call {
                     registers.note_call(call);
                 }
@@ -253,7 +265,6 @@ impl<'a> Printer<'a> {
         if let Some(width) = result_width {
             registers.note(X0, width);
         }
-        let frame = Frame::from_ir(report, ir);
         let mut printer = Self {
             report,
             frame,
@@ -411,6 +422,7 @@ impl<'a> Printer<'a> {
         &self,
         text: &mut Writer,
         blocks: impl Iterator<Item = &'b Block> + Clone,
+        incoming_reads: u64,
     ) -> Vec<Variable> {
         let uses = |name: &str| {
             blocks.clone().any(|block| {
@@ -434,10 +446,12 @@ impl<'a> Printer<'a> {
             let ty = ValueType::Unsigned(u32::from(width));
             let initial = if index == 31 {
                 " = __arm64_entry_sp()".to_owned()
-            } else {
+            } else if incoming_reads & (1 << index) != 0 {
                 self.parameter(index)
                     .map(|argument| format!(" = {}", parameter_value(argument, width)))
                     .unwrap_or_default()
+            } else {
+                String::new()
             };
             text.indented(1, None, format!("{} {name}{initial};", ty.c_name()));
         }
@@ -549,6 +563,9 @@ impl<'a> Printer<'a> {
 
     fn statement(&mut self, operation: &IrOperation, body: &mut Vec<Line>) {
         let address = operation.address;
+        if self.frame.omit_instructions.contains(&address) {
+            return;
+        }
         match &operation.arm64_effect {
             Some(Arm64Effect::Nop) => {}
             Some(Arm64Effect::Compute {
@@ -593,16 +610,12 @@ impl<'a> Printer<'a> {
                         value.to_owned()
                     }
                 };
-                let stack_slot = operation
-                    .arm64_stack_access
-                    .and_then(|access| self.frame.slots.get(&(access.offset, access.width)));
-                if let Some(slot) = stack_slot {
-                    self.assign(body, address, *destination, *width, extension(slot));
-                    if let Some(second) = second {
-                        let access = operation.arm64_stack_access.unwrap();
-                        let second_offset = access.offset + i64::from(access.width / 8);
-                        let slot = &self.frame.slots[&(second_offset, access.width)];
-                        self.assign(body, address, *second, *width, extension(slot));
+                if let Some(access) = self.frame.stack_access(operation) {
+                    for (lane, register) in std::iter::once(*destination).chain(*second).enumerate()
+                    {
+                        if let Some(slot) = self.frame.variable(access, lane) {
+                            self.assign(body, address, register, *width, extension(slot));
+                        }
                     }
                 } else if let Some(second) = second {
                     push(
@@ -655,20 +668,18 @@ impl<'a> Printer<'a> {
                 } else {
                     value
                 };
-                let stack_slot = operation
-                    .arm64_stack_access
-                    .and_then(|access| self.frame.slots.get(&(access.offset, access.width)));
-                if let Some(slot) = stack_slot {
-                    push(body, address, format!("{slot} = {value};"));
+                if let Some(access) = self.frame.stack_access(operation) {
+                    if let Some(slot) = self.frame.variable(access, 0) {
+                        push(body, address, format!("{slot} = {value};"));
+                    }
                     if let Some(second) = second {
-                        let access = operation.arm64_stack_access.unwrap();
-                        let second_offset = access.offset + i64::from(access.width / 8);
-                        let slot = &self.frame.slots[&(second_offset, access.width)];
-                        push(
-                            body,
-                            address,
-                            format!("{slot} = {};", self.register(*second, *access_width)),
-                        );
+                        if let Some(slot) = self.frame.variable(access, 1) {
+                            push(
+                                body,
+                                address,
+                                format!("{slot} = {};", self.register(*second, *access_width)),
+                            );
+                        }
                     }
                 } else if let Some(second) = second {
                     push(
@@ -1095,8 +1106,15 @@ impl Registers {
     }
 
     /// Also records whether the body might observe NZCV.
-    fn operation(&mut self, effect: &Option<Arm64Effect>, instruction: &Instruction) -> bool {
-        match effect {
+    fn operation(
+        &mut self,
+        operation: &IrOperation,
+        instruction: &Instruction,
+        frame: &Frame,
+    ) -> bool {
+        let stack_access = frame.stack_access(operation);
+        let used = |lane| stack_access.is_none_or(|access| frame.variable(access, lane).is_some());
+        match &operation.arm64_effect {
             Some(Arm64Effect::Compute {
                 destination,
                 width,
@@ -1117,10 +1135,13 @@ impl Registers {
                 address,
                 ..
             }) => {
-                self.address(address);
-                self.write(*destination, *width);
-                if let Some(second) = second {
-                    self.write(*second, *width);
+                if stack_access.is_none() {
+                    self.address(address);
+                }
+                for (lane, register) in std::iter::once(*destination).chain(*second).enumerate() {
+                    if used(lane) {
+                        self.write(register, *width);
+                    }
                 }
             }
             Some(Arm64Effect::Store {
@@ -1130,11 +1151,14 @@ impl Registers {
                 address,
                 ..
             }) => {
-                self.address(address);
+                if stack_access.is_none() {
+                    self.address(address);
+                }
                 let width = (*access_width).max(32);
-                self.note(*source, width);
-                if let Some(second) = second {
-                    self.note(*second, width);
+                for (lane, register) in std::iter::once(*source).chain(*second).enumerate() {
+                    if used(lane) {
+                        self.note(register, width);
+                    }
                 }
             }
             Some(Arm64Effect::Nop) => {}

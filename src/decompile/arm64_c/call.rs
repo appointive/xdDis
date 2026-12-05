@@ -125,6 +125,12 @@ impl Printer<'_> {
                         return typed_argument(&ty.c_type, ty.ty, ty.width, &name);
                     }
                 }
+                if let Some(slot) = argument
+                    .entry_sp_offset
+                    .and_then(|offset| self.frame.slots.get(&(offset, ty.width)))
+                {
+                    return typed_argument(&ty.c_type, ty.ty, ty.width, slot);
+                }
                 let address = displacement(self.register(Register::StackPointer, 64), offset);
                 format!("__read{}({address})", ty.width)
             }

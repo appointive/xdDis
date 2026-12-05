@@ -17,6 +17,19 @@ pub struct Arm64Call {
     pub result: Option<Arm64CallType>,
 }
 
+impl Arm64Call {
+    /// Outgoing parameter area rounded to the call-aligned stack size.
+    pub(super) fn stack_size(&self) -> Option<i64> {
+        let mut end = 0;
+        for argument in &self.arguments {
+            if let Arm64CallLocation::Stack { offset } = argument.location {
+                end = end.max(offset.checked_add(i64::from(argument.value_type.width / 8))?);
+            }
+        }
+        Some(end.checked_add(15)? & !15)
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Arm64CallTarget {
@@ -35,6 +48,10 @@ pub struct Arm64Argument {
     pub incoming_register: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub incoming_stack_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_sp_offset: Option<i64>,
+    #[serde(skip)]
+    pub(super) stack_initialized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -238,6 +255,8 @@ fn locations(
                 constant: None,
                 incoming_register: false,
                 incoming_stack_offset: None,
+                entry_sp_offset: None,
+                stack_initialized: false,
             })
         })
         .collect()

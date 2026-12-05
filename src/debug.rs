@@ -459,6 +459,15 @@ mod tests {
                 "{text}"
             );
             assert!(!text.contains("__arm64_read_registers"), "{text}");
+            for frame_effect in [
+                "__arm64_entry_sp",
+                "__store_pair",
+                "__load_pair",
+                "__write",
+                "w8 =",
+            ] {
+                assert!(!text.contains(frame_effect), "{text}");
+            }
             assert!(render(0x1038).contains(&format!("return fold10(arg_0, 19, arg_2, arg_3, arg_4, arg_5, arg_6, arg_7, arg_stack_0_32, arg_stack_{second_offset:x}_32);")));
             assert!(lift(0x1040).blocks[0].terminator.arm64_call.is_none());
             assert!(
@@ -483,6 +492,20 @@ mod tests {
                 !joined.arguments[0].incoming_register && joined.arguments[0].constant.is_none()
             );
             assert!(render(0x1048).contains("return fold10(result, arg_1"));
+
+            // A reload from the outgoing area after a call must retain machine
+            // memory even though the same function restores its frame record.
+            words[7..11].copy_from_slice(&[0xb940_03e9, 0xa941_7bfd, 0x9100_83ff, 0xd65f_03c0]);
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+            let report = analyze(&image, &[0x1030], Options::default()).unwrap();
+            let text = decompile_with_debug(&report, Mode::Arm64, 0x1000, abi, Some(&debug))
+                .unwrap()
+                .to_string();
+            assert!(
+                text.contains("__read32(sp)") && text.contains("__arm64_entry_sp()"),
+                "{text}"
+            );
         }
         debug.functions.get_mut(&0x1030).unwrap().function.variadic = true;
         let bytes: Vec<_> = [0x9400_000c_u32, 0xd65f_03c0]

@@ -83,6 +83,10 @@ pub struct IrOperation {
     pub arm64_effect: Option<Arm64Effect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_stack_access: Option<Arm64StackAccess>,
+    #[serde(skip)]
+    pub(super) arm64_sp_offset: Option<i64>,
+    #[serde(skip)]
+    pub(super) arm64_frame_registers: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_call: Option<Arm64Call>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -123,6 +127,8 @@ pub struct IrTerminator {
     /// Known displacement from entry SP at an ordinary AArch64 return.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_return_sp_offset: Option<i64>,
+    #[serde(skip)]
+    pub(super) arm64_restored_registers: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_call: Option<Arm64Call>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -244,6 +250,8 @@ pub fn lift_ir(
                             indirect_call: None,
                             arm64_effect: None,
                             arm64_stack_access: None,
+                            arm64_sp_offset: None,
+                            arm64_frame_registers: 0,
                             arm64_call: None,
                             riscv_effect: None,
                             riscv_call: None,
@@ -303,6 +311,7 @@ pub fn lift_ir(
                         arm64_condition: None,
                         arm64_result: None,
                         arm64_return_sp_offset: None,
+                        arm64_restored_registers: 0,
                         arm64_call: None,
                         riscv_call: None,
                     },
@@ -371,6 +380,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                 arm64_condition: None,
                 arm64_result: None,
                 arm64_return_sp_offset: None,
+                arm64_restored_registers: 0,
                 arm64_call: None,
                 riscv_call: None,
                 exit: IrExit::DecodeGap {
@@ -500,6 +510,8 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             indirect_call: indirect_call.cloned(),
             arm64_effect,
             arm64_stack_access: None,
+            arm64_sp_offset: None,
+            arm64_frame_registers: 0,
             arm64_call: None,
             riscv_effect,
             riscv_call: None,
@@ -521,6 +533,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             arm64_condition,
             arm64_result: None,
             arm64_return_sp_offset: None,
+            arm64_restored_registers: 0,
             arm64_call: None,
             riscv_result: None,
             riscv_call: None,

@@ -138,7 +138,9 @@ pub(super) fn annotate(
         let Some(mut state) = input else { continue };
         for operation in &mut block.operations {
             let instruction = &report.instructions[&operation.address];
+            operation.arm64_sp_offset = state.sp_offset();
             operation.arm64_stack_access = state.stack_access(operation);
+            operation.arm64_frame_registers = state.frame_registers(operation);
             observed.operation(&state, operation, instruction);
             if let Some(call) = &mut operation.arm64_call {
                 observed.call(&state, call, operation.address);
@@ -152,6 +154,7 @@ pub(super) fn annotate(
         {
             if let Some(call) = &mut terminal.arm64_call {
                 observed.call(&state, call, address);
+                terminal.arm64_restored_registers = state.restored_registers(0xd65f_03c0);
             }
         } else {
             terminal.arm64_call = None;
@@ -177,6 +180,8 @@ pub(super) fn annotate(
                 if let Some(Value::Stack(offset)) = state.values[STACK_POINTER] {
                     terminal.arm64_return_sp_offset = Some(offset);
                 }
+                terminal.arm64_restored_registers =
+                    state.restored_registers(cpu::word(instruction).unwrap());
                 if allow_integer_result {
                     terminal.arm64_result = state.result_width.map(|width| Arm64Result {
                         width,
@@ -199,13 +204,14 @@ enum Value {
     Constant(u64),
     ImageAddress(u64),
     Stack(i64),
+    EntrySaved(u8),
     EntryLink,
     SignedLink { offset: i64, key_b: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct StackValue {
-    value: Value,
+    value: Option<Value>,
     width: u8,
 }
 
@@ -229,6 +235,9 @@ impl State {
             ..Self::default()
         };
         state.values[STACK_POINTER] = Some(Value::Stack(0));
+        for index in 19..30 {
+            state.values[index] = Some(Value::EntrySaved(index as u8));
+        }
         state.values[30] = Some(Value::EntryLink);
         state
     }
@@ -256,8 +265,19 @@ impl State {
             }
         }
         let live_slots = self.stack_values.len();
-        self.stack_values
-            .retain(|offset, value| incoming.stack_values.get(offset) == Some(value));
+        self.stack_values.retain(|offset, slot| {
+            let Some(other) = incoming.stack_values.get(offset) else {
+                return false;
+            };
+            if other.width != slot.width {
+                return false;
+            }
+            if slot.value.is_some() && slot.value != other.value {
+                slot.value = None;
+                changed = true;
+            }
+            true
+        });
         self.stack_writes.join(&incoming.stack_writes)
             || changed
             || self.stack_values.len() != live_slots
@@ -344,7 +364,7 @@ impl State {
             }
             Some(Arm64Effect::Nop) => {}
             None if matches!(instruction.flow, Flow::Call { .. }) => {
-                self.retain_saved_link(operation.arm64_call.as_ref());
+                self.retain_frame_saves(operation.arm64_call.as_ref());
                 for (register, value) in self.values.iter_mut().enumerate() {
                     if cpu::CALL_CLOBBERS & (1 << register) != 0 {
                         *value = None;
@@ -368,15 +388,14 @@ impl State {
         }
     }
 
-    fn retain_saved_link(&mut self, call: Option<&Arm64Call>) {
+    fn retain_frame_saves(&mut self, call: Option<&Arm64Call>) {
         // A fixed call with no frame pointer passed in its arguments cannot use
         // the private save slot above its outgoing parameter area. For other
-        // calls, leave the saved return address unproven.
+        // calls, leave saved register values unproven.
         let known_private = call.and_then(|call| {
             let Some(Value::Stack(sp)) = self.values[STACK_POINTER] else {
                 return None;
             };
-            let mut end = 0i64;
             for argument in &call.arguments {
                 if matches!(
                     argument.value_type.ty,
@@ -392,7 +411,6 @@ impl State {
                     }
                     Arm64CallLocation::Stack { offset } => {
                         let width = argument.value_type.width;
-                        end = end.max(offset.checked_add(i64::from(width / 8))?);
                         if matches!(
                             self.load_stack_value(sp.checked_add(offset)?, width, width, false),
                             Some(Value::Stack(_))
@@ -403,13 +421,14 @@ impl State {
                     _ => {}
                 }
             }
-            let padded = end.checked_add(15)? & !15;
-            sp.checked_add(padded)
+            sp.checked_add(call.stack_size()?)
         });
         self.frame_may_escape |= known_private.is_none();
         self.stack_values.retain(|&offset, slot| {
-            matches!(slot.value, Value::EntryLink | Value::SignedLink { .. })
-                && !self.frame_may_escape
+            matches!(
+                slot.value,
+                Some(Value::EntrySaved(_) | Value::EntryLink | Value::SignedLink { .. })
+            ) && !self.frame_may_escape
                 && known_private.is_some_and(|start| offset >= start && offset <= -8)
         });
     }
@@ -433,13 +452,14 @@ impl State {
 
     fn save_stack_value(&mut self, offset: i64, source: Arm64Register, width: u8) {
         let value = match self.register(source) {
-            Some(Value::Constant(value)) => Value::Constant(low_bits(value, width)),
-            Some(value @ (Value::Stack(_) | Value::EntryLink | Value::SignedLink { .. }))
-                if width == 64 =>
-            {
-                value
-            }
-            _ => return,
+            Some(Value::Constant(value)) => Some(Value::Constant(low_bits(value, width))),
+            Some(
+                value @ (Value::Stack(_)
+                | Value::EntrySaved(_)
+                | Value::EntryLink
+                | Value::SignedLink { .. }),
+            ) if width == 64 => Some(value),
+            _ => None,
         };
         if self.stack_values.len() == 96 {
             self.stack_values.clear();
@@ -455,12 +475,8 @@ impl State {
         register_width: u8,
         signed: bool,
     ) -> Option<Value> {
-        let (&start, slot) = self.stack_values.range(..=offset).next_back()?;
-        let shift = offset.checked_sub(start)?.checked_mul(8)?;
-        if shift.checked_add(i64::from(width))? > i64::from(slot.width) {
-            return None;
-        }
-        match slot.value {
+        let (slot, shift) = self.stack_slot(offset, width)?;
+        match slot.value? {
             Value::Constant(value) => {
                 let value = low_bits(value >> shift, width);
                 let value = if signed {
@@ -474,6 +490,91 @@ impl State {
             value if width == 64 && register_width == 64 => Some(value),
             _ => None,
         }
+    }
+
+    fn stack_slot(&self, offset: i64, width: u8) -> Option<(&StackValue, i64)> {
+        let (&start, slot) = self.stack_values.range(..=offset).next_back()?;
+        let shift = offset.checked_sub(start)?.checked_mul(8)?;
+        if shift.checked_add(i64::from(width))? > i64::from(slot.width) {
+            return None;
+        }
+        Some((slot, shift))
+    }
+
+    fn sp_offset(&self) -> Option<i64> {
+        match self.values[STACK_POINTER] {
+            Some(Value::Stack(offset)) => Some(offset),
+            _ => None,
+        }
+    }
+
+    fn frame_registers(&self, operation: &IrOperation) -> u32 {
+        let Some(access) = operation
+            .arm64_stack_access
+            .filter(|access| access.width == 64 && access.offset < 0)
+        else {
+            return 0;
+        };
+        let (first, second, load) = match &operation.arm64_effect {
+            Some(Arm64Effect::Load {
+                destination,
+                second,
+                width: 64,
+                unprivileged: false,
+                ..
+            }) => (*destination, *second, true),
+            Some(Arm64Effect::Store {
+                source,
+                second,
+                unprivileged: false,
+                ..
+            }) => (*source, *second, false),
+            _ => return 0,
+        };
+        [Some(first), second]
+            .into_iter()
+            .enumerate()
+            .fold(0, |mask, (lane, register)| {
+                let Some(
+                    register @ Arm64Register::General {
+                        index: index @ 19..=30,
+                    },
+                ) = register
+                else {
+                    return mask;
+                };
+                let value = if load {
+                    access
+                        .offset
+                        .checked_add((lane * 8) as i64)
+                        .and_then(|offset| self.load_stack_value(offset, 64, 64, false))
+                } else {
+                    self.register(register)
+                };
+                let matched = match value {
+                    Some(Value::EntrySaved(original)) => index == original,
+                    Some(Value::EntryLink | Value::SignedLink { .. }) => index == 30,
+                    _ => false,
+                };
+                mask | (u32::from(matched) << index)
+            })
+    }
+
+    fn restored_registers(&self, word: u32) -> u32 {
+        let mut mask = 0;
+        for index in 19..30 {
+            if self.values[index] == Some(Value::EntrySaved(index as u8)) {
+                mask |= 1 << index;
+            }
+        }
+        let link = match (self.values[30], word) {
+            (Some(Value::EntryLink), 0xd65f_03c0) => true,
+            (Some(Value::SignedLink { offset, key_b }), 0xd65f_0bff | 0xd65f_0fff) => {
+                self.sp_offset() == Some(offset) && key_b == (word == 0xd65f_0fff)
+            }
+            _ => false,
+        };
+        mask | (u32::from(link) << 30)
     }
 
     fn register(&self, register: Arm64Register) -> Option<Value> {
@@ -530,7 +631,12 @@ impl State {
                     Constant(base) => Constant(base.wrapping_add_signed(offset)),
                     ImageAddress(base) => ImageAddress(base.wrapping_add_signed(offset)),
                     Stack(base) => Stack(base.checked_add(offset)?),
-                    link @ (Value::EntryLink | Value::SignedLink { .. }) if offset == 0 => link,
+                    saved
+                    @ (Value::EntrySaved(_) | Value::EntryLink | Value::SignedLink { .. })
+                        if offset == 0 =>
+                    {
+                        saved
+                    }
                     _ => return None,
                 }
             }
@@ -660,6 +766,8 @@ impl Observations {
                 Arm64CallLocation::Stack { offset } => {
                     if let Some(Value::Stack(base)) = state.values[STACK_POINTER] {
                         if let Some(offset) = base.checked_add(offset) {
+                            argument.entry_sp_offset = Some(offset);
+                            argument.stack_initialized = state.stack_slot(offset, width).is_some();
                             if let Some(Value::Constant(value)) =
                                 state.load_stack_value(offset, width, width, false)
                             {

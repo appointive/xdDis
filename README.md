@@ -175,6 +175,8 @@ AArch64 C pseudocode uses those observations to show integer arguments, return e
 
 AArch64 calls with fixed scalar signatures can use matching DWARF or PDB data and recognized versioned glibc imports. The IR records argument registers, outgoing stack offsets, and known constants. The C view uses those facts for ordinary and tail calls, including the packed stack slots used on macOS. An unproven signature or tail transfer keeps its machine-level representation.
 
+For fixed AArch64 call frames, the C view can omit verified register saves, frame setup, and stack adjustments. It can place outgoing constants in the call expression and represent independently written outgoing arguments as C variables. The renderer keeps explicit memory when an alias may escape or when code reads a stack area that a callee may overwrite. The disassembly and IR retain the underlying instructions.
+
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.
 
 Instruction coverage varies by extension. Analysis reports overlapping instruction boundaries and decode issues. When there is enough evidence to resume after an unknown encoding, the recovered code is shown separately with a resume marker. Register and flag inference stops at the gap. Indirect targets may remain unresolved.
