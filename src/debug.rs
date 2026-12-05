@@ -387,6 +387,100 @@ mod tests {
     };
 
     #[test]
+    fn aarch64_scaled_countdowns_recover_typed_streams_on_unchanged_entry_paths() {
+        let parameters = [
+            (
+                "dst",
+                DebugType::named("uint64_t", integer(8, false), Some(8)).pointer(8, "*"),
+            ),
+            (
+                "src",
+                DebugType::named("uint32_t", integer(4, false), Some(4))
+                    .qualified("const")
+                    .pointer(8, "*"),
+            ),
+            (
+                "count",
+                DebugType::named("size_t", integer(8, false), Some(8)),
+            ),
+            (
+                "offset_destination",
+                DebugType::named("uint64_t", integer(8, false), Some(8)),
+            ),
+        ];
+        let debug = DebugSymbols {
+            format: DebugFormat::Dwarf,
+            path: "scale.elf".into(),
+            functions: BTreeMap::from([(
+                0x1000,
+                DebugEntry {
+                    function: DebugFunction {
+                        name: "convert".into(),
+                        return_type: Some(DebugType::named("void", None, None)),
+                        parameters: parameters
+                            .into_iter()
+                            .map(|(name, ty)| DebugVariable {
+                                name: name.into(),
+                                value_type: Some(ty),
+                                locations: Vec::new(),
+                            })
+                            .collect(),
+                        locals: Vec::new(),
+                        variadic: false,
+                        parameters_known: true,
+                    },
+                    default_calling_convention: true,
+                },
+            )]),
+        };
+        let render = |words: &[u32]| {
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+            let report = analyze(&image, &[], Options::default()).unwrap();
+            decompile_with_debug(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&debug))
+                .unwrap()
+                .to_string()
+        };
+        let iteration = [
+            0xd37e_f448, // lsl x8, x2, #2
+            0xb840_4429, // ldr w9, [x1], #4
+            0xf100_1108, // subs x8, x8, #4
+            0xf800_8409, // str x9, [x0], #8
+            0x54ff_ffa1, // b.ne ldr
+            0xd65f_03c0, // ret
+        ];
+        let guarded: Vec<_> = [0xb400_00c2].into_iter().chain(iteration).collect(); // cbz x2, ret
+        let code = render(&guarded);
+        assert!(
+            code.contains("end = ((count << 2) - 1ULL) / 4 + 1; i < end; i += 1"),
+            "{code}"
+        );
+        assert!(
+            code.contains("__read32((uintptr_t)&src[i])")
+                && code.contains("__write64((uintptr_t)&dst[i],"),
+            "{code}"
+        );
+
+        let rebased: Vec<_> = [
+            0xb400_0102, // cbz x2, ret
+            0xb400_0043, // cbz x3, setup
+            0x9100_2000, // add x0, x0, #8
+        ]
+        .into_iter()
+        .chain(iteration)
+        .collect();
+        let code = render(&rebased);
+        assert!(
+            code.contains("__read32((uintptr_t)&src[i])") && code.contains("__write64(x0 + i * 8,"),
+            "{code}"
+        );
+        assert!(
+            code.contains("x0 = x0 + 8;") && !code.contains("&dst[i]"),
+            "{code}"
+        );
+    }
+
+    #[test]
     fn aarch64_pointer_end_uses_elements_only_for_matching_address_residues() {
         let u32 = DebugType::named("uint32_t", integer(4, false), Some(4));
         let parameters = [

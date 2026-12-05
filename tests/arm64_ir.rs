@@ -269,6 +269,39 @@ fn aarch64_counted_loops_recover_indices_and_preserve_entry_conditions() {
 }
 
 #[test]
+fn aarch64_scaled_countdowns_normalize_only_divisible_byte_counts() {
+    let mut words = [
+        0xb400_00c2, // cbz x2, ret
+        0xd37e_f448, // lsl x8, x2, #2
+        0xb840_4429, // ldr w9, [x1], #4
+        0xf100_1108, // subs x8, x8, #4
+        0xf800_8409, // str x9, [x0], #8
+        0x54ff_ffa1, // b.ne ldr
+        0xd65f_03c0, // ret
+    ];
+    let rendered = arm64_c(&words);
+    let code = rendered.to_string();
+    assert!(
+        code.contains("end = ((arg_2 << 2) - 1ULL) / 4 + 1; i < end; i += 1"),
+        "{code}"
+    );
+    assert!(
+        code.contains("__read32(x1 + i * 4)") && code.contains("__write64(x0 + i * 8,"),
+        "{code}"
+    );
+    assert!(!code.contains("if (i == end)"), "{code}");
+    assert_eq!(rendered.source_aliases[&(BASE + 12)], BASE + 8);
+
+    words[1] = 0xd37f_f848; // lsl x8, x2, #1
+    let code = arm64_c(&words).to_string();
+    assert!(
+        code.contains("end = ((arg_2 << 1)) - 4; ; i += 4")
+            && code.contains("if (i == end) break;"),
+        "{code}"
+    );
+}
+
+#[test]
 fn aarch64_pointer_end_loops_preserve_guards_and_first_iteration() {
     let rendered = arm64_c(&[
         0xaa00_03e9, // mov x9, x0

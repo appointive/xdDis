@@ -85,6 +85,25 @@ impl Counter {
             address: operation.address,
         })
     }
+
+    fn is_scaled_countdown(&self, preheader: &IrBlock) -> bool {
+        if self.width != 64 || !self.subtract || self.step <= 1 || !self.step.is_power_of_two() {
+            return false;
+        }
+        let definition = preheader
+            .operations
+            .iter()
+            .rev()
+            .find(|op| writes(op, self.register));
+        matches!(
+            definition.and_then(|op| op.arm64_effect.as_ref()),
+            Some(Arm64Effect::Compute { operator: "lsl", operands, width: 64, .. })
+                if matches!(operands.as_slice(), [source, Arm64Operand::Immediate { value }]
+                    if bare_register(source, 64).is_some()
+                        && *value >= u64::from(self.step.trailing_zeros())
+                        && *value < 64)
+        )
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -319,9 +338,14 @@ impl Printer<'_> {
                     blocks,
                     live_in,
                     live_after,
-                    &index,
-                    &protected,
-                    Some(bounds.origin),
+                    cursors::CountedIndex {
+                        name: &index,
+                        span: &protected,
+                        absolute_start: Some(bounds.origin),
+                        step: counter.step,
+                    },
+                    ir.entry,
+                    &incoming,
                     &mut omit_before,
                 );
                 if cursors.is_empty() {
@@ -330,6 +354,8 @@ impl Printer<'_> {
             }
             let mut start_capture = None;
             let absolute = range.is_some();
+            let scaled = !absolute && counter.is_scaled_countdown(preheader);
+            let index_step = if scaled { 1 } else { counter.step };
             let (start, stop) = if let Some(bounds) = range {
                 has_nonzero_span |= bounds.nonempty(preheader, ir.entry, &incoming);
                 if let Some(expression) = bounds.capture {
@@ -351,16 +377,28 @@ impl Printer<'_> {
                     blocks,
                     live_in,
                     live_after,
-                    &index,
-                    &span,
-                    None,
+                    cursors::CountedIndex {
+                        name: &index,
+                        span: &span,
+                        absolute_start: None,
+                        step: index_step,
+                    },
+                    ir.entry,
+                    &incoming,
                     &mut omit_before,
                 );
                 ("0".into(), span)
             };
-            let step = counter.step.to_string();
+            let step = index_step.to_string();
             let ty = integer(counter.width, false);
-            let (limit, condition) = if has_nonzero_span {
+            let (limit, condition) = if scaled {
+                // A zero byte count at entry wraps at the first decrement. Subtract
+                // before dividing to include that full cycle in the iteration count.
+                (
+                    format!("({stop} - 1ULL) / {} + 1", counter.step),
+                    format!("{index} < {end}"),
+                )
+            } else if has_nonzero_span {
                 (stop, format!("{index} != {end}"))
             } else {
                 (format!("({stop}) - {step}"), String::new())
@@ -378,7 +416,7 @@ impl Printer<'_> {
             };
             body.extend(iteration_body);
             let origin = latch.exit_address;
-            if !has_nonzero_span {
+            if !scaled && !has_nonzero_span {
                 push(
                     &mut body,
                     origin,
@@ -488,7 +526,7 @@ impl Printer<'_> {
         else {
             return None;
         };
-        if !matches!(*operator, "add" | "sub" | "copy" | "const" | "and")
+        if !matches!(*operator, "add" | "sub" | "copy" | "const" | "and" | "lsl")
             || code
                 .body
                 .iter()

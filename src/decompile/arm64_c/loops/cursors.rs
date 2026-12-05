@@ -23,6 +23,13 @@ pub(super) struct PointerCursors {
     pub(super) omitted: BTreeSet<u64>,
 }
 
+pub(super) struct CountedIndex<'a> {
+    pub(super) name: &'a str,
+    pub(super) span: &'a str,
+    pub(super) absolute_start: Option<Affine>,
+    pub(super) step: u64,
+}
+
 struct Pointer<'a> {
     name: &'a str,
     base: String,
@@ -145,6 +152,17 @@ impl Printer<'_> {
         {
             return Some(pointer);
         }
+        self.parameter_cursor(preheader, base, entry, incoming)
+    }
+
+    fn parameter_cursor(
+        &self,
+        preheader: &IrBlock,
+        base: usize,
+        entry: u64,
+        incoming: &BTreeMap<u64, Vec<&IrBlock>>,
+    ) -> Option<Pointer<'_>> {
+        let reg = Register::General { index: base as u8 };
         if !unchanged_on_entry(preheader, reg, entry, incoming) {
             return None;
         }
@@ -171,9 +189,9 @@ impl Printer<'_> {
         blocks: &BTreeMap<u64, Block>,
         live_in: &BTreeMap<u64, u128>,
         live_after: u128,
-        index: &str,
-        span: &str,
-        start: Option<Affine>,
+        index: CountedIndex<'_>,
+        entry: u64,
+        incoming: &BTreeMap<u64, Vec<&IrBlock>>,
         omitted: &mut BTreeSet<u64>,
     ) -> Vec<Cursor> {
         let LoopTest::Counted(counter) = &iteration.test else {
@@ -191,15 +209,22 @@ impl Printer<'_> {
                 if live_after & register_mask(reg) != 0 || reg == counter.register {
                     return None;
                 }
-                let mut pointer = (!uses(span, &name))
+                let mut pointer = (!uses(index.span, &name))
                     .then(|| {
                         self.initial_cursor(
                             iteration.preheader,
                             &blocks[&iteration.preheader.address],
                             reg,
                             &name,
-                            start.is_some(),
+                            index.absolute_start.is_some(),
                         )
+                        .or_else(|| {
+                            if index.absolute_start.is_some() {
+                                return None;
+                            }
+                            self.parameter_cursor(iteration.preheader, base, entry, incoming)
+                                .filter(|pointer| pointer.element_size.is_some())
+                        })
                     })
                     .flatten();
                 let proof = CursorProof::verify(
@@ -210,8 +235,14 @@ impl Printer<'_> {
                     live_in,
                     live_in.get(&iteration.header).copied().unwrap_or(u128::MAX) | live_after,
                 )?;
-                let cursor =
-                    proof.render(blocks, &name, counter.step, index, &mut pointer, start)?;
+                let cursor = proof.render(
+                    blocks,
+                    &name,
+                    index.step,
+                    index.name,
+                    &mut pointer,
+                    index.absolute_start,
+                )?;
                 Some(with_setup(cursor, pointer, &name, omitted))
             })
             .collect()

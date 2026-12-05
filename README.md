@@ -185,6 +185,8 @@ When a shorter vector loop or a scalar tail starts at a computed element offset,
 
 The C view can also turn a fixed-stride cursor compared with an end pointer into an indexed `for` loop. Matching debug types give accesses such as `src[i]` and `dst[i]`. A single-element stride gets an element bound when the two addresses have provably matching low bits at entry and a guard excludes the empty interval. Other recovered forms keep the unsigned byte-distance test and preserve a post-tested loop's first iteration.
 
+For 64-bit countdowns initialized by shifting a count into bytes, the C view uses an iteration index when the decrement divides every possible initial value. Streams with different element widths can share that index. The bound preserves unsigned wraparound, including the full cycle when the shifted counter starts at zero and the machine still enters the loop.
+
 For fixed AArch64 call frames, the C view can omit verified register saves, frame setup, and stack adjustments. It can place outgoing constants in the call expression and represent independently written outgoing arguments as C variables. The renderer keeps explicit memory when an alias may escape or when code reads a stack area that a callee may overwrite. The disassembly and IR retain the underlying instructions.
 
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.
