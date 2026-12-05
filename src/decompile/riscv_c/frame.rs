@@ -6,25 +6,36 @@ const RA: u32 = 1;
 const SP: u32 = 2;
 const FP: u32 = 8;
 
-/// Recognize a complete leaf frame contained in one returning block. Every
-/// remaining stack reference is expressed relative to the entry stack pointer.
+/// Recognize a complete frame in one returning block. Only register-only ABI
+/// calls may cross the frame, and the live body cannot expose its saved slots.
 pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
-    if block.recovered || !matches!(block.terminator.exit, IrExit::Return { .. }) {
+    let tail = block.terminator.riscv_call.as_ref();
+    if block.recovered || tail.is_none() && !matches!(block.terminator.exit, IrExit::Return { .. })
+    {
         return None;
     }
-    let ops = &block.operations;
-    if ops.len() < 7 {
+    let mut ops = block.operations.as_slice();
+    if let Some(setup) = tail.and_then(|call| call.setup_address)
+        && ops.last().is_some_and(|op| op.address == setup)
+    {
+        ops = &ops[..ops.len() - 1];
+    }
+    if ops.len() < 5 {
         return None;
     }
     let frame = add_immediate(&ops[0], SP, SP, xlen)?.checked_neg()?;
     if frame <= 0 || add_immediate(ops.last()?, SP, SP, xlen)? != frame {
         return None;
     }
-    let saves = &ops[1..3];
-    let restores = &ops[ops.len() - 3..ops.len() - 1];
+    let has_fp = ops.len() >= 7 && add_immediate(&ops[3], FP, SP, xlen) == Some(frame);
+    let saved = if has_fp { &[RA, FP][..] } else { &[RA][..] };
+    let first = 1 + saved.len() + usize::from(has_fp);
+    let end = ops.len() - 1 - saved.len();
+    let saves = &ops[1..1 + saved.len()];
+    let restores = &ops[end..ops.len() - 1];
     let word = i64::from(xlen / 8);
     let mut slots = Vec::new();
-    for register in [RA, FP] {
+    for &register in saved {
         let save = saves.iter().find(|op| matches!(op.riscv_effect,
             Some(Effect::Store { source, base: SP, width, .. }) if source == register && width == xlen))?;
         let slot = save.stack_access?;
@@ -36,22 +47,30 @@ pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
         }
         let restored = restores.iter().any(|op| matches!(op.riscv_effect,
             Some(Effect::Load { destination, base: SP, width, .. }) if destination == register && width == xlen)
-            && op.stack_access == Some(slot));
+            && op.stack_access.is_some_and(|access| access.offset == slot.offset && access.width == slot.width));
         if !restored {
             return None;
         }
         slots.push(slot.offset..slot.offset + word);
     }
-    if slots[0].start < slots[1].end && slots[1].start < slots[0].end {
+    if let [ra, fp] = slots.as_slice()
+        && ra.start < fp.end
+        && fp.start < ra.end
+    {
         return None;
     }
-
-    if add_immediate(&ops[3], FP, SP, xlen)? != frame {
-        return None;
-    }
-    let live = 4..ops.len() - 3;
-    for op in &ops[live.clone()] {
-        let protected = |register| matches!(register, RA | SP | FP);
+    let live = first..end;
+    let mut body = ops[live.clone()].iter().peekable();
+    while let Some(op) = body.next() {
+        if op.riscv_call.is_some()
+            || body
+                .peek()
+                .and_then(|next| next.riscv_call.as_ref())
+                .is_some_and(|call| call.setup_address == Some(op.address))
+        {
+            continue;
+        }
+        let protected = |register| matches!(register, RA | SP) || has_fp && register == FP;
         match op.riscv_effect? {
             Effect::Binary {
                 destination,

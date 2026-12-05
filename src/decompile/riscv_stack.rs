@@ -106,6 +106,9 @@ pub(super) fn annotate(
         let terminal = &mut block.terminator;
         if let Some(instruction) = report.instructions.get(&terminal.address) {
             observed.transfer(&state.abi, instruction);
+            if let Some(call) = &terminal.riscv_call {
+                observed.call(&state.abi, call, terminal.address);
+            }
             if !void
                 && matches!(terminal.exit, IrExit::Return { .. })
                 && riscv::is_abi_return(instruction)
@@ -259,6 +262,13 @@ impl State {
                 }
                 self.spills.clear();
                 self.abi.call();
+                if operation
+                    .riscv_call
+                    .as_ref()
+                    .is_some_and(|call| call.result.is_some())
+                {
+                    self.define(A0, Value::Unknown);
+                }
             }
             None => self.apply_opaque(instruction),
         }

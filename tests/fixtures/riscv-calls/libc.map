@@ -1,0 +1,4 @@
+GLIBC_2.27 {
+    global: strlen;
+    local: *;
+};

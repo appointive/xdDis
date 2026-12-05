@@ -40,16 +40,23 @@ pub(super) fn decompile(
                 .as_ref()
                 .is_some_and(|ty| ty.is_void || scalar(Some(ty), mode))
     });
+    let tail_result = |block: &super::IrBlock| {
+        block
+            .terminator
+            .riscv_call
+            .as_ref()
+            .map(|call| call.result.is_some())
+    };
     let result = if debug
         .and_then(|function| function.return_type.as_ref())
         .is_some_and(|ty| ty.is_void)
+        || debug.is_none() && ir.blocks.len() == 1 && tail_result(&ir.blocks[0]) == Some(false)
     {
         ResultKind::Void
     } else if signature.is_some()
-        || ir
-            .blocks
-            .iter()
-            .any(|block| block.terminator.riscv_result.is_some())
+        || ir.blocks.iter().any(|block| {
+            block.terminator.riscv_result.is_some() || tail_result(block) == Some(true)
+        })
     {
         ResultKind::Integer
     } else {
@@ -194,6 +201,7 @@ struct Printer<'a> {
     register_parameters: BTreeMap<u32, usize>,
     stack_reads: BTreeMap<u64, usize>,
     register_names: BTreeMap<u32, String>,
+    calls: BTreeMap<u64, bool>,
     selectors: BTreeMap<u64, SwitchInput>,
     snapshots: BTreeMap<u64, Vec<u64>>,
     aliases: BTreeMap<u64, u64>,
@@ -218,6 +226,15 @@ impl<'a> Printer<'a> {
             register_parameters: BTreeMap::new(),
             stack_reads: BTreeMap::new(),
             register_names: BTreeMap::new(),
+            calls: ir
+                .blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|operation| {
+                    let call = operation.riscv_call.as_ref()?;
+                    Some((operation.address, call.result.is_some()))
+                })
+                .collect(),
             selectors: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             aliases: BTreeMap::new(),
@@ -225,6 +242,18 @@ impl<'a> Printer<'a> {
             unresolved_conditions: 0,
         };
         if let Some(debug) = signature {
+            let callees: BTreeSet<_> = ir
+                .blocks
+                .iter()
+                .flat_map(|block| {
+                    block
+                        .operations
+                        .iter()
+                        .filter_map(|operation| operation.riscv_call.as_ref())
+                        .chain(block.terminator.riscv_call.as_ref())
+                })
+                .map(|call| call.name.as_str())
+                .collect();
             let mut used = BTreeSet::new();
             for (index, parameter) in debug.parameters.iter().enumerate() {
                 // Reserve machine register and generated names for the pseudocode body.
@@ -233,6 +262,7 @@ impl<'a> Printer<'a> {
                     && !source.starts_with("arg_")
                     && !source.starts_with("__")
                     && source != "result"
+                    && !callees.contains(source.as_str())
                     && !(0..32).any(|register| riscv_gpr(register) == source)
                     && used.insert(source.clone())
                 {
@@ -383,7 +413,14 @@ impl<'a> Printer<'a> {
                 if parameter.name == *name {
                     continue;
                 }
-                initial = format!("({}){}", self.word(), parameter.name);
+                initial = parameter
+                    .source_type
+                    .as_ref()
+                    .and_then(|ty| ty.representation)
+                    .map_or_else(
+                        || parameter.name.clone(),
+                        |ty| self.register_value(ty, &parameter.name),
+                    );
             }
             let variable = Variable {
                 name: name.clone(),
@@ -424,7 +461,9 @@ impl<'a> Printer<'a> {
             .report
             .instructions
             .get(&terminal.address)
-            .filter(|instruction| riscv::is_abi_return(instruction))
+            .filter(|instruction| {
+                terminal.riscv_call.is_some() || riscv::is_abi_return(instruction)
+            })
             .and_then(|_| frame::body(block, self.mode.bitness()))
         {
             let first = operations
@@ -441,6 +480,31 @@ impl<'a> Printer<'a> {
         }
         for (index, operation) in operations.iter().enumerate() {
             self.snapshot(&mut body, operation.address);
+            let following_call = operations.get(index + 1).map_or_else(
+                || {
+                    terminal
+                        .riscv_call
+                        .as_ref()
+                        .map(|call| (terminal.address, call))
+                },
+                |next| next.riscv_call.as_ref().map(|call| (next.address, call)),
+            );
+            if let Some((address, call)) = following_call
+                && call.setup_address == Some(operation.address)
+            {
+                self.alias(operation.address, address);
+                continue;
+            }
+            if fold
+                && index + 1 == operations.len()
+                && let Some(call) = &operation.riscv_call
+                && let Some(value) = &call.result
+            {
+                let expression = self.call_expression(call);
+                result = Some(self.register_value(value.ty, &expression));
+                self.alias(operation.address, terminal.address);
+                continue;
+            }
             if let Some((destination, expression)) = self.assignment(operation) {
                 if fold && destination == A0 && index + 1 == operations.len() {
                     result = Some(self.fold_previous(&mut body, expression, terminal.address));
@@ -468,35 +532,103 @@ impl<'a> Printer<'a> {
         {
             self.snapshot(&mut body, terminal.address);
         }
+        let exit = if let Some(call) = &terminal.riscv_call {
+            let expression = self.call_expression(call);
+            match (&call.result, self.result) {
+                (Some(value), ResultKind::Integer) => {
+                    let same_type = self
+                        .signature
+                        .and_then(|function| function.return_type.as_ref())
+                        .is_some_and(|ty| ty.name() == value.c_type);
+                    if same_type {
+                        Exit::Return(expression)
+                    } else {
+                        Exit::Return(self.return_value(self.register_value(value.ty, &expression)))
+                    }
+                }
+                _ => {
+                    body.push(line(terminal.address, format!("{expression};")));
+                    Exit::Return(if self.result == ResultKind::Void {
+                        String::new()
+                    } else {
+                        "__rv_unknown_result()".into()
+                    })
+                }
+            }
+        } else {
+            self.exit(terminal, result)
+        };
         Block {
             body,
-            exit: self.exit(terminal, result),
+            exit,
             exit_address: terminal.address,
         }
     }
 
     fn synchronize<'b>(&self, blocks: impl Iterator<Item = &'b mut Block>) {
-        let binding = |is_call: bool| {
+        let binding = |is_call: bool,
+                       result: bool,
+                       after: Option<(&BTreeMap<u32, usize>, usize)>| {
             let bindings = self
                 .register_names
                 .iter()
                 .filter(|(register, _)| {
-                    !is_call || matches!(**register, 1 | 5..=7 | 10..=17 | 28..=31)
+                    (!is_call || matches!(**register, 1 | 5..=7 | 10..=17 | 28..=31))
+                        && (!result || **register != A0)
+                })
+                .filter(|(register, _)| {
+                    after.is_none_or(|(last_use, index)| {
+                        last_use.get(register).is_some_and(|last| *last > index)
+                    })
                 })
                 .map(|(register, name)| format!("{register}, &{name}"))
                 .collect::<Vec<_>>();
             (!bindings.is_empty()).then(|| format!("__rv_read_registers({});", bindings.join(", ")))
         };
-        let sync_call = binding(true);
-        let sync_assembly = binding(false);
+        let sync_call = binding(true, false, None);
+        let sync_assembly = binding(false, false, None);
         for block in blocks {
             let before = std::mem::take(&mut block.body);
             block.body.reserve(before.len());
-            for operation in before {
-                let effect = if operation.text.starts_with("__call") {
-                    sync_call.as_ref()
+            let last_use = if let Exit::Return(value) = &block.exit
+                && before.iter().any(|line| {
+                    line.address
+                        .is_some_and(|address| self.calls.contains_key(&address))
+                }) {
+                Some(
+                    self.register_names
+                        .iter()
+                        .filter_map(|(&register, name)| {
+                            if word_offsets(value, name).next().is_some() {
+                                Some((register, before.len()))
+                            } else {
+                                let last = before.iter().rposition(|line| {
+                                    word_offsets(&line.text, name).next().is_some()
+                                })?;
+                                Some((register, last))
+                            }
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            };
+            let mut remaining = before.into_iter().enumerate().peekable();
+            while let Some((index, operation)) = remaining.next() {
+                let known = operation
+                    .address
+                    .filter(|address| {
+                        remaining
+                            .peek()
+                            .is_none_or(|(_, line)| line.address != Some(*address))
+                    })
+                    .and_then(|address| self.calls.get(&address));
+                let effect = if let Some(&result) = known {
+                    binding(true, result, last_use.as_ref().map(|uses| (uses, index)))
+                } else if operation.text.starts_with("__call") {
+                    sync_call.clone()
                 } else if operation.text.starts_with("__asm(") {
-                    sync_assembly.as_ref()
+                    sync_assembly.clone()
                 } else {
                     None
                 };
@@ -504,7 +636,7 @@ impl<'a> Printer<'a> {
                 block.body.push(operation);
                 // Expose unresolved changes of machine registers to later C expressions.
                 if let (Some(effect), Some(address)) = (effect, address) {
-                    block.body.push(line(address, effect.clone()));
+                    block.body.push(line(address, effect));
                 }
             }
         }
@@ -517,6 +649,12 @@ impl<'a> Printer<'a> {
         let Some(previous) = body.last() else {
             return expression;
         };
+        if previous
+            .address
+            .is_some_and(|address| self.calls.contains_key(&address))
+        {
+            return expression;
+        }
         let Some(value) = previous
             .text
             .strip_prefix(&format!("{name} = "))
@@ -533,13 +671,17 @@ impl<'a> Printer<'a> {
             return expression;
         };
         if let Some(address) = previous.address {
-            for alias in self.aliases.values_mut().filter(|alias| **alias == address) {
-                *alias = terminal;
-            }
-            self.aliases.insert(address, terminal);
+            self.alias(address, terminal);
         }
         body.pop();
         folded
+    }
+
+    fn alias(&mut self, from: u64, to: u64) {
+        for alias in self.aliases.values_mut().filter(|alias| **alias == from) {
+            *alias = to;
+        }
+        self.aliases.insert(from, to);
     }
 
     fn snapshot(&mut self, body: &mut Vec<Line>, address: u64) {
@@ -628,6 +770,17 @@ impl<'a> Printer<'a> {
     }
 
     fn statement(&mut self, operation: &IrOperation) -> String {
+        if let Some(call) = &operation.riscv_call {
+            let mut expression = self.call_expression(call);
+            if let Some(value) = &call.result {
+                expression = format!(
+                    "{} = {}",
+                    self.register(value.register),
+                    self.register_value(value.ty, &expression)
+                );
+            }
+            return format!("{expression};");
+        }
         if let Some(Effect::Store {
             source,
             base,
@@ -659,6 +812,50 @@ impl<'a> Printer<'a> {
             }
         }
         format!("__asm({:?});", instruction.text)
+    }
+
+    fn call_expression(&mut self, call: &super::RiscVCall) -> String {
+        let args = call
+            .arguments
+            .iter()
+            .map(|argument| {
+                let register = self.register(argument.register);
+                if argument.ty.is_pointer() {
+                    format!("({})(uintptr_t){register}", argument.c_type)
+                } else if argument.ty != ValueType::Unsigned(self.mode.bitness()) {
+                    format!("({}){register}", argument.c_type)
+                } else {
+                    register
+                }
+            })
+            .collect::<Vec<_>>();
+        format!("{}({})", call.name, args.join(", "))
+    }
+
+    fn register_value(&self, ty: ValueType, expression: &str) -> String {
+        if ty.is_pointer() {
+            format!("(uintptr_t)({expression})")
+        } else if self.mode.bitness() == 64 && ty == ValueType::Unsigned(32) {
+            // The integer ABI sign-extends 32-bit results and arguments on RV64.
+            format!("(int64_t)(int32_t)({expression})")
+        } else {
+            expression.into()
+        }
+    }
+
+    fn return_value(&self, value: String) -> String {
+        let Some(ty) = self
+            .signature
+            .and_then(|function| function.return_type.as_ref())
+        else {
+            return value;
+        };
+        let pointer_cast = if ty.representation.is_some_and(ValueType::is_pointer) {
+            "(uintptr_t)"
+        } else {
+            ""
+        };
+        format!("({}){pointer_cast}({value})", ty.name())
     }
 
     fn binary(&mut self, operator: Operator, left: u32, right: Operand, width: u32) -> String {
@@ -777,9 +974,7 @@ impl<'a> Printer<'a> {
                     ResultKind::Unknown => "__rv_unknown_result()".into(),
                     ResultKind::Integer => {
                         let value = result.unwrap_or_else(|| self.register(A0));
-                        self.signature
-                            .and_then(|function| function.return_type.as_ref())
-                            .map_or(value.clone(), |ty| format!("({})({value})", ty.name()))
+                        self.return_value(value)
                     }
                 };
                 Exit::Return(result)

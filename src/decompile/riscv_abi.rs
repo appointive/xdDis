@@ -1,5 +1,5 @@
 use super::{
-    IrOperation, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
+    IrOperation, RiscVCall, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
     RiscVIntegerOperator as Operator,
 };
 use crate::decode::{Instruction, riscv, riscv_gpr};
@@ -156,6 +156,9 @@ impl Observations {
         xlen: u32,
     ) {
         let address = operation.address;
+        if let Some(call) = &operation.riscv_call {
+            self.call(state, call, address);
+        }
         match operation.riscv_effect {
             Some(Effect::Binary {
                 destination,
@@ -207,6 +210,12 @@ impl Observations {
         }
         if let Some((base, _)) = riscv::indirect_register(instruction) {
             self.register(state, base, instruction.address);
+        }
+    }
+
+    pub fn call(&mut self, state: &AbiState, call: &RiscVCall, address: u64) {
+        for argument in &call.arguments {
+            self.register(state, argument.register, address);
         }
     }
 

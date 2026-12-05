@@ -1,6 +1,6 @@
 use super::{
-    Abi, Exit, RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, lift, lift_x86,
-    recovered_addresses, riscv_ir, riscv_stack,
+    Abi, Exit, RiscVCall, RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, lift,
+    lift_x86, recovered_addresses, riscv_calls, riscv_ir, riscv_stack,
 };
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
@@ -65,11 +65,16 @@ pub struct IrOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_effect: Option<RiscVIntegerEffect>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub riscv_call: Option<RiscVCall>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stack_access: Option<RiscVStackAccess>,
 }
 
 impl IrOperation {
     pub fn display_text(&self) -> Cow<'_, str> {
+        if let Some(call) = &self.riscv_call {
+            return Cow::Owned(format!("{}  // {call}", self.text));
+        }
         match self.stack_access {
             Some(access) => Cow::Owned(format!("{}  // {access}", self.text)),
             None => Cow::Borrowed(&self.text),
@@ -84,10 +89,15 @@ pub struct IrTerminator {
     pub exit: IrExit,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_result: Option<RiscVResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub riscv_call: Option<RiscVCall>,
 }
 
 impl IrTerminator {
     pub fn display_text(&self) -> String {
+        if let Some(call) = &self.riscv_call {
+            return format!("{}  // Tail call {} {call}", self.exit, call.name);
+        }
         let mut text = self.exit.to_string();
         if let Some(result) = self.riscv_result {
             text.push_str("  // Integer result candidate ");
@@ -185,6 +195,7 @@ pub fn lift_ir(
                             text: format_operation(&line.text, flow),
                             indirect_call: None,
                             riscv_effect: None,
+                            riscv_call: None,
                             stack_access: None,
                         }
                     })
@@ -238,6 +249,7 @@ pub fn lift_ir(
                         address: block.exit_address,
                         exit,
                         riscv_result: None,
+                        riscv_call: None,
                     },
                 }
             })
@@ -257,6 +269,7 @@ pub fn lift_ir(
     };
     blocks.sort_unstable_by_key(|block| block.address);
     let riscv_inputs = if mode.is_riscv() {
+        riscv_calls::annotate(report, mode, &mut blocks, symbols);
         let void = debug
             .and_then(|function| function.return_type.as_ref())
             .is_some_and(|ty| ty.is_void);
@@ -282,6 +295,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             terminator: IrTerminator {
                 address,
                 riscv_result: None,
+                riscv_call: None,
                 exit: IrExit::DecodeGap {
                     resume_at: *resume_at,
                     method: *method,
@@ -391,6 +405,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             text,
             indirect_call: indirect_call.cloned(),
             riscv_effect,
+            riscv_call: None,
             stack_access: None,
         });
     }
@@ -407,6 +422,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             address: last,
             exit,
             riscv_result: None,
+            riscv_call: None,
         },
     }
 }

@@ -121,7 +121,6 @@ fn integer_class(ty: &DebugType) -> Option<ValueType> {
 }
 
 fn crt_signature(import: &Import, abi: Abi) -> Option<Signature> {
-    use ValueType::{Pointer, Signed, TypedPointer, Unsigned};
     let trusted = match abi {
         Abi::WindowsX64 => {
             let library = import.library.to_ascii_lowercase();
@@ -130,20 +129,27 @@ fn crt_signature(import: &Import, abi: Abi) -> Option<Signature> {
                 "msvcrt.dll" | "ucrtbase.dll" | "ucrtbased.dll"
             ) || library.starts_with("api-ms-win-crt-") && library.ends_with(".dll")
         }
-        Abi::SystemV64 => {
-            import.function == Some(true)
-                && import.library == "libc.so.6"
-                && import
-                    .version
-                    .as_deref()
-                    .is_some_and(|version| version.starts_with("GLIBC_"))
-        }
+        Abi::SystemV64 => is_glibc_import(import),
         _ => false,
     };
     if !trusted {
         return None;
     }
-    const SIZE: (ValueType, &str) = (Unsigned(64), "size_t");
+    libc_signature(&import.name, 64)
+}
+
+pub(super) fn is_glibc_import(import: &Import) -> bool {
+    import.function == Some(true)
+        && import.library == "libc.so.6"
+        && import
+            .version
+            .as_deref()
+            .is_some_and(|version| version.starts_with("GLIBC_"))
+}
+
+pub(super) fn libc_signature(name: &str, word: u32) -> Option<Signature> {
+    use ValueType::{Pointer, Signed, TypedPointer, Unsigned};
+    let size = (Unsigned(word), "size_t");
     const INT: (ValueType, &str) = (Signed(32), "int32_t");
     const PTR: (ValueType, &str) = (Pointer, "void *");
     const fn read_only(pointee: Pointee) -> ValueType {
@@ -155,19 +161,19 @@ fn crt_signature(import: &Import, abi: Abi) -> Option<Signature> {
     const CONST_PTR: (ValueType, &str) = (read_only(Pointee::Void), "const void *");
     const STR: (ValueType, &str) = (read_only(Pointee::Char), "const char *");
     const WSTR: (ValueType, &str) = (read_only(Pointee::Wchar), "const wchar_t *");
-    let (params, result): (&[(ValueType, &str)], Option<ValueType>) = match import.name.as_str() {
-        "strlen" => (&[STR], Some(Unsigned(64))),
-        "strnlen" => (&[STR, SIZE], Some(Unsigned(64))),
-        "wcslen" => (&[WSTR], Some(Unsigned(64))),
-        "wcsnlen" => (&[WSTR, SIZE], Some(Unsigned(64))),
+    let (params, result): (&[(ValueType, &str)], Option<ValueType>) = match name {
+        "strlen" => (&[STR], Some(size.0)),
+        "strnlen" => (&[STR, size], Some(size.0)),
+        "wcslen" => (&[WSTR], Some(size.0)),
+        "wcsnlen" => (&[WSTR, size], Some(size.0)),
         "strcmp" => (&[STR, STR], Some(Signed(32))),
-        "strncmp" => (&[STR, STR, SIZE], Some(Signed(32))),
-        "memcpy" | "memmove" => (&[PTR, CONST_PTR, SIZE], Some(Pointer)),
-        "memset" => (&[PTR, INT, SIZE], Some(Pointer)),
-        "memcmp" => (&[CONST_PTR, CONST_PTR, SIZE], Some(Signed(32))),
-        "malloc" => (&[SIZE], Some(Pointer)),
-        "calloc" => (&[SIZE, SIZE], Some(Pointer)),
-        "realloc" => (&[PTR, SIZE], Some(Pointer)),
+        "strncmp" => (&[STR, STR, size], Some(Signed(32))),
+        "memcpy" | "memmove" => (&[PTR, CONST_PTR, size], Some(Pointer)),
+        "memset" => (&[PTR, INT, size], Some(Pointer)),
+        "memcmp" => (&[CONST_PTR, CONST_PTR, size], Some(Signed(32))),
+        "malloc" => (&[size], Some(Pointer)),
+        "calloc" => (&[size, size], Some(Pointer)),
+        "realloc" => (&[PTR, size], Some(Pointer)),
         "free" => (&[PTR], None),
         _ => return None,
     };
