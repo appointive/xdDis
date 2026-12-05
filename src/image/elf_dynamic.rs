@@ -254,7 +254,9 @@ pub(super) fn arm64_code_pointers(
         .collect())
 }
 
-pub(super) fn arm64_readonly_ranges(file: &ElfFile64<'_>) -> Vec<std::ops::Range<u64>> {
+pub(super) fn readonly_ranges<Elf: FileHeader<Endian = Endianness>>(
+    file: &ElfFile<'_, Elf>,
+) -> Vec<std::ops::Range<u64>> {
     let Ok(tables) = Tables::read(file) else {
         return Vec::new();
     };
@@ -274,8 +276,9 @@ pub(super) fn arm64_readonly_ranges(file: &ElfFile64<'_>) -> Vec<std::ops::Range
             {
                 return None;
             }
-            let start = segment.p_vaddr(endian);
-            let size = segment.p_filesz(endian).min(segment.p_memsz(endian));
+            let start: u64 = segment.p_vaddr(endian).into();
+            let file_size: u64 = segment.p_filesz(endian).into();
+            let size = file_size.min(segment.p_memsz(endian).into());
             Some(start..start.checked_add(size)?)
         })
         .collect()

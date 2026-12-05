@@ -28,6 +28,14 @@ const ARM64_PE: &[u8] = include_bytes!("fixtures/arm64-switch/switch-arm64.dll")
 // -mmacosx-version-min=11.0 -O2 -ffreestanding -c. Link again with the same
 // target and deployment version, using -nostdlib -dynamiclib -s.
 const ARM64_MACHO: &[u8] = include_bytes!("fixtures/arm64-switch/switch-arm64.dylib");
+// Compile elf-imports/switch-arm64.c and arm64-switch/handlers.c with
+// zig cc -target riscv{32,64}-linux-gnu -nostdlib -O2 -ffreestanding -fPIC -c.
+// For the uncompressed fixture add -mcpu=generic_rv64-c to both compilations.
+// zig ld.lld -shared -s --no-relax switch.o handlers.o -o switch.so
+const RISCV32: &[u8] = include_bytes!("fixtures/riscv-switch/switch-rv32.so");
+const RISCV64: &[u8] = include_bytes!("fixtures/riscv-switch/switch-rv64.so");
+const RISCV64_UNCOMPRESSED: &[u8] =
+    include_bytes!("fixtures/riscv-switch/switch-rv64-uncompressed.so");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -44,6 +52,157 @@ fn file_offset(image: &Image<'_>, address: u64) -> usize {
         .find(|region| (region.address..region.address + region.file_size).contains(&address))
         .unwrap();
     (region.file_offset.unwrap() + address - region.address) as usize
+}
+
+#[test]
+fn recovers_riscv_switches_with_and_without_compressed_instructions() {
+    for (bytes, mode, normalization_offset, jump_size) in [
+        (RISCV32, Mode::RiscV32, 8, 2),
+        (RISCV64, Mode::RiscV64, 8, 2),
+        (RISCV64_UNCOMPRESSED, Mode::RiscV64, 16, 4),
+    ] {
+        let image = Image::parse_as(bytes, Some(mode)).unwrap();
+        let entry = image.resolve("dispatch_event").unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        assert_eq!(report.jump_tables.len(), 1, "{mode:?}");
+        let (&jump, table) = report.jump_tables.first_key_value().unwrap();
+        assert_eq!(report.instructions[&jump].bytes.len(), jump_size);
+        assert_eq!(table.case_targets.len(), 26);
+        assert_eq!(table.case_targets[0], table.case_targets[2]);
+        assert_eq!(table.case_targets[5], table.default_target);
+        let selector = table.selector.as_ref().unwrap();
+        assert_eq!(selector.register, "a0");
+        assert_eq!(selector.before, entry + normalization_offset);
+        assert_eq!(selector.first_case, 9);
+        let dispatch = report.blocks.range(..=jump).next_back().unwrap().1;
+        let successors: std::collections::BTreeSet<_> = dispatch
+            .successors
+            .iter()
+            .map(|edge| {
+                assert_eq!(edge.kind, EdgeKind::Case);
+                edge.target
+            })
+            .collect();
+        assert_eq!(successors, table.case_targets.iter().copied().collect());
+        assert!(successors.is_subset(&report.reachable_blocks(entry).into_iter().collect()));
+        for target in successors {
+            assert!(report.references_to(target).iter().any(|reference| {
+                reference.source == jump && reference.kind == ReferenceKind::Branch
+            }));
+        }
+        assert!(report.references_to(table.address).iter().any(|reference| {
+            reference.source == jump && reference.kind == ReferenceKind::Memory
+        }));
+        let ir = lift_ir(&report, mode, entry, Abi::Unknown, None).unwrap();
+        assert!(
+            matches!(&ir.blocks[0].terminator.exit, IrExit::Branch { condition, taken, .. }
+            if condition == &format!("ult.{} a2, a0", mode.bitness()) && *taken == table.default_target)
+        );
+        assert!(ir.blocks.iter().any(|block| {
+            block.terminator.address == jump
+                && matches!(&block.terminator.exit, IrExit::Switch { selector: Some(selector), case_targets, default_target, .. }
+                    if selector.first_case == 9 && case_targets == &table.case_targets && *default_target == table.default_target)
+        }));
+        assert!(
+            ir.to_string()
+                .contains(&format!("34:bb_{:x}", table.case_targets[25]))
+        );
+    }
+}
+
+#[test]
+fn riscv_ir_lifts_compressed_branch_operands() {
+    for (encoding, predicate) in [(0xc111u16, "eq"), (0xe111, "ne")] {
+        let code = [encoding, 0x8082, 0x8082].map(u16::to_le_bytes).concat();
+        let image = Image::raw(&code, Mode::RiscV64, BASE).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let ir = lift_ir(&report, Mode::RiscV64, BASE, Abi::Unknown, None).unwrap();
+        assert!(
+            matches!(&ir.blocks[0].terminator.exit, IrExit::Branch { condition, taken, other }
+            if condition == &format!("{predicate}.64 a0, zero") && *taken == BASE + 4 && *other == BASE + 2)
+        );
+    }
+}
+
+#[test]
+fn riscv_switch_rejects_signed_guards_writable_tables_and_bypassed_bounds() {
+    use object::{
+        LittleEndian, elf,
+        read::elf::{FileHeader, ProgramHeader},
+    };
+
+    let image = Image::parse(RISCV64).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let (&jump, table) = report.jump_tables.first_key_value().unwrap();
+    let dispatch = *report.blocks.range(..=jump).next_back().unwrap().0;
+    let bypassed = analyze(&image, &[dispatch], Options::default()).unwrap();
+    assert!(bypassed.jump_tables.is_empty());
+
+    let mut signed = RISCV64.to_vec();
+    let branch = file_offset(&image, dispatch - 4);
+    signed[branch + 1] &= !0x20; // BLTU becomes BLT.
+    let signed = analyze(&Image::parse(&signed).unwrap(), &[], Options::default()).unwrap();
+    assert!(signed.jump_tables.is_empty());
+
+    let mut invalid_slot = RISCV64.to_vec();
+    let slot = file_offset(&image, table.address);
+    invalid_slot[slot..slot + 4].copy_from_slice(&0x7fff_ffff_i32.to_le_bytes());
+    let invalid = analyze(
+        &Image::parse(&invalid_slot).unwrap(),
+        &[],
+        Options::default(),
+    )
+    .unwrap();
+    assert!(invalid.jump_tables.is_empty());
+
+    let header = elf::FileHeader64::<LittleEndian>::parse(RISCV64).unwrap();
+    let segments = header.program_headers(LittleEndian, RISCV64).unwrap();
+    let index = segments
+        .iter()
+        .position(|segment| {
+            let start = segment.p_vaddr(LittleEndian);
+            segment.p_type(LittleEndian) == elf::PT_LOAD
+                && (start..start + segment.p_filesz(LittleEndian)).contains(&table.address)
+        })
+        .unwrap();
+    let flags = header.e_phoff.get(LittleEndian) as usize
+        + index * usize::from(header.e_phentsize.get(LittleEndian))
+        + 4;
+    let mut writable = RISCV64.to_vec();
+    writable[flags] |= elf::PF_W as u8;
+    let writable = analyze(&Image::parse(&writable).unwrap(), &[], Options::default()).unwrap();
+    assert!(writable.jump_tables.is_empty());
+}
+
+#[test]
+fn riscv_switch_checkpoint_resumes_after_discovery() {
+    let bytes = without_sections(RISCV64);
+    let image = Image::parse(&bytes).unwrap();
+    let full = analyze(&image, &[], Options::default()).unwrap();
+    assert_eq!(full.jump_tables.len(), 1);
+    let options = Options {
+        max_instructions: full.instructions.len() - 1,
+        ..Options::default()
+    };
+    let (_, saved) = analyze_incremental(&image, &[], options, None, |_| Ok(())).unwrap();
+    let stored = serde_json::to_value(saved.unwrap()).unwrap();
+    assert!(stored["jump_tables"]["batches_started"].as_u64().unwrap() >= 1);
+    let saved: Checkpoint = serde_json::from_value(stored).unwrap();
+    let (resumed, next) =
+        analyze_incremental(&image, &[], Options::default(), Some(&saved), |_| Ok(())).unwrap();
+    assert!(next.is_none());
+    let expected = serde_json::to_value(full).unwrap();
+    let actual = serde_json::to_value(resumed).unwrap();
+    for (field, expected) in expected.as_object().unwrap() {
+        if let (Some(expected), Some(actual)) = (expected.as_object(), actual[field].as_object()) {
+            assert_eq!(actual.len(), expected.len(), "{field}");
+            for (key, value) in expected {
+                assert_eq!(&actual[key], value, "{field}.{key}");
+            }
+        } else {
+            assert_eq!(&actual[field], expected, "{field}");
+        }
+    }
 }
 
 #[test]

@@ -181,7 +181,7 @@ impl State {
                     .zip(self.offset(offset))
                     .map(|(base, offset)| base.wrapping_add(offset));
                 let value = address
-                    .and_then(|address| image.arm64_readonly_data(address, usize::from(bytes)))
+                    .and_then(|address| image.readonly_data(address, usize::from(bytes)))
                     .map(|data| {
                         let mut raw = [0; 8];
                         raw[..data.len()].copy_from_slice(data);

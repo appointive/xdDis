@@ -105,7 +105,7 @@ pub struct Image<'a> {
     #[serde(skip)]
     pub(crate) arm64_code_pointers: BTreeMap<u64, u64>,
     #[serde(skip)]
-    arm64_readonly_ranges: Vec<std::ops::Range<u64>>,
+    readonly_ranges: Vec<std::ops::Range<u64>>,
     #[serde(skip)]
     code_regions: Vec<usize>,
     #[serde(skip)]
@@ -186,24 +186,30 @@ impl<'a> Image<'a> {
             function_starts: Vec::new(),
             warnings: Vec::new(),
             arm64_code_pointers: BTreeMap::new(),
-            arm64_readonly_ranges: Vec::new(),
+            readonly_ranges: Vec::new(),
             code_regions: Vec::new(),
             ebpf_relocations: None,
         };
         image.index_code()?;
         image.entry = entry.filter(|&address| image.code_at(address).is_some());
         image.load_metadata(&file);
-        if mode == Mode::Arm64 {
+        if mode == Mode::Arm64 || mode.is_riscv() {
             let readonly = match &file {
-                object::File::Elf64(file) => Ok(elf_dynamic::arm64_readonly_ranges(file)),
-                object::File::Pe64(file) => arm64_data::pe_readonly(file, image.base),
-                object::File::MachO64(file) => arm64_data::macho_readonly(file),
+                object::File::Elf32(file) => Ok(elf_dynamic::readonly_ranges(file)),
+                object::File::Elf64(file) => Ok(elf_dynamic::readonly_ranges(file)),
+                object::File::Pe64(file) if mode == Mode::Arm64 => {
+                    arm64_data::pe_readonly(file, image.base)
+                }
+                object::File::MachO64(file) if mode == Mode::Arm64 => {
+                    arm64_data::macho_readonly(file)
+                }
                 _ => Ok(Vec::new()),
             };
             match readonly {
-                Ok(ranges) => image.arm64_readonly_ranges = ranges,
+                Ok(ranges) => image.readonly_ranges = ranges,
                 Err(error) => image.warnings.push(format!(
-                    "could not validate AArch64 read-only data: {error}"
+                    "could not validate {} read-only data: {error}",
+                    mode.label()
                 )),
             }
         }
@@ -262,7 +268,7 @@ impl<'a> Image<'a> {
             function_starts: Vec::new(),
             warnings: Vec::new(),
             arm64_code_pointers: BTreeMap::new(),
-            arm64_readonly_ranges: Vec::new(),
+            readonly_ranges: Vec::new(),
             code_regions: Vec::new(),
             ebpf_relocations: None,
         };
@@ -526,9 +532,9 @@ impl<'a> Image<'a> {
         region.code(address)?.get(..size)
     }
 
-    pub(crate) fn arm64_readonly_data(&self, address: u64, size: usize) -> Option<&'a [u8]> {
+    pub(crate) fn readonly_data(&self, address: u64, size: usize) -> Option<&'a [u8]> {
         let end = address.checked_add(size as u64)?;
-        self.arm64_readonly_ranges
+        self.readonly_ranges
             .iter()
             .any(|range| range.start <= address && end <= range.end)
             .then(|| self.file_data_at(address, size))

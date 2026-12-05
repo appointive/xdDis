@@ -2,7 +2,7 @@ use super::{Abi, Exit, lift, lift_x86, recovered_addresses};
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
     debug::DebugSymbols,
-    decode::Flow,
+    decode::{Flow, Instruction, riscv, riscv_gpr},
     image::Mode,
 };
 use serde::Serialize;
@@ -306,7 +306,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                         },
                     },
                     Flow::Conditional { target } => IrExit::Branch {
-                        condition: format!("machine_condition({:?})", instruction.text),
+                        condition: branch_condition(mode, instruction),
                         taken: target,
                         other: instruction.fallthrough(mode),
                     },
@@ -338,6 +338,21 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             exit,
         },
     }
+}
+
+fn branch_condition(mode: Mode, instruction: &Instruction) -> String {
+    if mode.is_riscv() {
+        if let Some((lhs, rhs, comparison)) = riscv::branch_comparison(instruction) {
+            return format!(
+                "{}.{} {}, {}",
+                comparison.condition(),
+                mode.bitness(),
+                riscv_gpr(lhs),
+                riscv_gpr(rhs)
+            );
+        }
+    }
+    format!("machine_condition({:?})", instruction.text)
 }
 
 fn format_operation(statement: &str, flow: Option<Flow>) -> String {

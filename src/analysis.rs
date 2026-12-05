@@ -14,6 +14,7 @@ mod imports;
 mod indirect_calls;
 mod jump_table;
 mod resync;
+mod riscv_switches;
 mod selector_ranges;
 
 pub use checkpoint_delta::CheckpointDelta;
@@ -21,6 +22,10 @@ pub use checkpoint_delta::CheckpointDelta;
 pub const DEFAULT_INSTRUCTION_LIMIT: usize = 250_000;
 const CHECKPOINT_VERSION: u32 = 1;
 const JUMP_TABLE_BATCH_LIMIT: usize = 8;
+
+fn supports_jump_tables(mode: Mode) -> bool {
+    matches!(mode, Mode::X64 | Mode::Arm64) || mode.is_riscv()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -699,11 +704,10 @@ fn run_analysis(
         None
     };
     progress(analyzer.progress(Phase::BuildingBlocks, limit), None)?;
-    analyzer.confirm_paired_transfers();
     analyzer.build_blocks();
     let mut scan = scan.unwrap_or_default();
     let mut tables = Vec::new();
-    if matches!(image.mode, Mode::X64 | Mode::Arm64) {
+    if supports_jump_tables(image.mode) {
         progress(analyzer.progress(Phase::RecoveringJumpTables, limit), None)?;
         let (table_checkpoint, candidates) =
             analyzer.resolve_jump_tables(options, &mut scan, keep_checkpoint, progress)?;
@@ -711,6 +715,14 @@ fn run_analysis(
         if table_checkpoint.is_some() {
             saved = table_checkpoint;
         }
+    }
+    if !analyzer.paired_transfers.is_empty() {
+        // A newly discovered case can enter at the JALR and bypass its AUIPC.
+        // Confirm pairs after the case entries are known, then recheck the
+        // switch guards against any direct edges the pairs introduced.
+        analyzer.confirm_paired_transfers();
+        analyzer.build_blocks();
+        tables = analyzer.find_jump_tables(&scan);
     }
     if !image.arm64_code_pointers.is_empty() {
         let call_checkpoint = analyzer.resolve_indirect_calls(
@@ -894,7 +906,7 @@ impl Analyzer<'_, '_> {
                         Flow::Call { target: Some(_) } | Flow::Jump { target: Some(_) }
                     )
             }) && checkpoint.jump_tables.as_ref().is_none_or(|scan| {
-                matches!(self.image.mode, Mode::X64 | Mode::Arm64)
+                supports_jump_tables(self.image.mode)
                     && (1..=JUMP_TABLE_BATCH_LIMIT).contains(&scan.batches_started)
                     && scan.case_entries.iter().copied().all(executable)
                     && scan.arm64_case_origins.iter().all(|(target, origins)| {
@@ -994,15 +1006,18 @@ impl Analyzer<'_, '_> {
     }
 
     fn find_jump_tables(&self, scan: &JumpTableScan) -> Vec<jump_table::Candidate> {
-        if self.image.mode == Mode::Arm64 {
-            arm64_switches::find(
+        match self.image.mode {
+            Mode::Arm64 => arm64_switches::find(
                 self.image,
                 &self.report,
                 &scan.case_entries,
                 &scan.arm64_case_origins,
-            )
-        } else {
-            jump_table::find(self.image, &self.report, &scan.case_entries)
+            ),
+            Mode::RiscV32 | Mode::RiscV64 => {
+                riscv_switches::find(self.image, &self.report, &scan.case_entries)
+            }
+            Mode::X64 => jump_table::find(self.image, &self.report, &scan.case_entries),
+            _ => Vec::new(),
         }
     }
 
