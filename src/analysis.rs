@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound::{Excluded, Unbounded};
 
 mod arm64_returns;
+mod arm64_switches;
 mod checkpoint_delta;
 mod imports;
 mod indirect_calls;
@@ -138,8 +139,28 @@ pub struct JumpTable {
     pub default_target: u64,
     /// One destination per zero-based table index, including repeated destinations.
     pub case_targets: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<JumpTableSelector>,
     #[serde(skip)]
-    pub(crate) guard: SwitchGuard,
+    pub(crate) guard: Option<SwitchGuard>,
+}
+
+impl JumpTable {
+    pub fn label(&self) -> String {
+        let first = self
+            .selector
+            .as_ref()
+            .map_or(0, |selector| selector.first_case);
+        let last = first + self.case_targets.len() as i64 - 1;
+        format!("Cases {first}–{last} · default {:#x}", self.default_target)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JumpTableSelector {
+    pub register: String,
+    pub before: u64,
+    pub first_case: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -656,14 +677,13 @@ fn run_analysis(
     progress(analyzer.progress(Phase::BuildingBlocks, limit), None)?;
     analyzer.confirm_paired_transfers();
     analyzer.build_blocks();
-    if image.mode == Mode::X64 {
+    let mut scan = scan.unwrap_or_default();
+    let mut tables = Vec::new();
+    if matches!(image.mode, Mode::X64 | Mode::Arm64) {
         progress(analyzer.progress(Phase::RecoveringJumpTables, limit), None)?;
-        let table_checkpoint = analyzer.resolve_jump_tables(
-            options,
-            scan.unwrap_or_default(),
-            keep_checkpoint,
-            progress,
-        )?;
+        let (table_checkpoint, candidates) =
+            analyzer.resolve_jump_tables(options, &mut scan, keep_checkpoint, progress)?;
+        tables = candidates;
         if table_checkpoint.is_some() {
             saved = table_checkpoint;
         }
@@ -673,11 +693,15 @@ fn run_analysis(
             options,
             !matches!(start, AnalysisStart::Restore(_)),
             keep_checkpoint,
+            &mut scan,
+            tables,
             progress,
         )?;
         if call_checkpoint.is_some() {
             saved = call_checkpoint;
         }
+    } else {
+        analyzer.publish_jump_tables(&scan, tables);
     }
     progress(analyzer.progress(Phase::Finalizing, limit), None)?;
     if !image.mode.is_x86() {
@@ -846,7 +870,7 @@ impl Analyzer<'_, '_> {
                         Flow::Call { target: Some(_) } | Flow::Jump { target: Some(_) }
                     )
             }) && checkpoint.jump_tables.as_ref().is_none_or(|scan| {
-                self.image.mode == Mode::X64
+                matches!(self.image.mode, Mode::X64 | Mode::Arm64)
                     && (1..=JUMP_TABLE_BATCH_LIMIT).contains(&scan.batches_started)
                     && scan.case_entries.iter().copied().all(executable)
             }),
@@ -879,13 +903,18 @@ impl Analyzer<'_, '_> {
     fn resolve_jump_tables(
         &mut self,
         options: Options,
-        mut scan: JumpTableScan,
+        scan: &mut JumpTableScan,
         keep_checkpoint: bool,
         progress: &mut Observer<'_>,
-    ) -> Result<Option<Checkpoint>> {
+    ) -> Result<(Option<Checkpoint>, Vec<jump_table::Candidate>)> {
         let limit = options.max_instructions;
         let mut saved = None;
-        let mut tables = jump_table::find(self.image, &self.report, &scan.case_entries);
+        let find = if self.image.mode == Mode::Arm64 {
+            arm64_switches::find
+        } else {
+            jump_table::find
+        };
+        let mut tables = find(self.image, &self.report, &scan.case_entries);
         // Recover nested tables in batches. Recheck proof of dispatch bounds after
         // newly discovered blocks can introduce other entries into a dispatch.
         while scan.batches_started < JUMP_TABLE_BATCH_LIMIT {
@@ -902,22 +931,39 @@ impl Analyzer<'_, '_> {
                 break;
             }
             scan.batches_started += 1;
-            self.visit(options, Some(&scan), progress)?;
+            self.visit(options, Some(scan), progress)?;
             if keep_checkpoint && self.report.is_partial() {
-                saved = Some(self.checkpoint(options.syntax, Some(&scan), None));
+                saved = Some(self.checkpoint(options.syntax, Some(scan), None));
             }
             progress(self.progress(Phase::RecoveringJumpTables, limit), None)?;
             self.build_blocks();
-            tables = jump_table::find(self.image, &self.report, &scan.case_entries);
+            tables = find(self.image, &self.report, &scan.case_entries);
         }
-        scan.case_entries.extend(
-            tables
-                .iter()
-                .flat_map(|candidate| candidate.table.case_targets.iter().copied()),
-        );
+        Ok((saved, tables))
+    }
+
+    fn publish_jump_tables(&mut self, scan: &JumpTableScan, tables: Vec<jump_table::Candidate>) {
+        let case_entries: BTreeSet<_> = scan
+            .case_entries
+            .iter()
+            .copied()
+            .chain(
+                tables
+                    .iter()
+                    .flat_map(|candidate| candidate.table.case_targets.iter().copied()),
+            )
+            .collect();
         for candidate in tables {
-            if scan.case_entries.contains(&candidate.dispatch)
-                || scan.case_entries.contains(&candidate.guard_branch)
+            let guard = &self.report.blocks[&candidate.guard_block];
+            let dispatch = &self.report.blocks[&candidate.dispatch];
+            if case_entries
+                .range((Excluded(guard.address), Excluded(guard.end)))
+                .next()
+                .is_some()
+                || case_entries
+                    .range(dispatch.address..dispatch.end)
+                    .next()
+                    .is_some()
             {
                 continue;
             }
@@ -940,7 +986,6 @@ impl Analyzer<'_, '_> {
                 .collect();
             self.report.jump_tables.insert(jump, candidate.table);
         }
-        Ok(saved)
     }
 
     fn resolve_indirect_calls(
@@ -948,6 +993,8 @@ impl Analyzer<'_, '_> {
         options: Options,
         may_decode: bool,
         keep_checkpoint: bool,
+        scan: &mut JumpTableScan,
+        mut tables: Vec<jump_table::Candidate>,
         progress: &mut Observer<'_>,
     ) -> Result<Option<Checkpoint>> {
         let limit = options.max_instructions;
@@ -971,11 +1018,18 @@ impl Analyzer<'_, '_> {
                     }
                 }
                 if !self.pending.is_empty() {
-                    self.visit(options, None, progress)?;
+                    let active_scan = (scan.batches_started > 0).then_some(&*scan);
+                    self.visit(options, active_scan, progress)?;
                     if keep_checkpoint && self.report.is_partial() {
-                        saved = Some(self.checkpoint(options.syntax, None, None));
+                        saved = Some(self.checkpoint(options.syntax, active_scan, None));
                     }
                     self.build_blocks();
+                    let (checkpoint, candidates) =
+                        self.resolve_jump_tables(options, scan, keep_checkpoint, progress)?;
+                    if checkpoint.is_some() {
+                        saved = checkpoint;
+                    }
+                    tables = candidates;
                     continue;
                 }
                 if self.report.functions.len() != old_functions {
@@ -984,6 +1038,7 @@ impl Analyzer<'_, '_> {
                     continue;
                 }
             }
+            self.publish_jump_tables(scan, tables);
             if !self.report.is_partial() {
                 selector_ranges::annotate(self.image, &self.report, &mut calls);
             }

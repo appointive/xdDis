@@ -149,6 +149,8 @@ On AArch64 and x86-64 ELF executables, xdDis can discover `main` by tracing the 
 
 AArch64 ELF analysis can also follow indirect calls through relocated code pointers in read-only or GNU RELRO data. It preserves the order of indexed slots and distinguishes a proven local index bound from candidates obtained by scanning consecutive relocations. The graph and IR summarize the dispatch, the IR JSON includes each slot, and cross-references link to discovered functions.
 
+AArch64 switch recovery recognizes guarded relative tables with 8-, 16-, and 32-bit entries in ELF and raw images. The IR retains case numbers from selector adjustments, repeated destinations, and the default branch. The graph and cross-references follow the decoded case destinations.
+
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.
 
 Instruction coverage varies by extension. Analysis reports overlapping instruction boundaries and decode issues. When there is enough evidence to resume after an unknown encoding, the recovered code is shown separately with a resume marker. Register and flag inference stops at the gap. Indirect targets may remain unresolved.

@@ -9,6 +9,166 @@ use xddis::{
 };
 
 const BASE: u64 = 0x1000;
+// zig cc -target aarch64-linux-gnu -O2 -g0 -fPIC -shared -s switch-arm64.c -o switch-arm64-clang.so
+const ARM64_CLANG: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-clang.so");
+// zig cc -target aarch64-linux-gnu -c switch-arm64-formats.S -o formats.o
+// zig ld.lld -shared -s --no-relax formats.o -o switch-arm64-formats.so
+const ARM64_FORMATS: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-formats.so");
+
+fn without_sections(bytes: &[u8]) -> Vec<u8> {
+    let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let mut bytes = bytes[..offset].to_vec();
+    bytes[40..48].fill(0);
+    bytes[58..64].fill(0);
+    bytes
+}
+
+fn file_offset(image: &Image<'_>, address: u64) -> usize {
+    let region = image
+        .regions()
+        .iter()
+        .find(|region| (region.address..region.address + region.file_size).contains(&address))
+        .unwrap();
+    (region.file_offset.unwrap() + address - region.address) as usize
+}
+
+#[test]
+fn recovers_clang_aarch64_switch_labels_and_repeated_destinations() {
+    for bytes in [ARM64_CLANG, &without_sections(ARM64_CLANG)] {
+        let image = Image::parse(bytes).unwrap();
+        let entry = image.resolve("dispatch_event").unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let (&jump, table) = report.jump_tables.first_key_value().unwrap();
+        assert_eq!(report.jump_tables.len(), 1);
+        assert_eq!(table.case_targets.len(), 26);
+        assert_eq!(table.case_targets[0], table.case_targets[2]);
+        assert_eq!(table.case_targets[5], table.default_target);
+        let selector = table.selector.as_ref().unwrap();
+        assert_eq!(
+            (
+                selector.register.as_str(),
+                selector.before,
+                selector.first_case
+            ),
+            ("w0", entry, 9)
+        );
+        let block = &report.blocks.range(..=jump).next_back().unwrap().1;
+        assert!(
+            block
+                .successors
+                .iter()
+                .all(|edge| edge.kind == EdgeKind::Case)
+        );
+        assert!(
+            report
+                .reachable_blocks(entry)
+                .contains(&table.case_targets[25])
+        );
+        assert!(report.references_to(table.address).iter().any(|reference| {
+            reference.source == jump && reference.kind == ReferenceKind::Memory
+        }));
+        let ir = lift_ir(&report, Mode::Arm64, entry, Abi::SystemV64, None).unwrap();
+        let branch = ir
+            .blocks
+            .iter()
+            .find(|block| block.terminator.address == jump)
+            .unwrap();
+        assert!(
+            matches!(&branch.terminator.exit, IrExit::Switch { selector: Some(selector), case_targets, .. }
+            if selector.first_case == 9 && case_targets.len() == 26)
+        );
+        assert!(
+            ir.to_string()
+                .contains(&format!("34:bb_{:x}", table.case_targets[25]))
+        );
+    }
+}
+
+#[test]
+fn aarch64_signed_tables_preserve_default_cases_and_callbacks() {
+    for bytes in [ARM64_FORMATS, &without_sections(ARM64_FORMATS)] {
+        let image = Image::parse(bytes).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        assert_eq!(report.jump_tables.len(), 2);
+        let (_, narrow) = report.jump_tables.first_key_value().unwrap();
+        assert_eq!(narrow.selector.as_ref().unwrap().first_case, -3);
+        assert_eq!(narrow.case_targets[0], narrow.case_targets[2]);
+        let first = &report.blocks[&narrow.case_targets[0]];
+        let (_, callback) = report.block_indirect_calls(first).next().unwrap();
+        assert_eq!(callback.targets.len(), 1);
+        assert!(
+            report.functions[&callback.targets[0]]
+                .sources
+                .contains(&FunctionSource::IndirectCall)
+        );
+        let ir = lift_ir(
+            &report,
+            Mode::Arm64,
+            image.resolve("switch_relative16").unwrap(),
+            Abi::SystemV64,
+            None,
+        )
+        .unwrap();
+        assert!(
+            ir.to_string()
+                .contains(&format!("-3:bb_{:x}", narrow.case_targets[0]))
+        );
+        let (_, wide) = report.jump_tables.last_key_value().unwrap();
+        assert_eq!(wide.case_targets[2], wide.default_target);
+        assert_eq!(wide.selector.as_ref().unwrap().register, "x0");
+    }
+}
+
+#[test]
+fn aarch64_switch_proof_rejects_unbounded_upper_bits_and_bad_slots() {
+    let bytes = without_sections(ARM64_FORMATS);
+    let image = Image::parse(&bytes).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let (&jump, wide) = report.jump_tables.last_key_value().unwrap();
+    let entry = image.resolve("switch_relative32").unwrap();
+    // Narrowing the compare leaves the high half of the 64-bit load index unchecked.
+    let mut changed = bytes.clone();
+    changed[file_offset(&image, entry) + 3] &= 0x7f;
+    let invalid = analyze(&Image::parse(&changed).unwrap(), &[], Options::default()).unwrap();
+    assert!(!invalid.jump_tables.contains_key(&jump));
+    let dispatch = report.blocks.range(..=jump).next_back().unwrap().0;
+    let invalid = analyze(&image, &[*dispatch], Options::default()).unwrap();
+    assert!(!invalid.jump_tables.contains_key(&jump));
+    let mut changed = bytes.clone();
+    let slot = file_offset(&image, wide.address);
+    changed[slot..slot + 4].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+    let invalid = analyze(&Image::parse(&changed).unwrap(), &[], Options::default()).unwrap();
+    assert!(!invalid.jump_tables.contains_key(&jump));
+}
+
+#[test]
+fn aarch64_saved_analysis_resumes_both_switch_and_callback_discovery() {
+    let bytes = without_sections(ARM64_FORMATS);
+    let image = Image::parse(&bytes).unwrap();
+    let full = analyze(&image, &[], Options::default()).unwrap();
+    for budget in [8, 18, full.instructions.len() - 1] {
+        let options = Options {
+            max_instructions: budget,
+            ..Options::default()
+        };
+        let (_, checkpoint) = analyze_incremental(&image, &[], options, None, |_| Ok(())).unwrap();
+        let checkpoint = checkpoint.unwrap();
+        assert_eq!(checkpoint.attempts(), budget);
+        let stored = serde_json::to_vec(&checkpoint).unwrap();
+        let checkpoint: Checkpoint = serde_json::from_slice(&stored).unwrap();
+        let (resumed, next) =
+            analyze_incremental(&image, &[], Options::default(), Some(&checkpoint), |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert!(next.is_none());
+        assert_eq!(
+            serde_json::to_value(&resumed).unwrap(),
+            serde_json::to_value(&full).unwrap(),
+            "budget {budget}"
+        );
+    }
+}
 
 fn relative_table() -> Vec<u8> {
     let mut bytes = vec![0xcc; 0x51];

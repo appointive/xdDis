@@ -10,7 +10,7 @@ const MAX_CASES: usize = 256;
 
 pub(super) struct Candidate {
     pub dispatch: u64,
-    pub guard_branch: u64,
+    pub guard_block: u64,
     pub jump: u64,
     pub table: JumpTable,
 }
@@ -218,13 +218,14 @@ fn recover(
         .collect::<Option<Vec<_>>>()?;
     Some(Candidate {
         dispatch: dispatch.address,
-        guard_branch: branch.ip(),
+        guard_block: guard.address,
         jump: jump.ip(),
         table: JumpTable {
             address,
             default_target,
             case_targets,
-            guard: SwitchGuard {
+            selector: None,
+            guard: Some(SwitchGuard {
                 block: guard.address,
                 dispatch: dispatch.address,
                 compare: compare.ip(),
@@ -232,7 +233,7 @@ fn recover(
                 normalization: before_compare
                     .as_ref()
                     .and_then(|instruction| normalization(instruction, index)),
-            },
+            }),
         },
     })
 }

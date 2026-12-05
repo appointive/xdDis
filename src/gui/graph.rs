@@ -529,7 +529,20 @@ fn draw_node(
                 TEXT,
             );
         }
-        if let Some((_, call)) = workspace.report.block_indirect_calls(block).next() {
+        if let Some((_, table)) = workspace
+            .report
+            .jump_tables
+            .range(block.address..block.end)
+            .next()
+        {
+            painter.text(
+                pos(12.0, 93.0),
+                Align2::LEFT_TOP,
+                table.label(),
+                mono(11.0),
+                ACCENT,
+            );
+        } else if let Some((_, call)) = workspace.report.block_indirect_calls(block).next() {
             let label = if let Some(range) = call.selector_range {
                 format!("Indirect call · index {}–{}", range.first, range.last)
             } else if let [caller] = call.caller_ranges.as_slice() {

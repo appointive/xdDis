@@ -1,6 +1,6 @@
 use super::{Abi, Exit, lift, lift_x86, recovered_addresses};
 use crate::{
-    analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, RecoveryMethod},
+    analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
     debug::DebugSymbols,
     decode::Flow,
     image::Mode,
@@ -79,6 +79,8 @@ pub enum IrExit {
         table_address: u64,
         default_target: u64,
         case_targets: Vec<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        selector: Option<JumpTableSelector>,
     },
     Stop {
         effect: String,
@@ -142,6 +144,7 @@ pub fn lift_ir(
                         table_address: table.address,
                         default_target: table.default_target,
                         case_targets: table.case_targets.clone(),
+                        selector: table.selector.clone(),
                     }
                 } else {
                     match block.exit {
@@ -291,8 +294,16 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                     Flow::Jump {
                         target: Some(target),
                     } => IrExit::Jump { target },
-                    Flow::Jump { target: None } => IrExit::IndirectJump {
-                        operand: format!("machine({:?})", instruction.text),
+                    Flow::Jump { target: None } => match report.jump_tables.get(&last) {
+                        Some(table) => IrExit::Switch {
+                            table_address: table.address,
+                            default_target: table.default_target,
+                            case_targets: table.case_targets.clone(),
+                            selector: table.selector.clone(),
+                        },
+                        None => IrExit::IndirectJump {
+                            operand: format!("machine({:?})", instruction.text),
+                        },
                     },
                     Flow::Conditional { target } => IrExit::Branch {
                         condition: format!("machine_condition({:?})", instruction.text),
@@ -387,15 +398,21 @@ impl fmt::Display for IrExit {
                 table_address,
                 default_target,
                 case_targets,
+                selector,
             } => {
                 write!(f, "switch {table_address:#x} [")?;
+                let first = selector.as_ref().map_or(0, |selector| selector.first_case);
                 for (index, target) in case_targets.iter().enumerate() {
                     if index != 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{index}:bb_{target:x}")?;
+                    write!(f, "{}:bb_{target:x}", first + index as i64)?;
                 }
-                write!(f, "] (out of range → bb_{default_target:x})")
+                write!(f, "] (out of range → bb_{default_target:x})")?;
+                if let Some(selector) = selector {
+                    write!(f, " ({} before {:#x})", selector.register, selector.before)?;
+                }
+                Ok(())
             }
         }
     }

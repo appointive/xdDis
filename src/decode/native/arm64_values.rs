@@ -57,6 +57,8 @@ pub(crate) enum ValueOp {
         dst: u8,
         base: u8,
         bytes: u8,
+        signed: bool,
+        wide: bool,
         offset: Offset,
         writeback: Option<i64>,
     },
@@ -65,6 +67,18 @@ pub(crate) enum ValueOp {
 
 pub(crate) fn register_mask(register: u8) -> u32 {
     if register >= 31 { 0 } else { 1 << register }
+}
+
+pub(crate) fn extend(value: u64, option: u8) -> u64 {
+    match option {
+        0 => u64::from(value as u8),
+        1 => u64::from(value as u16),
+        2 => u64::from(value as u32),
+        4 => value as i8 as i64 as u64,
+        5 => value as i16 as i64 as u64,
+        6 => value as i32 as i64 as u64,
+        _ => value,
+    }
 }
 
 impl ValueOp {
@@ -177,10 +191,21 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
         };
     }
     let arithmetic = word & 0x1f80_0000;
-    if arithmetic == 0x1100_0000 || word & 0x1f20_0000 == 0x0b00_0000 {
+    let register_add = word & 0x1f20_0000;
+    if arithmetic == 0x1100_0000 || matches!(register_add, 0x0b00_0000 | 0x0b20_0000) {
+        let stack_left = arithmetic == 0x1100_0000 || register_add == 0x0b20_0000;
         let right = if arithmetic == 0x1100_0000 {
             Offset::Immediate(i64::from(bits(word, 10, 12) << (bits(word, 22, 1) * 12)))
-        } else if bits(word, 22, 2) == 0 && (wide || bits(word, 10, 6) < 32) {
+        } else if register_add == 0x0b20_0000 && bits(word, 22, 2) == 0 && bits(word, 10, 3) <= 4 {
+            Offset::Register {
+                reg: rm,
+                option: bits(word, 13, 3) as u8,
+                shift: bits(word, 10, 3) as u8,
+            }
+        } else if register_add == 0x0b00_0000
+            && bits(word, 22, 2) == 0
+            && (wide || bits(word, 10, 6) < 32)
+        {
             Offset::Register {
                 reg: rm,
                 option: 3,
@@ -191,11 +216,7 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
         };
         let flags = bits(word, 29, 1) != 0;
         // The immediate form reads SP for Rn=31. SP has no tracked value.
-        let left = if arithmetic == 0x1100_0000 && src == 31 {
-            32
-        } else {
-            src
-        };
+        let left = if stack_left && src == 31 { 32 } else { src };
         return AddSub {
             dst,
             left,
@@ -248,16 +269,19 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
         _ => None,
     };
     if let Some((offset, writeback)) = operand {
-        return match bits(word, 22, 2) {
+        let op = bits(word, 22, 2);
+        return match op {
             0 => Clobber(if writeback.is_some() {
                 register_mask(src)
             } else {
                 0
             }),
-            1 => Load {
+            1 | 2 | 3 if op == 1 || (op == 2 && bytes < 8) || (op == 3 && bytes < 4) => Load {
                 dst,
                 base: if src == 31 { 32 } else { src },
                 bytes,
+                signed: op >= 2,
+                wide: bytes == 8 || op == 2,
                 offset,
                 writeback,
             },

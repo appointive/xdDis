@@ -75,6 +75,8 @@ cargo test --locked --release --features gui --bin xddis-gui checkpoint_formats_
 - [ ] **Extend call recovery.** Track stack arguments, vector register arguments, and variadic call sites. Resolve AArch64 linker veneers that branch onward to a PLT entry, propagate GOT provenance across joins, and resolve imports on other supported ELF architectures.
 - [ ] **Support more optimized debug info.** Handle additional DWARF location expressions and PDB live ranges. Show when a variable moves between a register and the stack or is optimized out.
 - [x] **Analyze guarded x86-64 jump tables.** Recover per-slot destinations for common relative and absolute tables in the graph, cross-references, and IR.
+- [x] **Analyze guarded AArch64 switches.** Recover Clang and GCC relative tables with byte, halfword, or word entries, including shifted and sign-extended offsets. Preserve selector offsets, repeated cases, the default destination, and checkpoint progress.
+- [ ] **Recover spilled AArch64 switch bases.** Track stack slots across the dispatcher and account for writes and address escapes before validating their table addresses.
 - [x] **Render guarded jump tables as C switches.** Recover adjacent selector offsets, group case labels and use `break` at structured joins.
 - [x] **Extend SVE, SME2, and x86 mask coverage.** Decode SVE vector-indexed gather and scatter and replicated loads, SME2 indexed multiply-add and dot products, and AVX-512 mask-register arithmetic, transfers, tests, and shifts.
 - [x] **Recover structured loops with a shared exit.** Fold empty jump blocks in the C view and structure single-entry loops, including nested loops and address-linked `break` and `continue` statements.

@@ -2,7 +2,9 @@ use super::Analysis;
 use crate::{
     decode::{
         Flow, Instruction,
-        arm64_values::{CALL_CLOBBERS, FLAGS, Offset, ValueOp, register_mask, value_op, word},
+        arm64_values::{
+            CALL_CLOBBERS, FLAGS, Offset, ValueOp, extend, register_mask, value_op, word,
+        },
     },
     image::Image,
 };
@@ -53,13 +55,7 @@ impl State {
         match offset {
             Offset::Immediate(value) => Some(value as u64),
             Offset::Register { reg, option, shift } => {
-                let value = self.get(reg)?;
-                let extended = match option {
-                    2 => u64::from(value as u32),
-                    6 => (value as i32 as i64) as u64,
-                    _ => value,
-                };
-                Some(extended << shift)
+                Some(extend(self.get(reg)?, option) << shift)
             }
         }
     }
@@ -163,6 +159,8 @@ impl State {
                 dst,
                 base,
                 bytes,
+                signed,
+                wide,
                 offset,
                 writeback,
             } => {
@@ -175,7 +173,13 @@ impl State {
                     .map(|data| {
                         let mut raw = [0; 8];
                         raw[..data.len()].copy_from_slice(data);
-                        u64::from_le_bytes(raw)
+                        let raw = u64::from_le_bytes(raw);
+                        let value = if signed {
+                            extend(raw, bytes.trailing_zeros() as u8 + 4)
+                        } else {
+                            raw
+                        };
+                        truncate(value, wide)
                     });
                 if let Some(delta) = writeback {
                     if dst == base {

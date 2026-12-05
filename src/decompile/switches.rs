@@ -27,7 +27,7 @@ pub(super) fn recover(
     blocks: &mut BTreeMap<u64, Block>,
 ) {
     for table in report.jump_tables.values() {
-        let guard = table.guard;
+        let Some(guard) = table.guard else { continue };
         if !blocks.contains_key(&guard.block) || !blocks.contains_key(&guard.dispatch) {
             continue;
         }
@@ -130,7 +130,9 @@ impl State {
 }
 
 fn disposable_dispatch(report: &Analysis, table: &JumpTable, abi: Abi) -> bool {
-    let guard = table.guard;
+    let Some(guard) = table.guard else {
+        return false;
+    };
     let mut info = InstructionInfoFactory::new();
     let decode_at = |address| report.instructions.get(&address).map(machine);
     let Some(compare) = decode_at(guard.compare) else {

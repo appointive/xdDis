@@ -424,6 +424,7 @@ fn inspector(
         if let Some(table) = workspace.report.jump_tables.get(&insn.address) {
             ui.label(muted(format!("Jump table · {} slots", table.case_targets.len())).size(12.0));
             ui.label(mono(format!("{:#x}", table.address), ACCENT).size(12.0));
+            ui.label(mono(table.label(), TEXT).size(12.0));
         } else {
             ui.label(muted(flow_label(insn.flow)).size(12.0));
         }

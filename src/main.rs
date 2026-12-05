@@ -661,6 +661,9 @@ fn show_graph(out: &mut impl Write, report: &Analysis, start: u64) -> Result<()>
             if let Some(call) = report.indirect_calls.get(&instruction.address) {
                 writeln!(out, "    {}", call.label())?;
             }
+            if let Some(table) = report.jump_tables.get(&instruction.address) {
+                writeln!(out, "    {}", table.label())?;
+            }
         }
         for edge in &block.successors {
             let external = if reachable.contains(&edge.target) {
@@ -709,6 +712,9 @@ fn write_dot(out: &mut impl Write, report: &Analysis, start: u64) -> Result<()> 
             )?;
             if let Some(call) = report.indirect_calls.get(&instruction.address) {
                 write!(out, "{}\\l", dot_escape(&call.label()))?;
+            }
+            if let Some(table) = report.jump_tables.get(&instruction.address) {
+                write!(out, "{}\\l", dot_escape(&table.label()))?;
             }
         }
         writeln!(out, "\"];")?;
