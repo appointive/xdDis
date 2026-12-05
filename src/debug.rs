@@ -272,6 +272,7 @@ pub struct DebugType {
     declarator: String,
     pub(crate) representation: Option<ValueType>,
     pub(crate) size: Option<u64>,
+    pub(crate) pointee_size: Option<u64>,
     pub(crate) is_void: bool,
     pub(crate) float_bits: Option<u8>,
     pub(crate) neon_vector: bool,
@@ -310,6 +311,7 @@ impl DebugType {
             declarator: format!("{name} $"),
             representation,
             size,
+            pointee_size: None,
             is_void: name == "void",
             float_bits: None,
             neon_vector: false,
@@ -317,6 +319,11 @@ impl DebugType {
     }
 
     fn pointer(mut self, size: u64, operator: &str) -> Self {
+        self.pointee_size = if operator == "*" && !self.is_void {
+            self.size
+        } else {
+            None
+        };
         let pointer = if self
             .declarator
             .split_once('$')
@@ -341,6 +348,7 @@ impl DebugType {
             &format!("$[{}]", count.map(|n| n.to_string()).unwrap_or_default()),
         );
         self.representation = None;
+        self.pointee_size = None;
         self.float_bits = None;
         self.neon_vector = false;
         self.size = self
@@ -377,6 +385,71 @@ mod tests {
         decompile::{Abi, Arm64CallLocation, decompile_with_debug, lift_ir},
         image::Mode,
     };
+
+    #[test]
+    fn aarch64_uses_debug_element_width_for_vector_loop_indices() {
+        let u16 = DebugType::named("uint16_t", integer(2, false), Some(2));
+        let byte_count = DebugType::named("size_t", integer(8, false), Some(8));
+        let parameters = [
+            ("dst", u16.clone().pointer(8, "*")),
+            ("src", u16.qualified("const").pointer(8, "*")),
+            ("n", byte_count),
+        ];
+        let debug = DebugSymbols {
+            format: DebugFormat::Dwarf,
+            path: "copy.elf".into(),
+            functions: BTreeMap::from([(
+                0x1000,
+                DebugEntry {
+                    function: DebugFunction {
+                        name: "copy_rows".into(),
+                        return_type: Some(DebugType::named("void", None, None)),
+                        parameters: parameters
+                            .into_iter()
+                            .map(|(name, ty)| DebugVariable {
+                                name: name.into(),
+                                value_type: Some(ty),
+                                locations: Vec::new(),
+                            })
+                            .collect(),
+                        locals: Vec::new(),
+                        variadic: false,
+                        parameters_known: true,
+                    },
+                    default_calling_convention: true,
+                },
+            )]),
+        };
+        let instructions = [
+            0xb400_0102u32, // cbz x2, ret
+            0xaa02_03e8,    // mov x8, x2
+            0xaa00_03e9,    // mov x9, x0
+            0xaa01_03ea,    // mov x10, x1
+            0x3cc1_0540,    // ldr q0, [x10], #16
+            0xf100_2108,    // subs x8, x8, #8
+            0x3c81_0520,    // str q0, [x9], #16
+            0x54ff_ffa1,    // b.ne ldr
+            0xd65f_03c0,    // ret
+        ];
+        let bytes: Vec<_> = instructions
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let code = decompile_with_debug(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&debug))
+            .unwrap()
+            .to_string();
+        assert!(code.contains("end = n; i != end; i += 8"), "{code}");
+        assert!(
+            code.contains("__neon_load128((uintptr_t)&src[i])"),
+            "{code}"
+        );
+        assert!(
+            code.contains("__neon_store128((uintptr_t)&dst[i], v0)"),
+            "{code}"
+        );
+    }
 
     #[test]
     fn aarch64_typed_calls_follow_float_registers_and_platform_stack_slots() {

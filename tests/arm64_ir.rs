@@ -225,6 +225,68 @@ fn aarch64_neon_rejects_reserved_vector_arrangements() {
 }
 
 #[test]
+fn aarch64_counted_loops_recover_indices_and_preserve_entry_conditions() {
+    let copy_loop = [
+        0xaa02_03e8, // mov x8, x2
+        0xaa00_03e9, // mov x9, x0
+        0xaa01_03ea, // mov x10, x1
+        0x3840_154b, // ldrb w11, [x10], #1
+        0xf100_0508, // subs x8, x8, #1
+        0x3800_152b, // strb w11, [x9], #1
+        0x54ff_ffa1, // b.ne copy_loop
+        0xd65f_03c0, // ret
+    ];
+    let guarded: Vec<_> = [0xb400_0102].into_iter().chain(copy_loop).collect(); // cbz x2, ret
+    let rendered = arm64_c(&guarded);
+    let code = rendered.to_string();
+    assert!(
+        code.contains("for (uint64_t i = 0, end = arg_2; i != end; i += 1)"),
+        "{code}"
+    );
+    assert!(
+        code.contains("__read8(x10 + i)") && code.contains("__write8(x9 + i,"),
+        "{code}"
+    );
+    assert!(!code.contains("x8 =") && !code.contains("nzcv"), "{code}");
+    assert_eq!(rendered.source_aliases[&(BASE + 20)], BASE + 16);
+
+    let code = arm64_c(&copy_loop).to_string();
+    assert!(
+        code.contains("end = (arg_2) - 1; ;") && code.contains("if (i == end) break;"),
+        "{code}"
+    );
+
+    // The branch reads flags from the old value, and the counter copy reads the new value.
+    let changed: Vec<_> = [0xf100_0442, 0x5400_0103]
+        .into_iter()
+        .chain(copy_loop)
+        .collect();
+    let code = arm64_c(&changed).to_string();
+    assert!(
+        code.contains("if (i == end) break;") && !code.contains("i != end"),
+        "{code}"
+    );
+}
+
+#[test]
+fn aarch64_counted_loops_keep_flags_observed_after_the_loop() {
+    let code = arm64_c(&[
+        0xb400_00a2, // cbz x2, ret
+        0xaa02_03e8, // mov x8, x2
+        0xf100_0508, // subs x8, x8, #1
+        0x54ff_ffe1, // b.ne subs
+        0x1a9f_37e0, // cset w0, hs
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(
+        code.contains("do {") && code.contains("__sub_flags64(x8, 1)"),
+        "{code}"
+    );
+    assert!(code.contains("__nzcv_lo(nzcv)"), "{code}");
+}
+
+#[test]
 fn aarch64_decodes_and_lifts_half_precision_scalars() {
     use xddis::decompile::{Arm64FloatEffect, Arm64FloatWidth};
 

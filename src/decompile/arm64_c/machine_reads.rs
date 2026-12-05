@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const READ_REGISTERS: &str = "__arm64_read_registers(";
 const READ_FLAGS: &str = "nzcv = __arm64_read_nzcv();";
-const FLAGS: u128 = 1 << 64;
+pub(super) const FLAGS: u128 = 1 << 64;
 
 pub(super) fn float_bit(index: usize) -> u128 {
     1 << (32 + index)
@@ -67,16 +67,17 @@ impl Printer<'_> {
         blocks: &mut BTreeMap<u64, Block>,
         disposable: &BTreeSet<u64>,
         entry: u64,
-    ) -> u128 {
-        if disposable.is_empty()
-            && !blocks.values().any(|block| {
+        track_live_in: bool,
+    ) -> (u128, BTreeMap<u64, u128>) {
+        let prune = !disposable.is_empty()
+            || blocks.values().any(|block| {
                 block
                     .body
                     .iter()
                     .any(|line| reads_machine(&line.text).is_some())
-            })
-        {
-            return u128::MAX;
+            });
+        if !track_live_in && !prune {
+            return (u128::MAX, BTreeMap::new());
         }
         let names = self
             .registers
@@ -216,9 +217,22 @@ impl Printer<'_> {
             });
             block.body.reverse();
         }
-        indexes
-            .get(&entry)
-            .map_or(u128::MAX, |&index| live_in[index])
+        let entry_reads = if prune {
+            indexes
+                .get(&entry)
+                .map_or(u128::MAX, |&index| live_in[index])
+        } else {
+            u128::MAX
+        };
+        let live_in = if track_live_in {
+            indexes
+                .into_iter()
+                .map(|(address, index)| (address, live_in[index]))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        (entry_reads, live_in)
     }
 }
 

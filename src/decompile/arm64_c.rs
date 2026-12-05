@@ -1,6 +1,7 @@
 mod call;
 mod float;
 mod frame;
+mod loops;
 mod machine_reads;
 mod vector;
 
@@ -94,8 +95,14 @@ pub(super) fn decompile(
         destination.insert(block.address, printer.block(block, ir.blocks.len() == 1));
     }
     let disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
-    let incoming_reads = printer.prune_machine_reads(&mut blocks, &disposable, entry);
-    printer.prune_machine_reads(&mut recovered, &disposable, entry);
+    let track_loops = recovered.is_empty()
+        && ir
+            .blocks
+            .iter()
+            .any(|block| loops::backedge(block).is_some());
+    let (incoming_reads, live_in) =
+        printer.prune_machine_reads(&mut blocks, &disposable, entry, track_loops);
+    printer.prune_machine_reads(&mut recovered, &disposable, entry, false);
     let incoming_reads = if recovered.is_empty() {
         incoming_reads
     } else {
@@ -109,6 +116,7 @@ pub(super) fn decompile(
             printer.fold_vector_return(&mut block.body, value, straight_line);
         }
     }
+    printer.render_counted_loops(&ir, &mut blocks, &live_in);
     printer.link_addresses(&ir, &blocks, &recovered);
     let name = identifier(&ir.name, entry);
     let mut arguments: Vec<_> = printer
@@ -808,7 +816,7 @@ impl<'a> Printer<'a> {
                     .and_then(|line| line.address)
                     .unwrap_or(block.exit_address);
                 if address != next {
-                    self.aliases.insert(address, next);
+                    self.aliases.entry(address).or_insert(next);
                 }
             }
         }

@@ -639,6 +639,7 @@ impl Reader<'_, '_, '_, '_> {
                         .replace('$', &format!("$({})", arguments.join(", "))),
                     representation: None,
                     size: None,
+                    pointee_size: None,
                     is_void: false,
                     float_bits: None,
                     neon_vector: false,
