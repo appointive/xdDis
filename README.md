@@ -169,6 +169,8 @@ AArch64 switch recovery recognizes guarded relative tables with 8-, 16-, and 32-
 
 AArch64 IR describes scalar arithmetic, logical operations, bitfields, register selects, and ordinary integer loads and stores. It distinguishes `sp` from the zero register, shows sign and zero extension, and records the order of paired transfers and base writeback. Conditional branches show the register test or NZCV condition. Text and JSON retain instruction addresses, and operations outside this coverage keep their assembly text.
 
+AArch64 IR also reports observed integer inputs in `x0`–`x7` and on the incoming stack, together with the width of each observed access. It resolves fixed stack and frame-pointer references relative to entry `sp`, including paired transfers, and marks candidates for an integer result in `w0` or `x0` at ordinary returns. These observations can be partial. For example, a call can invalidate an incoming register before its next read, and a load from a slot overwritten on one incoming path supplies no evidence for a stack argument.
+
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.
 
 Instruction coverage varies by extension. Analysis reports overlapping instruction boundaries and decode issues. When there is enough evidence to resume after an unknown encoding, the recovered code is shown separately with a resume marker. Register and flag inference stops at the gap. Indirect targets may remain unresolved.

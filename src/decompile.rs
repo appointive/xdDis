@@ -1,3 +1,4 @@
+mod arm64_abi;
 mod arm64_ir;
 mod calls;
 mod ir;
@@ -9,6 +10,7 @@ mod riscv_c;
 mod riscv_calls;
 mod riscv_ir;
 mod riscv_stack;
+mod stack_writes;
 mod structure;
 mod switches;
 
@@ -21,6 +23,7 @@ use crate::{
     debug::{DebugFormat, DebugSymbols},
     image::{Format, Mode},
 };
+pub use arm64_abi::{Arm64Input, Arm64Result, Arm64StackAccess};
 pub use arm64_ir::{
     Arm64Address, Arm64Effect, Arm64Extension, Arm64Operand, Arm64Predicate, Arm64Register,
     Arm64Shift,

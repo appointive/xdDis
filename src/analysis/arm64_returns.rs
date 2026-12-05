@@ -296,7 +296,7 @@ pub(super) fn values(image: &Image<'_>, report: &Analysis, entry: u64) -> Option
                 }
             }
             Flow::Return => {
-                if !matches!(word(instruction)?, 0xd65f_03c0 | 0xd65f_0bff | 0xd65f_0fff) {
+                if !crate::decode::arm64_values::is_abi_return(word(instruction)?) {
                     return None;
                 }
                 returns.insert(state.get(0)? as u32);

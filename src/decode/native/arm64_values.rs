@@ -762,6 +762,10 @@ pub(crate) fn word(instruction: &Instruction) -> Option<u32> {
     ))
 }
 
+pub(crate) fn is_abi_return(word: u32) -> bool {
+    matches!(word, 0xd65f_03c0 | 0xd65f_0bff | 0xd65f_0fff)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

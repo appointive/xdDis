@@ -14,6 +14,7 @@ use std::{collections::BTreeSet, fmt::Write as _};
 use xddis::{
     decode::{Flow, Instruction},
     decompile::{DecodeGap, DecompiledFunction, IrExit, IrFunction, Variable},
+    image::Mode,
 };
 
 const ASSEMBLY_ROW: f32 = 27.0;
@@ -553,10 +554,10 @@ impl IrListing {
     ) -> Option<CodeAction> {
         let mut destination = None;
         ui.horizontal(|ui| {
-            let label = if self.ir.architecture.is_x86() {
-                "Lifted IR"
-            } else {
-                "Control-flow IR"
+            let label = match self.ir.architecture {
+                Mode::X86 | Mode::X64 => "Lifted IR",
+                Mode::Arm64 | Mode::RiscV32 | Mode::RiscV64 => "Typed IR",
+                _ => "Control-flow IR",
             };
             ui.label(
                 mono(

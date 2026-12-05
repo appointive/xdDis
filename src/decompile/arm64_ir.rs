@@ -25,7 +25,7 @@ impl Arm64Register {
         }
     }
 
-    fn name(self, width: u8) -> String {
+    pub(super) fn name(self, width: u8) -> String {
         match (self, width) {
             (Self::General { index }, 32) => format!("w{index}"),
             (Self::General { index }, _) => format!("x{index}"),

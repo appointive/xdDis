@@ -1,6 +1,7 @@
 use super::{
     IrOperation, RiscVCall, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
     RiscVIntegerOperator as Operator, RiscVStackArgumentSource, ValueType,
+    stack_writes::StackWrites,
 };
 use crate::{
     debug::DebugType,
@@ -8,7 +9,7 @@ use crate::{
     image::Mode,
 };
 use serde::Serialize;
-use std::{collections::BTreeMap, fmt, ops::Range};
+use std::{collections::BTreeMap, fmt};
 
 pub(super) const A0: u32 = 10;
 
@@ -142,8 +143,7 @@ pub(super) struct AbiState {
     pub convention: IntegerAbi,
     incoming: u8,
     pub result_defined: bool,
-    /// Bytes at or above the entry SP which may have changed on any path.
-    stack_writes: Option<Vec<Range<i64>>>,
+    stack_writes: StackWrites,
 }
 
 impl AbiState {
@@ -152,7 +152,7 @@ impl AbiState {
             convention,
             incoming: 0,
             result_defined: false,
-            stack_writes: None,
+            stack_writes: StackWrites::default(),
         }
     }
 
@@ -161,7 +161,7 @@ impl AbiState {
             convention,
             incoming: u8::MAX >> (8 - convention.argument_registers()),
             result_defined: false,
-            stack_writes: Some(Vec::new()),
+            stack_writes: StackWrites::entry(),
         }
     }
 
@@ -169,15 +169,8 @@ impl AbiState {
         let before = (self.incoming, self.result_defined);
         self.incoming |= incoming.incoming;
         self.result_defined &= incoming.result_defined;
-        let mut changed = (self.incoming, self.result_defined) != before;
-        if let Some(ranges) = &incoming.stack_writes {
-            for range in ranges {
-                changed |= self.stack_write(range.start, range.end);
-            }
-        } else {
-            changed |= self.stack_writes.take().is_some();
-        }
-        changed
+        let stack_changed = self.stack_writes.join(&incoming.stack_writes);
+        stack_changed || (self.incoming, self.result_defined) != before
     }
 
     pub fn write_register(&mut self, register: u32, entry_value: bool, result: bool) {
@@ -197,47 +190,15 @@ impl AbiState {
     }
 
     pub fn stack_unknown(&mut self) {
-        self.stack_writes = None;
+        self.stack_writes.forget();
     }
 
     pub fn stack_write(&mut self, start: i64, end: i64) -> bool {
-        if end <= 0 {
-            return false;
-        }
-        let Some(ranges) = &mut self.stack_writes else {
-            return false;
-        };
-        let mut start = start.max(0);
-        let mut end = end;
-        let first = ranges.partition_point(|range| range.end < start);
-        if ranges
-            .get(first)
-            .is_some_and(|range| range.start <= start && end <= range.end)
-        {
-            return false;
-        }
-        let tail = first + ranges[first..].partition_point(|range| range.start <= end);
-        if first < tail {
-            start = start.min(ranges[first].start);
-            end = end.max(ranges[tail - 1].end);
-        }
-        ranges.splice(first..tail, [start..end]);
-        // A very fragmented write set can conservatively cover the whole input area.
-        if ranges.len() > 64 {
-            self.stack_writes = None;
-        }
-        true
+        self.stack_writes.write(start, end)
     }
 
     pub fn reads_entry_stack(&self, offset: i64, width: u32) -> bool {
-        let Some(end) = offset.checked_add(i64::from(width / 8)) else {
-            return false;
-        };
-        offset >= 0
-            && self.stack_writes.as_ref().is_some_and(|ranges| {
-                let next = ranges.partition_point(|range| range.end <= offset);
-                ranges.get(next).is_none_or(|range| range.start >= end)
-            })
+        self.stack_writes.is_unchanged(offset, width)
     }
 }
 

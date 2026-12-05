@@ -1,7 +1,7 @@
 use super::{
-    Abi, Arm64Effect, Arm64Predicate, Exit, RiscVCall, RiscVInput, RiscVIntegerEffect, RiscVResult,
-    RiscVStackAccess, arm64_ir, lift, lift_x86, recovered_addresses, riscv_calls, riscv_ir,
-    riscv_stack,
+    Abi, Arm64Effect, Arm64Input, Arm64Predicate, Arm64Result, Arm64StackAccess, Exit, RiscVCall,
+    RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, arm64_abi, arm64_ir, lift,
+    lift_x86, recovered_addresses, riscv_calls, riscv_ir, riscv_stack,
 };
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
@@ -23,11 +23,24 @@ pub struct IrFunction {
     pub riscv_ilp32e: bool,
     pub blocks: Vec<IrBlock>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub arm64_inputs: Vec<Arm64Input>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub riscv_inputs: Vec<RiscVInput>,
 }
 
 impl IrFunction {
     pub fn input_header(&self) -> Option<String> {
+        if !self.arm64_inputs.is_empty() {
+            let inputs = self
+                .arm64_inputs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+            return Some(format!(
+                "// Observed AArch64 integer inputs ({})",
+                inputs.join(", ")
+            ));
+        }
         if self.riscv_inputs.is_empty() {
             return None;
         }
@@ -69,6 +82,8 @@ pub struct IrOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_effect: Option<Arm64Effect>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_stack_access: Option<Arm64StackAccess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_effect: Option<RiscVIntegerEffect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_call: Option<RiscVCall>,
@@ -78,6 +93,9 @@ pub struct IrOperation {
 
 impl IrOperation {
     pub fn display_text(&self) -> Cow<'_, str> {
+        if let Some(access) = self.arm64_stack_access {
+            return Cow::Owned(format!("{}  // {access}", self.text));
+        }
         if let Some(call) = &self.riscv_call {
             return Cow::Owned(format!("{}  // {call}", self.text));
         }
@@ -96,6 +114,8 @@ pub struct IrTerminator {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm64_condition: Option<Arm64Predicate>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_result: Option<Arm64Result>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_result: Option<RiscVResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_call: Option<RiscVCall>,
@@ -105,6 +125,9 @@ impl IrTerminator {
     pub fn display_text(&self) -> String {
         if let Some(call) = &self.riscv_call {
             return format!("{}  // Tail call {} {call}", self.exit, call.name);
+        }
+        if let Some(result) = self.arm64_result {
+            return format!("{}  // Integer result candidate {result}", self.exit);
         }
         let mut text = self.exit.to_string();
         if let Some(result) = self.riscv_result {
@@ -207,6 +230,7 @@ pub fn lift_ir(
                             text: format_operation(&line.text, flow),
                             indirect_call: None,
                             arm64_effect: None,
+                            arm64_stack_access: None,
                             riscv_effect: None,
                             riscv_call: None,
                             stack_access: None,
@@ -263,6 +287,7 @@ pub fn lift_ir(
                         exit,
                         riscv_result: None,
                         arm64_condition: None,
+                        arm64_result: None,
                         riscv_call: None,
                     },
                 }
@@ -282,6 +307,14 @@ pub fn lift_ir(
             .collect::<Vec<_>>()
     };
     blocks.sort_unstable_by_key(|block| block.address);
+    let arm64_inputs = if mode == Mode::Arm64 {
+        let allow_integer_result = debug
+            .and_then(|function| function.return_type.as_ref())
+            .is_none_or(|ty| !ty.is_void && ty.representation.is_some_and(|ty| ty.bits(64) <= 64));
+        arm64_abi::annotate(report, entry, &mut blocks, allow_integer_result)
+    } else {
+        Vec::new()
+    };
     let riscv_inputs = if mode.is_riscv() {
         riscv_calls::annotate(report, mode, &mut blocks, symbols);
         let void = debug
@@ -304,6 +337,7 @@ pub fn lift_ir(
         architecture: mode,
         riscv_ilp32e: mode == Mode::RiscV32 && report.riscv_ilp32e,
         blocks,
+        arm64_inputs,
         riscv_inputs,
     })
 }
@@ -318,6 +352,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                 address,
                 riscv_result: None,
                 arm64_condition: None,
+                arm64_result: None,
                 riscv_call: None,
                 exit: IrExit::DecodeGap {
                     resume_at: *resume_at,
@@ -445,6 +480,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             text,
             indirect_call: indirect_call.cloned(),
             arm64_effect,
+            arm64_stack_access: None,
             riscv_effect,
             riscv_call: None,
             stack_access: None,
@@ -463,6 +499,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             address: last,
             exit,
             arm64_condition,
+            arm64_result: None,
             riscv_result: None,
             riscv_call: None,
         },

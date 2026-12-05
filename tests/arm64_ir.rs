@@ -1,12 +1,242 @@
 use xddis::{
     analysis::{Options, analyze},
     decompile::{
-        Abi, Arm64Address, Arm64Effect, Arm64Operand, Arm64Predicate, Arm64Register, lift_ir,
+        Abi, Arm64Address, Arm64Effect, Arm64Input, Arm64Operand, Arm64Predicate, Arm64Register,
+        Arm64Result, Arm64StackAccess, IrExit, IrFunction, lift_ir,
     },
     image::{Image, Mode},
 };
 
 const BASE: u64 = 0x4000;
+
+fn arm64_ir(words: &[u32]) -> IrFunction {
+    let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let image = Image::raw(&bytes, Mode::Arm64, BASE).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    lift_ir(&report, image.mode, BASE, Abi::Unknown, None).unwrap()
+}
+
+#[test]
+fn aarch64_ir_recovers_frame_accesses_and_observed_inputs() {
+    let ir = arm64_ir(&[
+        0xd503_233f, // paciasp
+        0xa9be_7bfd, // stp x29, x30, [sp, #-32]!
+        0x9100_03fd, // mov x29, sp
+        0x2902_07e0, // stp w0, w1, [sp, #16]
+        0xb940_23a9, // ldr w9, [x29, #32]
+        0x2945_2fea, // ldp w10, w11, [sp, #40]
+        0x0b00_0120, // add w0, w9, w0
+        0x0b0a_0000, // add w0, w0, w10
+        0xa8c2_7bfd, // ldp x29, x30, [sp], #32
+        0xd65f_0fff, // retab
+    ]);
+    assert_eq!(
+        ir.arm64_inputs,
+        [
+            Arm64Input::Register {
+                register: 0,
+                width: 32,
+                first_use: BASE + 12
+            },
+            Arm64Input::Register {
+                register: 1,
+                width: 32,
+                first_use: BASE + 12
+            },
+            Arm64Input::Stack {
+                offset: 0,
+                width: 32,
+                first_use: BASE + 16
+            },
+            Arm64Input::Stack {
+                offset: 8,
+                width: 32,
+                first_use: BASE + 20
+            },
+            Arm64Input::Stack {
+                offset: 12,
+                width: 32,
+                first_use: BASE + 20
+            },
+        ]
+    );
+    let block = &ir.blocks[0];
+    let access = |index: usize| block.operations[index].arm64_stack_access.unwrap();
+    assert_eq!(
+        access(1),
+        Arm64StackAccess {
+            offset: -32,
+            width: 64,
+            count: 2
+        }
+    );
+    assert_eq!(
+        access(3),
+        Arm64StackAccess {
+            offset: -16,
+            width: 32,
+            count: 2
+        }
+    );
+    assert_eq!(
+        access(4),
+        Arm64StackAccess {
+            offset: 0,
+            width: 32,
+            count: 1
+        }
+    );
+    assert_eq!(
+        access(5),
+        Arm64StackAccess {
+            offset: 8,
+            width: 32,
+            count: 2
+        }
+    );
+    assert_eq!(access(8), access(1));
+    assert_eq!(
+        block.terminator.arm64_result,
+        Some(Arm64Result {
+            width: 32,
+            constant: None
+        })
+    );
+    let text = ir.to_string();
+    assert!(text.contains("Observed AArch64 integer inputs (w0, w1, stack[0x0].32"));
+    assert!(text.contains("[entry_sp - 0x20].64 × 2"));
+    assert!(text.contains("Integer result candidate w0"));
+    let json = serde_json::to_value(ir).unwrap();
+    assert_eq!(json["arm64_inputs"][2]["offset"], 0);
+    assert_eq!(
+        json["blocks"][0]["operations"][8]["arm64_stack_access"]["offset"],
+        -32
+    );
+    assert_eq!(json["blocks"][0]["terminator"]["arm64_result"]["width"], 32);
+}
+
+#[test]
+fn aarch64_ir_joins_return_candidates_and_partial_stack_writes() {
+    let mut branch = [
+        0x3500_0061, // cbnz w1, alternate
+        0x5280_00e0, // mov w0, #7
+        0x1400_0002, // b done
+        0x5280_00e0, // alternate: mov w0, #7
+        0xd65f_03c0, // done: ret
+    ];
+    for (alternate, expected) in [
+        (
+            0x5280_00e0,
+            Some(Arm64Result {
+                width: 32,
+                constant: Some(7),
+            }),
+        ),
+        (
+            0x5280_0100,
+            Some(Arm64Result {
+                width: 32,
+                constant: None,
+            }),
+        ),
+        (0xd503_201f, None),
+    ] {
+        branch[3] = alternate;
+        let ir = arm64_ir(&branch);
+        assert_eq!(
+            ir.arm64_inputs,
+            [Arm64Input::Register {
+                register: 1,
+                width: 32,
+                first_use: BASE
+            }]
+        );
+        assert_eq!(ir.blocks.last().unwrap().terminator.arm64_result, expected);
+    }
+
+    let ir = arm64_ir(&[
+        0x3500_0043, // cbnz w3, read
+        0xb900_03e0, // str w0, [sp]
+        0x2940_0be0, // read: ldp w0, w2, [sp]
+        0xd65f_03c0, // ret
+    ]);
+    assert_eq!(
+        ir.arm64_inputs,
+        [
+            Arm64Input::Register {
+                register: 0,
+                width: 32,
+                first_use: BASE + 4
+            },
+            Arm64Input::Register {
+                register: 3,
+                width: 32,
+                first_use: BASE
+            },
+            Arm64Input::Stack {
+                offset: 4,
+                width: 32,
+                first_use: BASE + 8
+            },
+        ]
+    );
+}
+
+#[test]
+fn aarch64_ir_drops_stale_inputs_and_results_at_calls_and_gaps() {
+    let ir = arm64_ir(&[
+        0x5280_0540, // mov w0, #42
+        0xd63f_00c0, // blr x6
+        0x1100_0c29, // add w9, w1, #3
+        0xb940_03e9, // ldr w9, [sp]
+        0xd65f_03c0, // ret
+    ]);
+    assert_eq!(
+        ir.arm64_inputs,
+        [Arm64Input::Register {
+            register: 6,
+            width: 64,
+            first_use: BASE + 4
+        }]
+    );
+    let block = ir.blocks.last().unwrap();
+    assert_eq!(
+        block
+            .operations
+            .last()
+            .unwrap()
+            .arm64_stack_access
+            .unwrap()
+            .offset,
+        0
+    );
+    assert!(block.terminator.arm64_result.is_none());
+
+    let ir = arm64_ir(&[
+        0xa9bf_7bfd, // stp x29, x30, [sp, #-16]!
+        0x5280_0120, // mov w0, #9
+        0xffff_ffff, // unknown
+        0xb940_13e9, // ldr w9, [sp, #16]
+        0x0b09_0049, // add w9, w2, w9
+        0xa8c1_7bfd, // ldp x29, x30, [sp], #16
+        0xd65f_03c0, // ret
+    ]);
+    assert!(
+        ir.blocks
+            .iter()
+            .any(|block| matches!(block.terminator.exit, IrExit::DecodeGap { .. }))
+    );
+    let recovered = ir.blocks.last().unwrap();
+    assert!(recovered.recovered);
+    assert!(
+        recovered
+            .operations
+            .iter()
+            .all(|op| op.arm64_stack_access.is_none())
+    );
+    assert!(ir.arm64_inputs.is_empty());
+    assert!(recovered.terminator.arm64_result.is_none());
+}
 
 #[test]
 fn aarch64_ir_lifts_scalar_values_memory_and_conditions() {
@@ -56,10 +286,7 @@ fn aarch64_ir_lifts_scalar_values_memory_and_conditions() {
         0xd65f03c0, // ret
         0x87654321, 0x12345678, // literal at 0x40a8
     ];
-    let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-    let image = Image::raw(&bytes, Mode::Arm64, BASE).unwrap();
-    let report = analyze(&image, &[], Options::default()).unwrap();
-    let ir = lift_ir(&report, image.mode, BASE, Abi::Unknown, None).unwrap();
+    let ir = arm64_ir(&words);
     let op = |index: u64| {
         ir.blocks
             .iter()
