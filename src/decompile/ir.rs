@@ -1,4 +1,7 @@
-use super::{Abi, Exit, RiscVIntegerEffect, lift, lift_x86, recovered_addresses, riscv_ir};
+use super::{
+    Abi, Exit, RiscVIntegerEffect, RiscVStackAccess, lift, lift_x86, recovered_addresses, riscv_ir,
+    riscv_stack,
+};
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
     debug::DebugSymbols,
@@ -6,7 +9,7 @@ use crate::{
     image::Mode,
 };
 use serde::Serialize;
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 /// A low-level function view before C control-flow structuring. Operands retain
 /// machine widths and recovered names, and the IR may contain opaque operations.
@@ -45,6 +48,17 @@ pub struct IrOperation {
     pub indirect_call: Option<IndirectCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_effect: Option<RiscVIntegerEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_access: Option<RiscVStackAccess>,
+}
+
+impl IrOperation {
+    pub fn display_text(&self) -> Cow<'_, str> {
+        match self.stack_access {
+            Some(access) => Cow::Owned(format!("{}  // {access}", self.text)),
+            None => Cow::Borrowed(&self.text),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -139,6 +153,7 @@ pub fn lift_ir(
                             text: format_operation(&line.text, flow),
                             indirect_call: None,
                             riscv_effect: None,
+                            stack_access: None,
                         }
                     })
                     .collect();
@@ -208,6 +223,9 @@ pub fn lift_ir(
             .collect::<Vec<_>>()
     };
     blocks.sort_unstable_by_key(|block| block.address);
+    if mode.is_riscv() {
+        riscv_stack::annotate(report, mode, entry, &mut blocks);
+    }
     (!blocks.is_empty()).then_some(IrFunction {
         entry,
         name,
@@ -333,6 +351,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             text,
             indirect_call: indirect_call.cloned(),
             riscv_effect,
+            stack_access: None,
         });
     }
     if report.non_returning_calls.contains(&last) {
@@ -461,7 +480,12 @@ impl fmt::Display for IrFunction {
         for block in &self.blocks {
             writeln!(f, "\n{}", block.header())?;
             for operation in &block.operations {
-                writeln!(f, "  {:#018x}  {}", operation.address, operation.text)?;
+                writeln!(
+                    f,
+                    "  {:#018x}  {}",
+                    operation.address,
+                    operation.display_text()
+                )?;
             }
             writeln!(
                 f,

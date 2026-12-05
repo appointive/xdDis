@@ -510,7 +510,7 @@ impl IrListing {
             });
             rows.extend(block.operations.iter().map(|operation| IrRow {
                 address: operation.address,
-                text: operation.text.clone(),
+                text: operation.display_text().into_owned(),
                 header: false,
                 recovered: block.recovered,
                 gap: None,

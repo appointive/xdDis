@@ -1,9 +1,203 @@
 use xddis::{
     analysis::{EdgeKind, FunctionSource, Options, ReferenceKind, analyze, analyze_incremental},
     decode::{Disassembler, Flow, Syntax},
-    decompile::{Abi, RiscVIntegerEffect, decompile, lift_ir},
+    decompile::{Abi, IrFunction, RiscVIntegerEffect, RiscVStackAccess, decompile, lift_ir},
     image::{Image, Mode},
 };
+
+fn riscv_ir_words(words: &[u32], mode: Mode) -> IrFunction {
+    let code: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let image = Image::raw(&code, mode, 0x1000).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    lift_ir(&report, mode, 0x1000, Abi::Unknown, None).unwrap()
+}
+
+#[test]
+fn riscv_stack_matches_sp_and_frame_aliases_through_a_join_and_reload() {
+    // Assembled using `zig cc -target riscv64-linux-gnu -c` and .option norvc.
+    let ir = riscv_ir_words(
+        &[
+            0xfd01_0113, // addi sp, sp, -48
+            0x0211_3423, // sd ra, 40(sp)
+            0x0281_3023, // sd s0, 32(sp)
+            0x0301_0413, // addi s0, sp, 48
+            0x0005_1663, // bnez a0, 0x101c
+            0x0181_0293, // addi t0, sp, 24
+            0x0080_006f, // j 0x1020
+            0xfe84_0293, // addi t0, s0, -24
+            0xfe54_3023, // sd t0, -32(s0)
+            0x0101_3303, // ld t1, 16(sp)
+            0x00b3_2023, // sw a1, 0(t1)
+            0xfe84_2503, // lw a0, -24(s0)
+            0x0004_3603, // ld a2, 0(s0)
+            0xff84_3083, // ld ra, -8(s0)
+            0x0004_0113, // mv sp, s0
+            0xff04_3403, // ld s0, -16(s0)
+            0x0000_8067, // ret
+        ],
+        Mode::RiscV64,
+    );
+    let accesses: Vec<_> = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .filter_map(|op| {
+            let access = op.stack_access?;
+            Some((
+                op.address,
+                access.offset,
+                access.width,
+                access.entry_register,
+            ))
+        })
+        .collect();
+    assert_eq!(
+        accesses,
+        [
+            (0x1004, -8, 64, Some(1)),
+            (0x1008, -16, 64, Some(8)),
+            (0x1020, -32, 64, None),
+            (0x1024, -32, 64, None),
+            (0x1028, -24, 32, None),
+            (0x102c, -24, 32, None),
+            (0x1030, 0, 64, None),
+            (0x1034, -8, 64, Some(1)),
+            (0x103c, -16, 64, Some(8)),
+        ]
+    );
+    assert_eq!(ir.to_string().matches("// stack[-0x18]").count(), 2);
+    assert_eq!(
+        serde_json::to_value(&ir).unwrap()["blocks"][0]["operations"][1]["stack_access"],
+        serde_json::json!({"offset": -8, "width": 64, "entry_register": 1})
+    );
+}
+
+#[test]
+fn riscv_stack_forgets_conflicting_frames_partial_writes_and_call_clobbers() {
+    let conflict = riscv_ir_words(
+        &[
+            0xfe01_0113,
+            0x0081_3c23,
+            0x0201_0413,
+            0x0005_0463,
+            0xff01_0113, // only this path adjusts sp again
+            0x0101_3583, // ld a1, 16(sp)
+            0xff04_3603, // ld a2, -16(s0)
+            0x0004_0113,
+            0xff84_3403,
+            0x0000_8067,
+        ],
+        Mode::RiscV64,
+    );
+    let access = |ir: &IrFunction, offset: u64| {
+        ir.blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|op| op.address == 0x1000 + offset)
+            .unwrap()
+            .stack_access
+    };
+    assert_eq!(access(&conflict, 20), None);
+    assert_eq!(access(&conflict, 24).unwrap().offset, -16);
+
+    let call = riscv_ir_words(
+        &[
+            0xfe01_0113,
+            0x0081_3c23,
+            0x0011_3823,
+            0x0201_0413,
+            0xff04_0293,
+            0x0051_3023,
+            0x0001_00a3, // sb zero, 1(sp) overwrites part of the pointer
+            0x0001_3303,
+            0x0003_2583, // ld t1, 0(sp); lw a1, 0(t1)
+            0xff04_0e13,
+            0x01c1_3023, // addi t3, s0, -16; sd t3, 0(sp)
+            0x0240_00ef, // call
+            0x000e_2603, // lw a2, 0(t3) uses a caller-saved register
+            0x0001_3303,
+            0x0003_2683, // ld t1, 0(sp); lw a3, 0(t1)
+            0xff04_2703, // lw a4, -16(s0) still uses a preserved frame base
+            0x0101_3083,
+            0x0181_3403,
+            0x0201_0113,
+            0x0000_8067,
+            0x0000_8067,
+        ],
+        Mode::RiscV64,
+    );
+    for offset in [32, 48, 56] {
+        assert_eq!(access(&call, offset), None);
+    }
+    assert_eq!(
+        access(&call, 60),
+        Some(RiscVStackAccess {
+            offset: -16,
+            width: 32,
+            entry_register: None
+        })
+    );
+}
+
+#[test]
+fn riscv32_stack_keeps_word_spills_and_stops_at_decode_gaps() {
+    let ir = riscv_ir_words(
+        &[
+            0xff01_0113, // addi sp, sp, -16
+            0x0011_2623, // sw ra, 12(sp)
+            0x00c1_2083, // lw ra, 12(sp)
+            0x0000_000b, // unknown
+            0x0001_2503, // lw a0, 0(sp)
+            0x0101_0113, // addi sp, sp, 16
+            0x0000_8067, // ret
+        ],
+        Mode::RiscV32,
+    );
+    assert_eq!(
+        ir.blocks[0].operations[2].stack_access,
+        Some(RiscVStackAccess {
+            offset: -4,
+            width: 32,
+            entry_register: Some(1),
+        })
+    );
+    let recovered = ir
+        .blocks
+        .iter()
+        .find(|block| block.address == 0x1010)
+        .unwrap();
+    assert!(recovered.recovered);
+    assert_eq!(recovered.operations[0].text, "a0 = load.32 [sp]");
+    assert!(recovered.operations[0].stack_access.is_none());
+}
+
+#[test]
+fn riscv_stack_revisits_loop_headers_when_an_alias_changes() {
+    let ir = riscv_ir_words(
+        &[
+            0xfe01_0113, // addi sp, sp, -32
+            0x0201_0413, // addi s0, sp, 32
+            0x0081_0293, // addi t0, sp, 8
+            0x0002_a503, // lw a0, 0(t0)
+            0xfe84_2583, // lw a1, -24(s0)
+            0x0042_8293, // addi t0, t0, 4
+            0xfe06_1ae3, // bnez a2, 0x100c
+            0x0000_8067, // ret
+        ],
+        Mode::RiscV64,
+    );
+    let header = ir
+        .blocks
+        .iter()
+        .find(|block| block.address == 0x100c)
+        .unwrap();
+    assert!(matches!(
+        header.terminator.exit,
+        xddis::decompile::IrExit::Branch { taken: 0x100c, .. }
+    ));
+    assert!(header.operations[0].stack_access.is_none());
+    assert_eq!(header.operations[1].stack_access.unwrap().offset, -24);
+}
 
 #[test]
 fn riscv_ir_models_narrow_results_and_memory_side_effects() {

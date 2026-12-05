@@ -107,6 +107,27 @@ fn recovers_riscv_switches_with_and_without_compressed_instructions() {
             ir.to_string()
                 .contains(&format!("34:bb_{:x}", table.case_targets[25]))
         );
+        let accesses: Vec<_> = ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .filter_map(|operation| operation.stack_access)
+            .collect();
+        let word_bytes = i64::from(mode.bitness() / 8);
+        assert_eq!(accesses.len(), 52);
+        for (register, offset) in [(1, -word_bytes), (8, -2 * word_bytes)] {
+            assert_eq!(
+                accesses
+                    .iter()
+                    .filter(|access| {
+                        access.offset == offset
+                            && access.width == mode.bitness()
+                            && access.entry_register == Some(register)
+                    })
+                    .count(),
+                26
+            );
+        }
     }
 }
 

@@ -148,6 +148,8 @@ For ELF images without section headers, xdDis maps code from `PT_LOAD`, recovers
 
 For RV32 and RV64, the IR lifts integer arithmetic, shifts, register moves, address calculations, and integer memory accesses, including compressed instructions. It shows extensions such as `sext.32->64` and emits the same operations as structured `riscv_effect` objects with `--emit ir-json`. Register indices are architectural numbers. Binary results and loads follow the RISC-V rules for the given width. Instructions outside this coverage appear as assembly in the IR.
 
+RISC-V IR shows stack accesses relative to the stack pointer on entry, so different base registers can identify the same location, such as `stack[-0x18]`. It retains offsets across branches when the incoming paths agree and can follow saved stack pointers through full-width stores and reloads. JSON exports the signed byte offset, access width, and original register number when the access transfers that register's entry value.
+
 <details>
 <summary>Analysis and decompilation limits</summary>
 
