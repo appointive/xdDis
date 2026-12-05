@@ -17,7 +17,7 @@ xdDis provides static analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF. 
 - [x] **Keep several functions open.** Give each function a tab with its own address, active view, editor layout, and scroll position. Switch and close tabs from the keyboard or tab bar.
 - [x] **Pin function tabs.** Keep pinned tabs on the left with their own scrolling area, close unpinned tabs in one action, and restore pins with the workspace.
 - [x] **Reorder function tabs by dragging.** Reorder pinned and regular tabs within their groups and restore both orders with the workspace.
-- [x] **Share xdDis activity on Discord.** Report the current analysis task, binary format, and architecture through optional Rich Presence.
+- [x] **Share xdDis activity on Discord.** Report the current analysis task, file name, binary format, architecture, and selected function name and address through optional Rich Presence.
 - [x] **Add a graph minimap.** Show the viewport and let users click or drag to move across control-flow graphs.
 - [x] **Save named function and graph favorites.** Favorite a function or a graph block. A block favorite captures its zoom and pan. The workspace also restores the latest graph viewport for each visited function.
 - [x] **Make partial analysis actionable.** Show phase and decode-budget progress, cancel pending analysis, and rerun with a higher limit while preserving the open workspace.

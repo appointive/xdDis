@@ -2,7 +2,6 @@ use super::{
     model::{LoadCheckpoint, LoadProgress, LoadRequest, Workspace},
     recovery::{Recovery, RecoveryStatus, RecoveryTarget, SavedRecovery},
     session::Session,
-    workbench::file_name,
 };
 use anyhow::{Result, anyhow};
 use eframe::egui::Context;
@@ -146,7 +145,10 @@ impl Load {
         session: Option<Session>,
         context: &Context,
     ) -> Result<Self> {
-        let name = file_name(&request.path);
+        let name = request.path.file_name().map_or_else(
+            || "Binary".to_owned(),
+            |name| name.to_string_lossy().into_owned(),
+        );
         let (sender, result) = mpsc::channel();
         let context = context.clone();
         let progress = Arc::new(Mutex::new(LoadProgress::ReadingBinary));

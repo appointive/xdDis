@@ -2,6 +2,59 @@ use super::*;
 use egui::{Event, FullOutput, PointerButton, Pos2, RawInput, Rect, Shape};
 use xddis::image::Image;
 
+#[test]
+fn discord_presence_follows_the_open_file_and_active_function() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("first.elf");
+    let second = temp.path().join("second.elf");
+    std::fs::write(&first, workspace_elf(&[0xe8, 1, 0, 0, 0, 0xc3, 0xc3])).unwrap();
+    std::fs::write(&second, workspace_elf(&[0xc3])).unwrap();
+    let context = Context::default();
+    let mut app = App::default();
+    assert!(app.discord_presence().binary.is_none());
+
+    app.load(first, &context);
+    let pending = app.discord_presence();
+    assert_eq!(pending.binary.unwrap().name, "first.elf");
+    assert!(pending.function.is_none());
+    finish_load(&mut app, &context);
+    let active = app.discord_presence();
+    assert_eq!(active.binary.unwrap().platform, Some(("ELF", "x86-64")));
+    assert_eq!(active.function.unwrap().address, 0x1000);
+
+    app.open_function(0x1006);
+    let function = app.discord_presence().function.unwrap();
+    assert_eq!(function.address, 0x1006);
+    assert_eq!(function.name, "sub_1006");
+    app.workspace
+        .as_ref()
+        .unwrap()
+        .annotations
+        .write()
+        .unwrap()
+        .edit(Target::Function(0x1006), Some("dispatch_event".into()));
+    assert_eq!(
+        app.discord_presence().function.unwrap().name,
+        "dispatch_event"
+    );
+    app.close_function_tab(1);
+    assert_eq!(app.discord_presence().function.unwrap().address, 0x1000);
+    app.close_function_tab(0);
+    let active = app.discord_presence();
+    assert_eq!(active.binary.unwrap().name, "first.elf");
+    assert!(active.function.is_none());
+
+    app.open_function(0x1006);
+    app.load(second, &context);
+    let pending = app.discord_presence();
+    assert_eq!(pending.binary.unwrap().name, "second.elf");
+    assert!(pending.function.is_none());
+    finish_load(&mut app, &context);
+    let active = app.discord_presence();
+    assert_eq!(active.binary.unwrap().name, "second.elf");
+    assert_eq!(active.function.unwrap().address, 0x1000);
+}
+
 fn save_paused_recovery(store: &RecoveryStore, binary: &Path) -> SavedRecovery {
     use xddis::analysis::Control;
 

@@ -17,6 +17,7 @@ const GITHUB_URL: &str = "https://github.com/appointive/xdDis";
 const CONNECT_RETRY: Duration = Duration::from_secs(1);
 const UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+const MAX_ACTIVITY_TEXT: usize = 128;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Preferences {
@@ -75,40 +76,77 @@ fn valid_id(id: &str) -> bool {
         && id.parse::<u64>().is_ok_and(|value| value > 0)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Presence {
     pub details: &'static str,
     pub binary: Option<BinaryContext>,
+    pub function: Option<FunctionContext>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct BinaryContext {
-    pub format: &'static str,
-    pub architecture: &'static str,
+    pub name: String,
+    pub platform: Option<(&'static str, &'static str)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct FunctionContext {
+    pub address: u64,
+    pub name: String,
 }
 
 impl Presence {
     pub const IDLE: Self = Self {
         details: "Ready to analyze a binary",
         binary: None,
+        function: None,
     };
 
-    fn activity(self, start: i64) -> activity::Activity<'static> {
+    fn activity(&self, start: i64) -> activity::Activity<'static> {
+        let details = if let Some(function) = &self.function {
+            let address = format!(" · {:#x}", function.address);
+            activity_text("", &function.name, &address, "Unnamed function")
+        } else {
+            self.details.to_owned()
+        };
+        let logo_text = if self.function.is_some() {
+            self.details
+        } else {
+            "xdDis"
+        };
         let mut output = activity::Activity::new()
             .activity_type(activity::ActivityType::Playing)
-            .details(self.details)
+            .details(details)
             .assets(
                 activity::Assets::new()
                     .large_image(LOGO_ASSET)
-                    .large_text("xdDis"),
+                    .large_text(logo_text),
             )
             .buttons(vec![activity::Button::new("GitHub", GITHUB_URL)])
             .timestamps(activity::Timestamps::new().start(start));
-        if let Some(binary) = self.binary {
-            output = output.state(format!("{} · {}", binary.format, binary.architecture));
+        if let Some(binary) = &self.binary {
+            let platform = binary.platform.map_or_else(String::new, |(format, arch)| {
+                format!(" · {format} · {arch}")
+            });
+            output = output.state(activity_text("File · ", &binary.name, &platform, "Unknown"));
         }
         output
     }
+}
+
+fn activity_text(prefix: &str, name: &str, suffix: &str, fallback: &str) -> String {
+    let cleaned: String = name.chars().filter(|ch| !ch.is_control()).collect();
+    let name = cleaned.trim();
+    let name = if name.is_empty() { fallback } else { name };
+    let limit = MAX_ACTIVITY_TEXT - prefix.len() - suffix.len();
+    if name.len() <= limit {
+        return format!("{prefix}{name}{suffix}");
+    }
+    let mut end = limit - '…'.len_utf8();
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{prefix}{}…{suffix}", &name[..end])
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -177,7 +215,7 @@ impl Discord {
                 "https://discord.com/developers/applications",
             );
             ui.label(muted(
-                "Shares the current activity, binary format, and architecture.",
+                "Shares the binary file name, selected function name and address, and current activity.",
             ));
             if let Some(error) = &self.error {
                 ui.colored_label(REJECT, error);
@@ -236,8 +274,8 @@ impl Discord {
             }
             self.worker = Some(sender);
         }
-        if self.last != Some(presence) {
-            if self.worker.as_ref().unwrap().send(presence).is_ok() {
+        if self.last.as_ref() != Some(&presence) {
+            if self.worker.as_ref().unwrap().send(presence.clone()).is_ok() {
                 self.last = Some(presence);
             } else {
                 self.worker = None;
@@ -273,18 +311,20 @@ fn run<Client: DiscordIpc>(
         }
         let mut current = Status::Waiting;
         if let Some(client) = &mut connection {
-            let due = last_sent.is_none_or(|(last, time): (Presence, Instant)| {
-                last != desired || time.elapsed() >= REFRESH_INTERVAL
-            });
+            let due = last_sent
+                .as_ref()
+                .is_none_or(|(last, time): &(Presence, Instant)| {
+                    last != &desired || time.elapsed() >= REFRESH_INTERVAL
+                });
             current = if due {
-                publish(client, desired, start)
+                publish(client, &desired, start)
             } else {
                 Status::Active
             };
             if current != Status::Active {
                 connection = None;
             } else if due {
-                last_sent = Some((desired, Instant::now()));
+                last_sent = Some((desired.clone(), Instant::now()));
             }
         }
         {
@@ -319,7 +359,7 @@ fn run<Client: DiscordIpc>(
     }
 }
 
-fn publish(client: &mut impl DiscordIpc, presence: Presence, start: i64) -> Status {
+fn publish(client: &mut impl DiscordIpc, presence: &Presence, start: i64) -> Status {
     if client.set_activity(presence.activity(start)).is_err() {
         return Status::Waiting;
     }
@@ -447,23 +487,52 @@ mod tests {
         let presence = Presence {
             details: "Exploring a control-flow graph",
             binary: Some(BinaryContext {
-                format: "ELF",
-                architecture: "AArch64",
+                name: "fixture.elf".into(),
+                platform: Some(("ELF", "AArch64")),
+            }),
+            function: Some(FunctionContext {
+                name: "dispatch_event".into(),
+                address: 0x401000,
             }),
         };
-        assert!(publish(&mut ipc, presence, 123) == Status::Active);
+        assert!(publish(&mut ipc, &presence, 123) == Status::Active);
         assert_eq!(ipc.sent[0].0, 1);
         assert_eq!(ipc.sent[0].1["cmd"], "SET_ACTIVITY");
         assert_eq!(
             ipc.sent[0].1["args"]["activity"],
             json!({
-                "type": 0, "details": "Exploring a control-flow graph", "state": "ELF · AArch64",
+                "type": 0, "details": "dispatch_event · 0x401000", "state": "File · fixture.elf · ELF · AArch64",
                 "timestamps": {"start": 123},
-                "assets": {"large_image": "xddis", "large_text": "xdDis"},
+                "assets": {"large_image": "xddis", "large_text": "Exploring a control-flow graph"},
                 "buttons": [{"label": "GitHub", "url": "https://github.com/appointive/xdDis"}]
             })
         );
         assert_eq!(ipc.sent[1], (4, json!({"ping": true})));
-        assert!(publish(&mut ipc, presence, 123) == Status::Rejected);
+        assert!(publish(&mut ipc, &presence, 123) == Status::Rejected);
+    }
+
+    #[test]
+    fn keeps_function_address_and_binary_platform_when_names_are_too_long() {
+        let presence = Presence {
+            details: "Inspecting lifted IR",
+            binary: Some(BinaryContext {
+                name: format!("\n{}", "界".repeat(80)),
+                platform: Some(("ELF", "AArch64")),
+            }),
+            function: Some(FunctionContext {
+                name: format!("\t{}", "損".repeat(80)),
+                address: u64::MAX,
+            }),
+        };
+        let payload = serde_json::to_value(presence.activity(123)).unwrap();
+        let state = payload["state"].as_str().unwrap();
+        let details = payload["details"].as_str().unwrap();
+        assert!(state.len() <= MAX_ACTIVITY_TEXT);
+        assert!(details.len() <= MAX_ACTIVITY_TEXT);
+        assert!(!state.contains('\n') && !details.contains('\t'));
+        assert!(state.starts_with("File · 界"));
+        assert!(state.ends_with("… · ELF · AArch64"));
+        assert!(details.starts_with("損"));
+        assert!(details.ends_with("… · 0xffffffffffffffff"));
     }
 }

@@ -1,7 +1,7 @@
 use super::{
     annotation_dialog::{self, EditDialog},
     annotations::Target,
-    discord::{BinaryContext, Discord, Presence},
+    discord::{BinaryContext, Discord, FunctionContext, Presence},
     explorer::Explorer,
     favorites::{self, Favorite},
     graph::{self, Graph, GraphViewport},
@@ -2696,15 +2696,34 @@ impl App {
         };
         Presence {
             details,
-            binary: self
-                .workspace
-                .as_ref()
-                .filter(|_| self.loading.is_none())
-                .map(|workspace| BinaryContext {
-                    format: format_label(workspace.format),
-                    architecture: workspace.mode.label(),
-                }),
+            binary: if let Some(load) = &self.loading {
+                Some(BinaryContext {
+                    name: load.task.name.clone(),
+                    platform: None,
+                })
+            } else {
+                self.workspace.as_ref().and_then(|workspace| {
+                    Some(BinaryContext {
+                        name: workspace.path.file_name()?.to_string_lossy().into_owned(),
+                        platform: Some((format_label(workspace.format), workspace.mode.label())),
+                    })
+                })
+            },
+            function: self.discord_function(),
         }
+    }
+
+    fn discord_function(&self) -> Option<FunctionContext> {
+        if self.loading.is_some() || self.show_plugins {
+            return None;
+        }
+        let address = self.location?.function;
+        let name = self
+            .workspace
+            .as_ref()?
+            .function_name(address)?
+            .into_owned();
+        Some(FunctionContext { address, name })
     }
 }
 
