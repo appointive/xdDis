@@ -10,20 +10,24 @@ Open a binary, follow a branch or cross-reference, and inspect the same address 
 
 ## Quick start
 
-From the project directory, build with stable Rust and Cargo. On Windows with the MSVC Rust toolchain, install the Visual Studio C++ Build Tools and a Windows SDK to link the executable and embed its icon.
+From the project directory, build the desktop app and CLI with stable Rust and Cargo on Windows, Linux, or macOS.
 
 ```sh
-cargo build --release --locked --features gui --bins
+cargo build-xddis
 ```
 
-For the animated build cat, run `pwsh -File scripts/build.ps1`. The script runs the same Cargo build, displays compiler output, and keeps Cargo's exit code. Non-interactive output uses plain Cargo logs.
+The build shows the animated cat in an interactive terminal and keeps Cargo's compiler output and exit status. Use `cargo build-xddis --plain` for standard Cargo logs. Redirected output and CI use plain mode automatically.
+
+- **Windows (MSVC)** needs the Visual Studio C++ Build Tools and a Windows SDK.
+- **Linux** needs a native C toolchain. On Debian or Ubuntu, install `build-essential pkg-config libgl1-mesa-dev libwayland-dev libxkbcommon-dev` for the desktop build.
+- **macOS** needs the Xcode Command Line Tools (`xcode-select --install`).
 
 | Platform | Open the desktop app | Check the CLI |
 | --- | --- | --- |
 | Windows (PowerShell) | `./target/release/xddis-gui.exe` | `./target/release/xddis.exe --help` |
 | Linux or macOS | `./target/release/xddis-gui` | `./target/release/xddis --help` |
 
-For a CLI-only build, run `cargo build --release --locked --bin xddis`. You can also pass a binary path as the first argument when launching the desktop app.
+Pass custom Cargo options after `--` to replace the default build options. For example, `cargo build-xddis -- --release --locked --bin xddis` builds only the CLI. You can also pass a binary path as the first argument when launching the desktop app.
 
 ```powershell
 ./target/release/xddis-gui.exe ./program.exe

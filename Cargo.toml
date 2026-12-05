@@ -6,6 +6,9 @@ rust-version = "1.85"
 description = "Static disassembly and control-flow analysis for x86, AArch64, RISC-V, LoongArch64, and eBPF"
 default-run = "xddis"
 
+[workspace]
+members = ["xtask"]
+
 [[bin]]
 name = "xddis-gui"
 path = "src/gui/main.rs"

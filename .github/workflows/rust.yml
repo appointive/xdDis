@@ -21,15 +21,25 @@ jobs:
     - name: Run tests
       run: cargo test --verbose
 
-  windows-desktop:
-    runs-on: windows-latest
+  desktop:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
     env:
       XDDIS_DISCORD_APP_ID: ${{ vars.XDDIS_DISCORD_APP_ID }}
     steps:
     - uses: actions/checkout@v4
-    - name: Build desktop app
-      run: cargo build --release --locked --features gui --bin xddis-gui
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y build-essential pkg-config libgl1-mesa-dev libwayland-dev libxkbcommon-dev
+    - name: Build desktop app and CLI
+      run: cargo build-xddis --plain
     - name: Upload desktop app with Discord presence
+      if: runner.os == 'Windows'
       uses: actions/upload-artifact@v4
       with:
         name: xddis-windows

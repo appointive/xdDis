@@ -1,0 +1,2 @@
+[alias]
+build-xddis = ["run", "--locked", "--quiet", "-p", "xtask", "--"]
