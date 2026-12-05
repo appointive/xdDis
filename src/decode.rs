@@ -8,7 +8,9 @@ mod native;
 mod render;
 pub(crate) mod x86;
 pub(crate) use builtin::ebpf_lddw_hint;
-pub(crate) use native::arm64::{Arm64ImportTracker, elf_plt_slot as arm64_elf_plt_slot};
+pub(crate) use native::arm64::{
+    Arm64AddressTracker, elf_plt_slot as arm64_elf_plt_slot, unsigned_guard as arm64_unsigned_guard,
+};
 pub(crate) use x86::x86_envelope_length;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +167,22 @@ pub(crate) fn x64_thunk_slot(
 pub(crate) enum AddressOrigin {
     Address(u64),
     Load(u64),
+    IndexedLoad {
+        table: u64,
+        instruction: u64,
+        register: u8,
+        index: PointerIndex,
+        entry_value: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PointerIndex {
+    Uxtw,
+    Lsl,
+    Sxtw,
+    Sxtx,
 }
 
 pub(crate) use native::MemoryReferences;

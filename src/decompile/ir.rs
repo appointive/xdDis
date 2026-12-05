@@ -1,6 +1,6 @@
 use super::{Abi, Exit, lift, lift_x86, recovered_addresses};
 use crate::{
-    analysis::{Analysis, DecodeIssue, EdgeKind, RecoveryMethod},
+    analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, RecoveryMethod},
     debug::DebugSymbols,
     decode::Flow,
     image::Mode,
@@ -41,6 +41,8 @@ impl IrBlock {
 pub struct IrOperation {
     pub address: u64,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub indirect_call: Option<IndirectCall>,
 }
 
 #[derive(Debug, Serialize)]
@@ -131,6 +133,7 @@ pub fn lift_ir(
                         IrOperation {
                             address,
                             text: format_operation(&line.text, flow),
+                            indirect_call: None,
                         }
                     })
                     .collect();
@@ -243,6 +246,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
         );
     for instruction in report.block_instructions(block) {
         last = instruction.address;
+        let indirect_call = report.indirect_calls.get(&last);
         let text = match (instruction.flow, report.import_at_transfer(last)) {
             (Flow::Next, _) => format!("asm {:?}", instruction.text),
             (Flow::Call { target }, Some((slot, import))) => {
@@ -265,9 +269,14 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                     .map_or_else(|| format!("{target:#x}"), |function| function.name.clone());
                 format!("call {name}")
             }
-            (Flow::Call { target: None }, None) => {
-                format!("call_indirect machine({:?})", instruction.text)
-            }
+            (Flow::Call { target: None }, None) => match indirect_call {
+                Some(call) => format!(
+                    "call_indirect machine({:?})  // {}",
+                    instruction.text,
+                    call.label()
+                ),
+                None => format!("call_indirect machine({:?})", instruction.text),
+            },
             (Flow::Jump { target }, Some((slot, import))) => {
                 exit = IrExit::ImportJump {
                     name: import.display_name(),
@@ -301,6 +310,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
         operations.push(IrOperation {
             address: last,
             text,
+            indirect_call: indirect_call.cloned(),
         });
     }
     IrBlock {

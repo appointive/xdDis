@@ -1570,6 +1570,7 @@ impl App {
                                     Phase::Decoding => "Decoding instructions",
                                     Phase::BuildingBlocks => "Building basic blocks",
                                     Phase::RecoveringJumpTables => "Resolving jump tables",
+                                    Phase::RecoveringIndirectCalls => "Resolving indirect calls",
                                     Phase::Finalizing => "Finalizing references",
                                 };
                                 ui.label(muted(format!("{phase} · {} decoded", progress.decoded)));
@@ -2360,6 +2361,15 @@ impl App {
                                         format!("Block {address:#x}"),
                                     ));
                                 }
+                            }
+                            Some(graph::Action::ShowCallTargets(address)) => {
+                                self.location = Some(Location {
+                                    address,
+                                    ..location
+                                });
+                                self.select_pane(Pane::References);
+                                self.scope = Scope::Instruction;
+                                self.direction = Direction::Outgoing;
                             }
                             None => {}
                         }

@@ -1,4 +1,6 @@
-use crate::decode::{Disassembler, Flow, Instruction, MemoryReferences, Syntax, paired_transfer};
+use crate::decode::{
+    Disassembler, Flow, Instruction, MemoryReferences, PointerIndex, Syntax, paired_transfer,
+};
 use crate::image::{Image, Mode};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -7,6 +9,7 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 mod checkpoint_delta;
 mod imports;
+mod indirect_calls;
 mod jump_table;
 mod resync;
 
@@ -36,6 +39,7 @@ pub enum Phase {
     Decoding,
     BuildingBlocks,
     RecoveringJumpTables,
+    RecoveringIndirectCalls,
     Finalizing,
 }
 
@@ -70,8 +74,18 @@ pub enum FunctionSource {
     Fallback,
     ImportThunk,
     RuntimeMain,
+    IndirectCall,
+    IndirectCandidate,
 }
 
+impl FunctionSource {
+    fn is_image_seed(self) -> bool {
+        !matches!(
+            self,
+            Self::DirectCall | Self::IndirectCall | Self::IndirectCandidate
+        )
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Function {
     pub name: String,
@@ -126,6 +140,50 @@ pub struct JumpTable {
     pub(crate) guard: SwitchGuard,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct IndirectCall {
+    pub pointer_address: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index: Option<CallTableIndex>,
+    /// Ordered slot targets, including duplicates. An unguarded index may
+    /// select additional addresses outside the observed relocation run.
+    pub targets: Vec<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct CallTableIndex {
+    pub load: u64,
+    pub register: u8,
+    pub extension: PointerIndex,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guarded_slots: Option<usize>,
+}
+
+impl IndirectCall {
+    pub fn label(&self) -> String {
+        match self.index {
+            None => format!(
+                "call pointer {:#x} -> {:#x}",
+                self.pointer_address, self.targets[0]
+            ),
+            Some(index) => {
+                let evidence = if index.guarded_slots.is_some() {
+                    "bounds checked"
+                } else {
+                    "relocation candidates"
+                };
+                let suffix = if self.truncated { ", truncated" } else { "" };
+                format!(
+                    "call table {:#x} ({} slots, {evidence}{suffix})",
+                    self.pointer_address,
+                    self.targets.len()
+                )
+            }
+        }
+    }
+}
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SwitchGuard {
     pub(crate) block: u64,
@@ -151,6 +209,7 @@ pub enum ReferenceKind {
     Memory,
     Import,
     Callback,
+    CallCandidate,
 }
 
 impl ReferenceKind {
@@ -161,6 +220,7 @@ impl ReferenceKind {
             Self::Memory => "memory",
             Self::Import => "import",
             Self::Callback => "callback",
+            Self::CallCandidate => "call candidate",
         }
     }
 }
@@ -222,6 +282,8 @@ pub struct Analysis {
     pub blocks: BTreeMap<u64, Block>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub jump_tables: BTreeMap<u64, JumpTable>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub indirect_calls: BTreeMap<u64, IndirectCall>,
     pub references: Vec<Reference>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub import_slots: BTreeMap<u64, crate::image::Import>,
@@ -342,6 +404,15 @@ impl Analysis {
         self.instructions
             .range(block.address..block.end)
             .map(|(_, instruction)| instruction)
+    }
+
+    pub fn block_indirect_calls(
+        &self,
+        block: &Block,
+    ) -> impl Iterator<Item = (u64, &IndirectCall)> {
+        self.indirect_calls
+            .range(block.address..block.end)
+            .map(|(&address, call)| (address, call))
     }
 
     pub fn reachable_blocks(&self, start: u64) -> BTreeSet<u64> {
@@ -558,6 +629,17 @@ fn run_analysis(
             saved = table_checkpoint;
         }
     }
+    if !image.arm64_code_pointers.is_empty() {
+        let call_checkpoint = analyzer.resolve_indirect_calls(
+            options,
+            !matches!(start, AnalysisStart::Restore(_)),
+            keep_checkpoint,
+            progress,
+        )?;
+        if call_checkpoint.is_some() {
+            saved = call_checkpoint;
+        }
+    }
     progress(analyzer.progress(Phase::Finalizing, limit), None)?;
     if !image.mode.is_x86() {
         add_native_references(image.mode, &mut analyzer.report);
@@ -650,12 +732,10 @@ impl Analyzer<'_, '_> {
     fn restore(&mut self, checkpoint: &Checkpoint, options: Options) -> Result<()> {
         checkpoint.validate_metadata(self.image.mode, options)?;
 
-        let mut saved_seeds = checkpoint.functions.iter().filter(|(_, function)| {
-            function
-                .sources
-                .iter()
-                .any(|source| *source != FunctionSource::DirectCall)
-        });
+        let mut saved_seeds = checkpoint
+            .functions
+            .iter()
+            .filter(|(_, function)| function.sources.iter().any(|source| source.is_image_seed()));
         ensure!(
             saved_seeds.clone().count() == self.report.functions.len()
                 && saved_seeds.all(|(address, saved)| {
@@ -664,7 +744,7 @@ impl Analyzer<'_, '_> {
                             && saved
                                 .sources
                                 .iter()
-                                .filter(|&&source| source != FunctionSource::DirectCall)
+                                .filter(|&&source| source.is_image_seed())
                                 .eq(fresh.sources.iter())
                     })
                 }),
@@ -822,6 +902,63 @@ impl Analyzer<'_, '_> {
             self.report.jump_tables.insert(jump, candidate.table);
         }
         Ok(saved)
+    }
+
+    fn resolve_indirect_calls(
+        &mut self,
+        options: Options,
+        may_decode: bool,
+        keep_checkpoint: bool,
+        progress: &mut Observer<'_>,
+    ) -> Result<Option<Checkpoint>> {
+        let limit = options.max_instructions;
+        let mut saved = None;
+        loop {
+            progress(self.progress(Phase::RecoveringIndirectCalls, limit), None)?;
+            let calls = indirect_calls::find(self.image, &self.report);
+            if may_decode && !self.report.is_partial() {
+                let old_functions = self.report.functions.len();
+                for call in calls.values() {
+                    let source = if call
+                        .index
+                        .is_some_and(|index| index.guarded_slots.is_none())
+                    {
+                        FunctionSource::IndirectCandidate
+                    } else {
+                        FunctionSource::IndirectCall
+                    };
+                    for &target in &call.targets {
+                        self.add_function(target, source);
+                    }
+                }
+                if !self.pending.is_empty() {
+                    self.visit(options, None, progress)?;
+                    if keep_checkpoint && self.report.is_partial() {
+                        saved = Some(self.checkpoint(options.syntax, None, None));
+                    }
+                    self.build_blocks();
+                    continue;
+                }
+                if self.report.functions.len() != old_functions {
+                    // A decoded block promoted to a function can no longer
+                    // inherit an index guard from another entry.
+                    continue;
+                }
+            }
+            for (&source, call) in &calls {
+                self.reference(source, call.pointer_address, ReferenceKind::Memory);
+                let kind = if call.index.is_some() {
+                    ReferenceKind::CallCandidate
+                } else {
+                    ReferenceKind::Call
+                };
+                for &target in &call.targets {
+                    self.reference(source, target, kind);
+                }
+            }
+            self.report.indirect_calls = calls;
+            return Ok(saved);
+        }
     }
 
     fn add_function(&mut self, address: u64, source: FunctionSource) {

@@ -4,8 +4,8 @@ use object::{
 };
 use xddis::{
     analysis::{
-        AnalysisStart, Control, FunctionSource, Options, ReferenceKind, analyze,
-        analyze_incremental, analyze_with_checkpoints,
+        Analysis, AnalysisStart, CheckpointDelta, Control, FunctionSource, IndirectCall, Options,
+        ReferenceKind, analyze, analyze_incremental, analyze_with_checkpoints,
     },
     decode::Flow,
     decompile::{Abi, IrExit, decompile_with_abi, lift_ir},
@@ -32,6 +32,11 @@ const ARM64_PAC: &[u8] = include_bytes!("fixtures/elf-imports/imports-arm64-pac-
 // Add --pack-dyn-relocs=relr to generate start-arm64-relr.elf.
 const ARM64_START_RELA: &[u8] = include_bytes!("fixtures/elf-imports/start-arm64-rela.elf");
 const ARM64_START_RELR: &[u8] = include_bytes!("fixtures/elf-imports/start-arm64-relr.elf");
+// zig cc -target aarch64-linux-gnu -c call-tables-arm64.S -o call-tables-arm64.o
+// zig ld.lld -shared -s --no-relax call-tables-arm64.o -o call-tables-arm64-rela.so
+// Add --pack-dyn-relocs=relr to generate call-tables-arm64-relr.so.
+const ARM64_TABLE_RELA: &[u8] = include_bytes!("fixtures/elf-imports/call-tables-arm64-rela.so");
+const ARM64_TABLE_RELR: &[u8] = include_bytes!("fixtures/elf-imports/call-tables-arm64-relr.so");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -651,4 +656,132 @@ fn runtime_main_migrates_an_older_analysis_queue_on_resume() {
     assert!(checkpoint.is_some() && next.is_none());
     assert_eq!(resumed.functions, full.functions);
     assert_eq!(resumed.references, full.references);
+}
+
+fn indirect_in(report: &Analysis, start: u64) -> Option<(u64, &IndirectCall)> {
+    report
+        .reachable_blocks(start)
+        .into_iter()
+        .find_map(|block| report.block_indirect_calls(&report.blocks[&block]).next())
+}
+
+#[test]
+fn aarch64_indirect_calls_distinguish_guards_from_relocation_runs() {
+    for bytes in [
+        ARM64_TABLE_RELA,
+        ARM64_TABLE_RELR,
+        &without_sections(ARM64_TABLE_RELA),
+        &without_sections(ARM64_TABLE_RELR),
+    ] {
+        let image = Image::parse(bytes).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        assert!(image.warnings.is_empty(), "{:?}", image.warnings);
+        assert_eq!(report.indirect_calls.len(), 4);
+        let entry = |name| image.resolve(name).unwrap();
+        let (source, bounded) = indirect_in(&report, entry("bounded")).unwrap();
+        assert_eq!(bounded.index.unwrap().guarded_slots, Some(3));
+        assert_eq!(bounded.targets.len(), 3);
+        assert_eq!(bounded.targets[0], bounded.targets[2]);
+        let candidate = indirect_in(&report, entry("candidate")).unwrap().1;
+        assert_eq!(candidate.targets.len(), 4);
+        assert!(candidate.index.unwrap().guarded_slots.is_none());
+        assert_eq!(bounded.targets, candidate.targets[..3]);
+        let other_entry = indirect_in(&report, entry("shared_dispatch")).unwrap().1;
+        assert_eq!(other_entry.targets, candidate.targets);
+        assert!(other_entry.index.unwrap().guarded_slots.is_none());
+        let (call, fixed) = indirect_in(&report, entry("fixed_pointer")).unwrap();
+        assert_eq!(fixed.targets, [bounded.targets[0]]);
+        assert!(fixed.index.is_none());
+        let target = fixed.targets[0];
+        assert!(report.references_to(target).iter().any(|reference| {
+            reference.kind == ReferenceKind::Call && reference.source == call
+        }));
+        assert_eq!(
+            report
+                .references_to(target)
+                .iter()
+                .filter(|reference| {
+                    reference.kind == ReferenceKind::CallCandidate && reference.source == source
+                })
+                .count(),
+            1
+        );
+        for &target in &candidate.targets {
+            assert!(report.instructions.contains_key(&target));
+        }
+        assert!(
+            report.functions[&bounded.targets[1]]
+                .sources
+                .contains(&FunctionSource::IndirectCall)
+        );
+        assert_eq!(
+            report.functions[&candidate.targets[3]].sources,
+            [FunctionSource::IndirectCandidate].into()
+        );
+        assert!(indirect_in(&report, entry("clobbered")).is_none());
+        assert!(indirect_in(&report, entry("writable")).is_none());
+
+        let ir = lift_ir(&report, Mode::Arm64, entry("bounded"), Abi::SystemV64, None).unwrap();
+        let operation = ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|operation| operation.address == source)
+            .unwrap();
+        assert_eq!(operation.indirect_call.as_ref(), Some(bounded));
+        assert!(operation.text.contains("3 slots, bounds checked"));
+        assert!(!report.reachable_blocks(entry("bounded")).contains(&target));
+    }
+}
+
+#[test]
+fn arm64_callback_targets_preserve_incremental_checkpoint_work() {
+    let bytes = without_sections(ARM64_TABLE_RELR);
+    let image = Image::parse(&bytes).unwrap();
+    let full = analyze(&image, &[], Options::default()).unwrap();
+    let limits = |max_instructions| Options {
+        max_instructions,
+        ..Options::default()
+    };
+    let (_, first) = analyze_incremental(&image, &[], limits(12), None, |_| Ok(())).unwrap();
+    let first = first.unwrap();
+    // This budget ends after the indexed calls have scheduled new functions.
+    let (partial, second) = analyze_incremental(
+        &image,
+        &[],
+        limits(full.instructions.len() - 3),
+        Some(&first),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let second = second.unwrap();
+    assert!(partial.functions.values().any(|function| {
+        function
+            .sources
+            .contains(&FunctionSource::IndirectCandidate)
+    }));
+    let delta = CheckpointDelta::between(&first, &second).unwrap();
+    let mut patched = first;
+    delta.apply(&mut patched).unwrap();
+    assert_eq!(patched, second);
+
+    let (snapshot, saved) = analyze_with_checkpoints(
+        &image,
+        &[],
+        limits(full.instructions.len() - 3),
+        AnalysisStart::Restore(&patched),
+        |_, _| Ok(Control::Continue),
+    )
+    .unwrap();
+    assert_eq!(saved.as_ref(), Some(&patched));
+    assert_eq!(snapshot.indirect_calls, partial.indirect_calls);
+    assert_eq!(snapshot.instructions, partial.instructions);
+
+    let (resumed, next) =
+        analyze_incremental(&image, &[], Options::default(), Some(&patched), |_| Ok(())).unwrap();
+    assert!(next.is_none());
+    assert_eq!(resumed.functions, full.functions);
+    assert_eq!(resumed.instructions, full.instructions);
+    assert_eq!(resumed.references, full.references);
+    assert_eq!(resumed.indirect_calls, full.indirect_calls);
 }

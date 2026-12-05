@@ -160,6 +160,100 @@ pub(super) fn read<'a, Elf: FileHeader<Endian = Endianness>>(
     Ok(())
 }
 
+pub(super) fn arm64_code_pointers(
+    image: &Image<'_>,
+    file: &ElfFile64<'_>,
+) -> Result<BTreeMap<u64, u64>> {
+    let Some(tables) = Tables::read(file)? else {
+        return Ok(BTreeMap::new());
+    };
+    if tables.get(elf::DT_RELSZ).unwrap_or(0) != 0 {
+        return Ok(BTreeMap::new());
+    }
+    let endian = file.endian();
+    let immutable: Vec<_> = file
+        .elf_program_headers()
+        .iter()
+        .filter_map(|segment| {
+            let flags = segment.p_flags(endian);
+            let kind = segment.p_type(endian);
+            if kind != elf::PT_GNU_RELRO
+                && !(kind == elf::PT_LOAD && flags & (elf::PF_W | elf::PF_X) == 0)
+            {
+                return None;
+            }
+            let start = segment.p_vaddr(endian);
+            let size = segment.p_filesz(endian).min(segment.p_memsz(endian));
+            Some(start..start.checked_add(size)?)
+        })
+        .collect();
+    if immutable.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut pointers = BTreeMap::new();
+    let mut insert = |slot: u64, target: Option<u64>| {
+        let Some(end) = slot.checked_add(8) else {
+            return;
+        };
+        if slot % 8 != 0
+            || !immutable
+                .iter()
+                .any(|range| range.start <= slot && end <= range.end)
+        {
+            return;
+        }
+        let target = target.filter(|&target| {
+            target != 0
+                && target % 4 == 0
+                && image.code_at(target).is_some()
+                && image.file_data_at(slot, 8).is_some()
+        });
+        match pointers.entry(slot) {
+            Entry::Vacant(entry) => {
+                entry.insert(target);
+            }
+            Entry::Occupied(mut entry) => {
+                entry.insert(None);
+            }
+        }
+    };
+    for (address, size) in [
+        (elf::DT_RELA, elf::DT_RELASZ),
+        (elf::DT_JMPREL, elf::DT_PLTRELSZ),
+    ] {
+        if tables.get(size).unwrap_or(0) == 0 {
+            continue;
+        }
+        ensure!(
+            tables.relocation_type(address)? == elf::DT_RELA,
+            "invalid ELF64 DT_PLTREL"
+        );
+        for row in tables.relocations::<elf::Rela64<_>>(image, address, size, elf::DT_RELAENT)? {
+            let target = (row.r_type(endian, false) == elf::R_AARCH64_RELATIVE
+                && row.r_sym(endian, false) == 0)
+                .then(|| row.r_addend(endian) as u64);
+            insert(row.r_offset(endian), target);
+        }
+    }
+    tables.visit_packed_relative(image, |base, mut bits| {
+        while bits != 0 {
+            let slot = base + u64::from(bits.trailing_zeros()) * 8;
+            bits &= bits - 1;
+            if immutable.iter().any(|range| range.contains(&slot)) {
+                let target = image
+                    .file_data_at(slot, 8)
+                    .map(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()));
+                insert(slot, target);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(pointers
+        .into_iter()
+        .filter_map(|(slot, target)| target.map(|target| (slot, target)))
+        .collect())
+}
+
 pub(super) fn relocated_code_pointer(
     image: &Image<'_>,
     file: &ElfFile64<'_>,
@@ -514,28 +608,43 @@ impl Tables {
     }
 
     fn has_packed_relative_at(&self, image: &Image<'_>, slot: u64) -> Result<bool> {
+        let mut found = false;
+        self.visit_packed_relative(image, |base, bits| {
+            let matches = slot.checked_sub(base).is_some_and(|offset| {
+                offset < 63 * 8 && offset % 8 == 0 && bits & (1 << (offset / 8)) != 0
+            });
+            ensure!(!found || !matches, "duplicate ELF RELR slot");
+            found |= matches;
+            Ok(())
+        })?;
+        Ok(found)
+    }
+
+    fn visit_packed_relative(
+        &self,
+        image: &Image<'_>,
+        mut visit: impl FnMut(u64, u64) -> Result<()>,
+    ) -> Result<()> {
         if self.get(DT_RELRSZ).unwrap_or(0) == 0 {
-            return Ok(false);
+            return Ok(());
         }
         ensure!(self.get(DT_RELRENT) == Some(8), "invalid ELF64 DT_RELRENT");
         let entries = self.relocations::<U64<_>>(image, DT_RELR, DT_RELRSZ, DT_RELRENT)?;
         let mut next = None;
-        let mut found = false;
         for entry in entries {
             let entry = entry.get(self.endian);
-            let (matches, following) = if entry & 1 == 0 {
-                (entry == slot, entry.checked_add(8))
+            let (base, bits, size) = if entry & 1 == 0 {
+                (entry, 1, 8)
             } else {
                 let base = next.context("ELF RELR bitmap has no base address")?;
-                let matches = slot.checked_sub(base).is_some_and(|offset| {
-                    offset < 63 * 8 && offset % 8 == 0 && entry & (2 << (offset / 8)) != 0
-                });
-                (matches, base.checked_add(63 * 8))
+                (base, entry >> 1, 63 * 8)
             };
-            ensure!(!found || !matches, "duplicate ELF RELR slot");
-            found |= matches;
-            next = Some(following.context("ELF RELR address overflows")?);
+            next = Some(
+                base.checked_add(size)
+                    .context("ELF RELR address overflows")?,
+            );
+            visit(base, bits)?;
         }
-        Ok(found)
+        Ok(())
     }
 }

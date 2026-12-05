@@ -1,7 +1,7 @@
 use super::{Analysis, Function, FunctionSource, Reference, ReferenceKind};
 use crate::{
     decode::{
-        Arm64ImportTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot, x64_thunk_slot,
+        Arm64AddressTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot, x64_thunk_slot,
         x86_import_operand,
     },
     image::{Format, Image, Mode},
@@ -102,7 +102,7 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
         .collect();
     if image.mode == Mode::Arm64 {
         for block in report.blocks.values() {
-            let mut tracker = Arm64ImportTracker::default();
+            let mut tracker = Arm64AddressTracker::default();
             transfers.extend(report.block_instructions(block).filter_map(|instruction| {
                 let slot = function_slot(report, tracker.transfer_slot(instruction)?)?;
                 Some((instruction.address, slot))

@@ -37,6 +37,7 @@ impl GraphViewport {
 pub enum Action {
     Select { address: u64, open_assembly: bool },
     AddFavorite(u64),
+    ShowCallTargets(u64),
 }
 
 struct Node {
@@ -282,6 +283,25 @@ impl Graph {
                         event = Some(Action::AddFavorite(node.address));
                         ui.close_menu();
                     }
+                    for (address, call) in workspace
+                        .report
+                        .block_indirect_calls(&workspace.report.blocks[&node.address])
+                    {
+                        if ui
+                            .button(format!(
+                                "{} at {address:#x}",
+                                if call.index.is_some() {
+                                    "Show Call Candidates"
+                                } else {
+                                    "Show Call Target"
+                                }
+                            ))
+                            .clicked()
+                        {
+                            event = Some(Action::ShowCallTargets(address));
+                            ui.close_menu();
+                        }
+                    }
                 });
             }
         }
@@ -509,7 +529,14 @@ fn draw_node(
                 TEXT,
             );
         }
-        if block.instruction_count > 3 {
+        if let Some((_, call)) = workspace.report.block_indirect_calls(block).next() {
+            let label = if call.index.is_some() {
+                format!("Indirect call · {} slots", call.targets.len())
+            } else {
+                format!("Indirect call → {:#x}", call.targets[0])
+            };
+            painter.text(pos(12.0, 93.0), Align2::LEFT_TOP, label, mono(11.0), ACCENT);
+        } else if block.instruction_count > 3 {
             painter.text(
                 pos(12.0, 93.0),
                 Align2::LEFT_TOP,

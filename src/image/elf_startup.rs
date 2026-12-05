@@ -1,6 +1,6 @@
 use super::{Image, Import, Mode, RuntimeMain, elf_dynamic};
 use crate::decode::{
-    AddressOrigin, Arm64ImportTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot,
+    AddressOrigin, Arm64AddressTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot,
     x64_thunk_slot, x86::X64FirstArgument, x86_import_operand,
 };
 use object::{
@@ -19,7 +19,7 @@ pub(super) fn find_main(image: &Image<'_>, file: &ElfFile64<'_>) -> Option<Runti
     let fixed_address = file.elf_header().e_type(file.endian()) == elf::ET_EXEC;
     let mut decoder = Disassembler::new(image.mode, Syntax::Intel);
     let mut x86 = X64FirstArgument::new(fixed_address);
-    let mut arm64 = Arm64ImportTracker::default();
+    let mut arm64 = Arm64AddressTracker::default();
     let mut address = entry;
     for _ in 0..32 {
         let instruction = image.decode_at(&mut decoder, address).ok()?;
@@ -60,6 +60,7 @@ pub(super) fn find_main(image: &Image<'_>, file: &ElfFile64<'_>) -> Option<Runti
                     AddressOrigin::Load(slot) => {
                         elf_dynamic::relocated_code_pointer(image, file, slot).ok()??
                     }
+                    AddressOrigin::IndexedLoad { .. } => return None,
                 };
                 return (main != entry
                     && main % image.mode.instruction_alignment() == 0

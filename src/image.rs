@@ -102,6 +102,8 @@ pub struct Image<'a> {
     pub function_starts: Vec<u64>,
     pub warnings: Vec<String>,
     #[serde(skip)]
+    pub(crate) arm64_code_pointers: BTreeMap<u64, u64>,
+    #[serde(skip)]
     code_regions: Vec<usize>,
     #[serde(skip)]
     ebpf_relocations: Option<ebpf::Relocations>,
@@ -180,6 +182,7 @@ impl<'a> Image<'a> {
             unwind_starts: Vec::new(),
             function_starts: Vec::new(),
             warnings: Vec::new(),
+            arm64_code_pointers: BTreeMap::new(),
             code_regions: Vec::new(),
             ebpf_relocations: None,
         };
@@ -188,6 +191,14 @@ impl<'a> Image<'a> {
         image.load_metadata(&file);
         if let object::File::Elf64(file) = &file {
             image.runtime_main = elf_startup::find_main(&image, file);
+            if image.mode == Mode::Arm64 {
+                match elf_dynamic::arm64_code_pointers(&image, file) {
+                    Ok(pointers) => image.arm64_code_pointers = pointers,
+                    Err(error) => image
+                        .warnings
+                        .push(format!("could not read AArch64 code pointers: {error}")),
+                }
+            }
         }
         image.read_platform_starts(&file);
         Ok(image)
@@ -232,6 +243,7 @@ impl<'a> Image<'a> {
             unwind_starts: Vec::new(),
             function_starts: Vec::new(),
             warnings: Vec::new(),
+            arm64_code_pointers: BTreeMap::new(),
             code_regions: Vec::new(),
             ebpf_relocations: None,
         };

@@ -1,5 +1,5 @@
 use super::{bits, signed};
-use crate::decode::{AddressOrigin as Origin, Flow, Instruction};
+use crate::decode::{AddressOrigin as Origin, Flow, Instruction, PointerIndex};
 
 const AUTIA1716: u32 = 0xd503_219f;
 
@@ -108,19 +108,28 @@ pub(crate) fn elf_plt_slot(entry: u64, bytes: &[u8]) -> Option<u64> {
 // Keep provenance inside a decoded block. Any instruction with unmodeled
 // effects ends the proof, and a call clears all registers before fallthrough.
 #[derive(Default)]
-pub(crate) struct Arm64ImportTracker {
+pub(crate) struct Arm64AddressTracker {
     registers: [Option<Origin>; 31],
     next: Option<u64>,
+    written: u32,
 }
 
-impl Arm64ImportTracker {
+impl Arm64AddressTracker {
     pub(crate) fn first_argument(&self) -> Option<Origin> {
         self.registers[0]
     }
 
     pub(crate) fn transfer_slot(&mut self, instruction: &Instruction) -> Option<u64> {
-        if self.next != Some(instruction.address) {
+        match self.observe_transfer(instruction)? {
+            Origin::Load(slot) => Some(slot),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn observe_transfer(&mut self, instruction: &Instruction) -> Option<Origin> {
+        if self.next.is_some() && self.next != Some(instruction.address) {
             self.registers.fill(None);
+            self.written = u32::MAX;
         }
         self.next = Some(instruction.end());
         let word = u32::from_le_bytes(instruction.bytes.as_slice().try_into().ok()?);
@@ -130,10 +139,10 @@ impl Arm64ImportTracker {
         let source = get(rn);
         if instruction.flow != Flow::Next {
             self.registers.fill(None);
-            return match (word & 0xffff_fc1f, source) {
-                (0xd61f_0000 | 0xd63f_0000, Some(Origin::Load(slot))) => Some(slot),
-                _ => None,
-            };
+            self.written = u32::MAX;
+            return matches!(word & 0xffff_fc1f, 0xd61f_0000 | 0xd63f_0000)
+                .then_some(source)
+                .flatten();
         }
         let pc_kind = word & 0x9f00_0000;
         let origin = if matches!(pc_kind, 0x1000_0000 | 0x9000_0000) {
@@ -164,6 +173,27 @@ impl Arm64ImportTracker {
                 )),
                 _ => None,
             }
+        } else if word & 0xffe0_1c00 == 0xf860_1800 {
+            // LDR Xt, [Xn, Rm{, extend} #3] loads a pointer-sized table entry.
+            let register = bits(word, 16, 5) as u8;
+            match (source, register, bits(word, 13, 3)) {
+                (Some(Origin::Address(table)), 0..=30, option @ (2 | 3 | 6 | 7)) => {
+                    let index = match option {
+                        2 => PointerIndex::Uxtw,
+                        3 => PointerIndex::Lsl,
+                        6 => PointerIndex::Sxtw,
+                        _ => PointerIndex::Sxtx,
+                    };
+                    Some(Origin::IndexedLoad {
+                        table,
+                        instruction: instruction.address,
+                        register,
+                        index,
+                        entry_value: self.written & (1 << register) == 0,
+                    })
+                }
+                _ => None,
+            }
         } else if word & 0xff00_0000 == 0x5800_0000 {
             memory_target(word, instruction.address).map(Origin::Load)
         } else if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
@@ -178,6 +208,7 @@ impl Arm64ImportTracker {
             match word {
                 0xd503_201f | 0xd503_245f | 0xd503_249f | 0xd503_24df => {}
                 AUTIA1716 => {
+                    self.written |= 1 << 17;
                     if !matches!((get(16), get(17)), (Some(Origin::Address(a)), Some(Origin::Load(b))) if a == b)
                     {
                         self.registers[17] = None;
@@ -190,17 +221,45 @@ impl Arm64ImportTracker {
                         for register in [rd, bits(word, 10, 5) as usize] {
                             if let Some(value) = self.registers.get_mut(register) {
                                 *value = None;
+                                self.written |= 1 << register;
                             }
                         }
                     }
                 }
-                _ => self.registers.fill(None),
+                _ => {
+                    self.registers.fill(None);
+                    self.written = u32::MAX;
+                }
             }
             return None;
         };
         if let Some(register) = self.registers.get_mut(rd) {
             *register = origin;
+            self.written |= 1 << rd;
         }
         None
     }
+}
+
+pub(crate) fn unsigned_guard(
+    compare: &Instruction,
+    branch: &Instruction,
+    taken: bool,
+) -> Option<(u8, bool, usize)> {
+    let cmp = u32::from_le_bytes(compare.bytes.as_slice().try_into().ok()?);
+    let br = u32::from_le_bytes(branch.bytes.as_slice().try_into().ok()?);
+    if cmp & 0x7f80_001f != 0x7100_001f
+        || br & 0xff00_0010 != 0x5400_0000
+        || compare.end() != branch.address
+        || bits(cmp, 5, 5) == 31
+    {
+        return None;
+    }
+    let limit = (bits(cmp, 10, 12) << (bits(cmp, 22, 1) * 12)) as usize;
+    let count = match (br & 0xf, taken) {
+        (8, false) | (9, true) => limit + 1, // HI / LS
+        (2, false) | (3, true) => limit,     // HS / LO
+        _ => return None,
+    };
+    Some((bits(cmp, 5, 5) as u8, cmp >> 31 != 0, count))
 }
