@@ -18,6 +18,8 @@ cargo build-xddis
 
 The build shows the animated cat in an interactive terminal and keeps Cargo's compiler output and exit status. Use `cargo build-xddis --plain` for standard Cargo logs. Redirected output and CI use plain mode automatically.
 
+Run `cargo build-xddis --files` to see which Cargo targets were compiled or cached, followed by the project Rust files referenced by their dependency records. Rust compiles each crate together. For a development build with Cargo's incremental compilation, use `cargo build-xddis --files -- --locked --features gui --bins`.
+
 - **Windows (MSVC)** needs the Visual Studio C++ Build Tools and a Windows SDK.
 - **Linux** needs a native C toolchain. On Debian or Ubuntu, install `build-essential pkg-config libgl1-mesa-dev libwayland-dev libxkbcommon-dev` for the desktop build.
 - **macOS** needs the Xcode Command Line Tools (`xcode-select --install`).

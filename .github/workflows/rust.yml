@@ -19,7 +19,7 @@ jobs:
     - name: Build
       run: cargo build --verbose
     - name: Run tests
-      run: cargo test --verbose
+      run: cargo test --workspace --verbose
 
   desktop:
     runs-on: ${{ matrix.os }}
@@ -39,11 +39,11 @@ jobs:
     - name: Build desktop app and CLI on Windows
       if: runner.os == 'Windows'
       shell: cmd
-      run: cargo build-xddis --plain
+      run: cargo build-xddis --files --plain
     - name: Build desktop app and CLI on Linux or macOS
       if: runner.os != 'Windows'
       shell: bash
-      run: cargo build-xddis --plain
+      run: cargo build-xddis --files --plain
     - name: Upload desktop app with Discord presence
       if: runner.os == 'Windows'
       uses: actions/upload-artifact@v4

@@ -4154,6 +4154,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anstream",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
