@@ -17,6 +17,9 @@ const ARM64_FORMATS: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-f
 // zig cc -target aarch64-linux-gnu -c switch-arm64-stack.S -o stack.o
 // zig ld.lld -shared -s --no-relax stack.o -o switch-arm64-stack.so
 const ARM64_STACK: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-stack.so");
+// zig cc -target aarch64-linux-gnu -c switch-arm64-loop.S -o loop.o
+// zig ld.lld -shared -s --no-relax loop.o -o switch-arm64-loop.so
+const ARM64_LOOP: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-loop.so");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -250,6 +253,117 @@ fn aarch64_switch_checks_stack_writes_and_all_incoming_paths() {
         let report = analyze(&changed, &[], Options::default()).unwrap();
         assert!(!report.jump_tables.contains_key(&jump), "{description}");
     }
+}
+
+#[test]
+fn aarch64_switch_keeps_case_edges_that_loop_to_the_guard() {
+    let bytes = without_sections(ARM64_LOOP);
+    let image = Image::parse(&bytes).unwrap();
+    let start = image.resolve("switch_in_loop").unwrap();
+    let guard = start + 16;
+    let dispatch = start + 24;
+    let jump = start + 36;
+    let loop_case = start + 40;
+    let full = analyze(&image, &[], Options::default()).unwrap();
+    let table = &full.jump_tables[&jump];
+    assert_eq!(table.case_targets, [loop_case, start + 52, start + 60]);
+    assert_eq!(table.default_target, start + 60);
+    assert!(
+        full.blocks[&dispatch]
+            .successors
+            .iter()
+            .any(|edge| edge.kind == EdgeKind::Case && edge.target == loop_case)
+    );
+    assert!(
+        full.blocks[&loop_case]
+            .successors
+            .iter()
+            .any(|edge| edge.target == guard)
+    );
+    let ir = lift_ir(&full, Mode::Arm64, start, Abi::SystemV64, None).unwrap();
+    assert!(ir.blocks.iter().any(|block| {
+        block.terminator.address == jump
+            && matches!(&block.terminator.exit, IrExit::Switch { case_targets, .. }
+                    if case_targets == &table.case_targets)
+    }));
+    for budget in 13..full.instructions.len() {
+        let (_, checkpoint) = analyze_incremental(
+            &image,
+            &[],
+            Options {
+                max_instructions: budget,
+                ..Options::default()
+            },
+            None,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let stored = serde_json::to_value(checkpoint.unwrap()).unwrap();
+        assert!(stored["jump_tables"]["arm64_case_origins"].is_object());
+        let checkpoint = serde_json::from_value(stored).unwrap();
+        let (resumed, next) =
+            analyze_incremental(&image, &[], Options::default(), Some(&checkpoint), |_| {
+                Ok(())
+            })
+            .unwrap();
+        assert!(next.is_none());
+        assert_eq!(
+            serde_json::to_value(resumed).unwrap(),
+            serde_json::to_value(&full).unwrap(),
+            "budget {budget}"
+        );
+    }
+
+    // A case can also enter the whole bounds check without a separate block.
+    let mut direct = bytes.clone();
+    direct[file_offset(&image, table.address)] = (-6_i8) as u8;
+    let changed = Image::parse(&direct).unwrap();
+    let report = analyze(&changed, &[], Options::default()).unwrap();
+    assert_eq!(report.jump_tables[&jump].case_targets[0], guard);
+    // Entering at the conditional branch would bypass its compare.
+    direct[file_offset(&image, table.address)] = (-5_i8) as u8;
+    let changed = Image::parse(&direct).unwrap();
+    let report = analyze(&changed, &[], Options::default()).unwrap();
+    assert!(report.jump_tables.is_empty());
+}
+
+#[test]
+fn aarch64_switch_drops_a_table_if_a_case_changes_its_base() {
+    let image = Image::parse(ARM64_LOOP).unwrap();
+    let start = image.resolve("switch_in_loop").unwrap();
+    let mut bytes = ARM64_LOOP.to_vec();
+    let changed = file_offset(&image, start + 44);
+    bytes[changed..changed + 4].copy_from_slice(&0xaa02_03f3_u32.to_le_bytes()); // mov x19, x2
+    let image = Image::parse(&bytes).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    assert!(report.instructions.contains_key(&(start + 44)));
+    assert!(report.jump_tables.is_empty());
+}
+
+#[test]
+fn older_aarch64_checkpoint_can_resume_without_case_origins() {
+    let image = Image::parse(ARM64_LOOP).unwrap();
+    let (_, saved) = analyze_incremental(
+        &image,
+        &[],
+        Options {
+            max_instructions: 15,
+            ..Options::default()
+        },
+        None,
+        |_| Ok(()),
+    )
+    .unwrap();
+    let mut stored = serde_json::to_value(saved.unwrap()).unwrap();
+    let scan = stored["jump_tables"].as_object_mut().unwrap();
+    assert!(scan.remove("arm64_case_origins").is_some());
+    let legacy = serde_json::from_value(stored).unwrap();
+    let (resumed, next) =
+        analyze_incremental(&image, &[], Options::default(), Some(&legacy), |_| Ok(())).unwrap();
+    let full = analyze(&image, &[], Options::default()).unwrap();
+    assert!(next.is_none());
+    assert_eq!(resumed.instructions, full.instructions);
+    assert!(resumed.jump_tables.is_empty());
 }
 
 fn relative_table() -> Vec<u8> {

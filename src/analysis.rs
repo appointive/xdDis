@@ -435,6 +435,27 @@ impl std::error::Error for InvalidCheckpoint {}
 struct JumpTableScan {
     case_entries: BTreeSet<u64>,
     batches_started: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    arm64_case_origins: BTreeMap<u64, BTreeSet<u64>>,
+}
+
+impl JumpTableScan {
+    fn record_cases(&mut self, mode: Mode, candidate: &jump_table::Candidate) -> bool {
+        let mut changed = false;
+        for &target in &candidate.table.case_targets {
+            let added = self.case_entries.insert(target);
+            changed |= added;
+            // Older checkpoints know the destination but cannot identify its sources.
+            if mode == Mode::Arm64 && (added || self.arm64_case_origins.contains_key(&target)) {
+                changed |= self
+                    .arm64_case_origins
+                    .entry(target)
+                    .or_default()
+                    .insert(candidate.jump);
+            }
+        }
+        changed
+    }
 }
 
 impl Analysis {
@@ -873,6 +894,19 @@ impl Analyzer<'_, '_> {
                 matches!(self.image.mode, Mode::X64 | Mode::Arm64)
                     && (1..=JUMP_TABLE_BATCH_LIMIT).contains(&scan.batches_started)
                     && scan.case_entries.iter().copied().all(executable)
+                    && scan.arm64_case_origins.iter().all(|(target, origins)| {
+                        self.image.mode == Mode::Arm64
+                            && scan.case_entries.contains(target)
+                            && !origins.is_empty()
+                            && origins.iter().all(|source| {
+                                checkpoint
+                                    .instructions
+                                    .get(source)
+                                    .is_some_and(|instruction| {
+                                        arm64_switches::branch_register(instruction).is_some()
+                                    })
+                            })
+                    })
             }),
             "The saved analysis contains invalid control-flow state"
         );
@@ -909,31 +943,29 @@ impl Analyzer<'_, '_> {
     ) -> Result<(Option<Checkpoint>, Vec<jump_table::Candidate>)> {
         let limit = options.max_instructions;
         let mut saved = None;
-        let find = if self.image.mode == Mode::Arm64 {
-            arm64_switches::find
-        } else {
-            jump_table::find
-        };
-        let mut tables = find(self.image, &self.report, &scan.case_entries);
+        let mut tables = self.find_jump_tables(scan);
         // Recover nested tables in batches. Recheck proof of dispatch bounds after
         // newly discovered blocks can introduce other entries into a dispatch.
-        while scan.batches_started < JUMP_TABLE_BATCH_LIMIT {
-            if self.report.is_partial() || tables.is_empty() {
+        for _ in 0..JUMP_TABLE_BATCH_LIMIT {
+            if scan.batches_started == JUMP_TABLE_BATCH_LIMIT
+                || self.report.is_partial()
+                || tables.is_empty()
+            {
                 break;
             }
-            let previous_case_count = scan.case_entries.len();
+            let mut changed = false;
             for candidate in &tables {
+                changed |= scan.record_cases(self.image.mode, candidate);
                 for &target in &candidate.table.case_targets {
-                    scan.case_entries.insert(target);
                     self.add_branch(target);
                 }
             }
             if self.pending.is_empty() {
-                if self.image.mode == Mode::Arm64 && scan.case_entries.len() != previous_case_count
-                {
-                    tables = find(self.image, &self.report, &scan.case_entries);
+                if self.image.mode != Mode::Arm64 || !changed {
+                    break;
                 }
-                break;
+                tables = self.find_jump_tables(scan);
+                continue;
             }
             scan.batches_started += 1;
             self.visit(options, Some(scan), progress)?;
@@ -942,12 +974,42 @@ impl Analyzer<'_, '_> {
             }
             progress(self.progress(Phase::RecoveringJumpTables, limit), None)?;
             self.build_blocks();
-            tables = find(self.image, &self.report, &scan.case_entries);
+            tables = self.find_jump_tables(scan);
         }
         Ok((saved, tables))
     }
 
-    fn publish_jump_tables(&mut self, scan: &JumpTableScan, tables: Vec<jump_table::Candidate>) {
+    fn find_jump_tables(&self, scan: &JumpTableScan) -> Vec<jump_table::Candidate> {
+        if self.image.mode == Mode::Arm64 {
+            arm64_switches::find(
+                self.image,
+                &self.report,
+                &scan.case_entries,
+                &scan.arm64_case_origins,
+            )
+        } else {
+            jump_table::find(self.image, &self.report, &scan.case_entries)
+        }
+    }
+
+    fn publish_jump_tables(
+        &mut self,
+        scan: &JumpTableScan,
+        mut tables: Vec<jump_table::Candidate>,
+    ) {
+        if self.image.mode == Mode::Arm64 && !tables.is_empty() {
+            let mut evidence = scan.clone();
+            for candidate in &tables {
+                evidence.record_cases(self.image.mode, candidate);
+            }
+            tables = arm64_switches::verify(
+                self.image,
+                &self.report,
+                &evidence.case_entries,
+                &evidence.arm64_case_origins,
+                tables,
+            );
+        }
         let case_entries: BTreeSet<_> = scan
             .case_entries
             .iter()
@@ -1040,6 +1102,7 @@ impl Analyzer<'_, '_> {
                 if self.report.functions.len() != old_functions {
                     // A decoded block promoted to a function can no longer
                     // inherit an index guard from another entry.
+                    tables = self.find_jump_tables(scan);
                     continue;
                 }
             }

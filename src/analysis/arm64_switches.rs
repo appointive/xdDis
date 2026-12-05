@@ -1,4 +1,7 @@
-use super::{Analysis, Block, EdgeKind, JumpTable, JumpTableSelector, jump_table::Candidate};
+use super::{
+    Analysis, Block, EdgeKind, JUMP_TABLE_BATCH_LIMIT, JumpTable, JumpTableSelector,
+    jump_table::Candidate,
+};
 use crate::{
     decode::{
         Disassembler, Flow, Instruction, Syntax, arm64_unsigned_guard,
@@ -7,6 +10,7 @@ use crate::{
     image::{Format, Image},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound::Excluded;
 
 const MAX_CASES: usize = 4096;
 
@@ -14,6 +18,7 @@ pub(super) fn find(
     image: &Image<'_>,
     report: &Analysis,
     case_entries: &BTreeSet<u64>,
+    case_origins: &BTreeMap<u64, BTreeSet<u64>>,
 ) -> Vec<Candidate> {
     let dispatches: Vec<_> = report
         .blocks
@@ -21,15 +26,14 @@ pub(super) fn find(
         .filter(|block| {
             (3..=12).contains(&block.instruction_count)
                 && !report.functions.contains_key(&block.address)
-                && !case_entries.contains(&block.address)
                 && report
                     .block_instructions(block)
                     .next_back()
-                    .is_some_and(|instruction| {
-                        instruction.flow == (Flow::Jump { target: None })
-                            && word(instruction)
-                                .is_some_and(|bits| bits & 0xffff_fc1f == 0xd61f_0000)
-                    })
+                    .is_some_and(|instruction| branch_register(instruction).is_some())
+                && case_entries
+                    .range(block.address..block.end)
+                    .next()
+                    .is_none()
         })
         .collect();
     if dispatches.is_empty() {
@@ -44,11 +48,31 @@ pub(super) fn find(
                 .push((block.address, edge.kind));
         }
     }
+    let mut attributed_cases = BTreeSet::new();
+    for (&target, jumps) in case_origins {
+        if !report.blocks.contains_key(&target) {
+            continue;
+        }
+        let sources = jumps
+            .iter()
+            .map(|&jump| {
+                let (&start, block) = report.blocks.range(..=jump).next_back()?;
+                let instruction = report.instructions.get(&jump)?;
+                (instruction.end() == block.end && branch_register(instruction).is_some())
+                    .then_some((start, EdgeKind::Case))
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(sources) = sources.filter(|sources| !sources.is_empty()) {
+            attributed_cases.insert(target);
+            incoming.entry(target).or_default().extend(sources);
+        }
+    }
     let control = Control {
         image,
         report,
         incoming,
         case_entries,
+        attributed_cases,
     };
     dispatches
         .into_iter()
@@ -56,11 +80,87 @@ pub(super) fn find(
         .collect()
 }
 
+pub(super) fn branch_register(instruction: &Instruction) -> Option<u8> {
+    let bits = word(instruction)?;
+    let register = ((bits >> 5) & 31) as u8;
+    (instruction.flow == (Flow::Jump { target: None })
+        && bits & 0xffff_fc1f == 0xd61f_0000
+        && register < 31)
+        .then_some(register)
+}
+
+pub(super) fn verify(
+    image: &Image<'_>,
+    report: &Analysis,
+    case_entries: &BTreeSet<u64>,
+    case_origins: &BTreeMap<u64, BTreeSet<u64>>,
+    mut candidates: Vec<Candidate>,
+) -> Vec<Candidate> {
+    // Keep an entry unattributed if even one of its possible origins can no
+    // longer be proved. This also invalidates tables that depended on it.
+    for _ in 0..JUMP_TABLE_BATCH_LIMIT {
+        if candidates.is_empty() {
+            return candidates;
+        }
+        let tables: BTreeMap<_, _> = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.jump,
+                    candidate
+                        .table
+                        .case_targets
+                        .iter()
+                        .copied()
+                        .collect::<BTreeSet<_>>(),
+                )
+            })
+            .collect();
+        let origins = case_origins
+            .iter()
+            .filter(|(target, sources)| {
+                sources.iter().all(|source| {
+                    tables
+                        .get(source)
+                        .is_some_and(|cases| cases.contains(target))
+                })
+            })
+            .map(|(&target, sources)| (target, sources.clone()))
+            .collect();
+        let verified = find(image, report, case_entries, &origins);
+        let count = candidates.len();
+        retain_matches(&mut candidates, verified);
+        if candidates.len() == count {
+            return candidates;
+        }
+    }
+    retain_matches(
+        &mut candidates,
+        find(image, report, case_entries, &BTreeMap::new()),
+    );
+    candidates
+}
+
+fn retain_matches(candidates: &mut Vec<Candidate>, verified: Vec<Candidate>) {
+    let verified: BTreeMap<_, _> = verified
+        .into_iter()
+        .map(|candidate| (candidate.jump, candidate.table))
+        .collect();
+    candidates.retain(|candidate| {
+        verified.get(&candidate.jump).is_some_and(|table| {
+            table.address == candidate.table.address
+                && table.default_target == candidate.table.default_target
+                && table.case_targets == candidate.table.case_targets
+        })
+    });
+}
+
 struct Control<'a, 'data> {
     image: &'a Image<'data>,
     report: &'a Analysis,
     incoming: BTreeMap<u64, Vec<(u64, EdgeKind)>>,
     case_entries: &'a BTreeSet<u64>,
+    attributed_cases: BTreeSet<u64>,
 }
 
 impl Control<'_, '_> {
@@ -87,10 +187,7 @@ impl Control<'_, '_> {
         let compare = tail.next()?;
         if self
             .case_entries
-            .range((
-                std::ops::Bound::Excluded(guard.address),
-                std::ops::Bound::Excluded(guard.end),
-            ))
+            .range((Excluded(guard.address), Excluded(guard.end)))
             .next()
             .is_some()
         {
@@ -121,7 +218,7 @@ impl Control<'_, '_> {
         for operation in instructions {
             trace.observe(dispatch.address, operation)?;
         }
-        let operand = ((word(jump)? >> 5) & 31) as u8;
+        let operand = branch_register(jump)?;
         let Value::Destination {
             entry,
             base,
@@ -162,7 +259,7 @@ impl Control<'_, '_> {
                 let target = base.checked_add_signed(offset)?;
                 if target % 4 != 0
                     || (table..end).contains(&target)
-                    || (guard.address..guard.end).contains(&target)
+                    || (target > guard.address && target < guard.end)
                     || (dispatch.address..dispatch.end).contains(&target)
                     || self.report.issues.contains_key(&target)
                 {
@@ -197,7 +294,18 @@ impl Control<'_, '_> {
             if seen.len() > 1024 {
                 return None;
             }
-            for (_, instruction) in self.report.instructions.range(block..before).rev() {
+            // A final case validation can meet an entry that has been found
+            // but whose block has not yet been split by the decoder.
+            let start = if before > block {
+                self.case_entries
+                    .range((Excluded(block), Excluded(before)))
+                    .next_back()
+                    .copied()
+                    .unwrap_or(block)
+            } else {
+                block
+            };
+            for (_, instruction) in self.report.instructions.range(start..before).rev() {
                 let register = match location {
                     Location::Register(register) => register,
                     Location::Stack(slot) => {
@@ -242,7 +350,10 @@ impl Control<'_, '_> {
                     }
                 }
             }
-            if self.report.functions.contains_key(&block) || self.case_entries.contains(&block) {
+            if start != block
+                || self.report.functions.contains_key(&block)
+                || (self.case_entries.contains(&block) && !self.attributed_cases.contains(&block))
+            {
                 return None;
             }
             for &(source, edge) in self.incoming.get(&block)? {
