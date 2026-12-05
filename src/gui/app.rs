@@ -2733,8 +2733,6 @@ impl eframe::App for App {
         if self.close_state != CloseState::Idle || self.recovery_deletion.is_some() {
             return;
         }
-        let presence = self.discord_presence();
-        self.discord.update(presence, context);
         if let Some(dialog) = self.workspace_dialog.take() {
             let picker = rfd::FileDialog::new().set_parent(frame);
             match dialog {
@@ -2816,6 +2814,9 @@ impl eframe::App for App {
                 self.load(path, context);
             }
         }
+        // A native picker can start loading a binary after this frame was rendered.
+        let presence = self.discord_presence();
+        self.discord.update(presence, context);
     }
 }
 

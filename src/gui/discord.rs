@@ -15,6 +15,7 @@ const OFFICIAL_APPLICATION_ID: &str = "1578471680974528622";
 const LOGO_ASSET: &str = "xddis";
 const GITHUB_URL: &str = "https://github.com/appointive/xdDis";
 const CONNECT_RETRY: Duration = Duration::from_secs(1);
+const FIRST_BINARY_INTERVAL: Duration = Duration::from_millis(750);
 const UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const MAX_ACTIVITY_TEXT: usize = 128;
@@ -357,6 +358,8 @@ fn run<Client: DiscordIpc>(
             deadline = last_sent.as_ref().map_or(now, |(last, sent_at)| {
                 let delay = if last == &desired {
                     REFRESH_INTERVAL
+                } else if last == &Presence::IDLE && desired.binary.is_some() {
+                    FIRST_BINARY_INTERVAL
                 } else {
                     UPDATE_INTERVAL
                 };
@@ -507,6 +510,68 @@ mod tests {
         assert_eq!(activity["details"], Presence::IDLE.details);
         assert_eq!(activity["status_display_type"], 0);
         assert!(activity.get("state").is_none());
+        drop(updates);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn publishes_the_first_binary_promptly_and_keeps_the_latest_selection() {
+        let (updates, receiver) = mpsc::channel();
+        let (observed, activities) = mpsc::channel();
+        updates.send(Presence::IDLE).unwrap();
+        let worker = std::thread::spawn(move || {
+            run(
+                || {
+                    Some(MockIpc {
+                        replies: (0..3)
+                            .map(|_| (1, json!({"cmd": "SET_ACTIVITY"})))
+                            .collect(),
+                        observed: Some(observed.clone()),
+                        ..MockIpc::default()
+                    })
+                },
+                receiver,
+                &Mutex::new(Status::Waiting),
+                &Context::default(),
+            );
+        });
+        let initial = activities.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            initial["args"]["activity"]["details"],
+            Presence::IDLE.details
+        );
+
+        let mut presence = Presence {
+            details: "Analyzing a binary",
+            binary: Some(BinaryContext {
+                name: "sample.exe".into(),
+                platform: None,
+            }),
+            function: None,
+        };
+        updates.send(presence.clone()).unwrap();
+        let opened = activities.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(opened["args"]["activity"]["state"], "sample.exe");
+
+        presence.details = "Disassembling a function";
+        presence.function = Some(FunctionContext {
+            address: 0x401000,
+            name: "entry".into(),
+        });
+        updates.send(presence.clone()).unwrap();
+        presence.function = Some(FunctionContext {
+            address: 0x401020,
+            name: "dispatch_event".into(),
+        });
+        updates.send(presence).unwrap();
+
+        let selected = activities
+            .recv_timeout(UPDATE_INTERVAL + Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(
+            selected["args"]["activity"]["details"],
+            "dispatch_event · 0x401020 · sample.exe"
+        );
         drop(updates);
         worker.join().unwrap();
     }
