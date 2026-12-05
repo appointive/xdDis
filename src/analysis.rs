@@ -921,6 +921,7 @@ impl Analyzer<'_, '_> {
             if self.report.is_partial() || tables.is_empty() {
                 break;
             }
+            let previous_case_count = scan.case_entries.len();
             for candidate in &tables {
                 for &target in &candidate.table.case_targets {
                     scan.case_entries.insert(target);
@@ -928,6 +929,10 @@ impl Analyzer<'_, '_> {
                 }
             }
             if self.pending.is_empty() {
+                if self.image.mode == Mode::Arm64 && scan.case_entries.len() != previous_case_count
+                {
+                    tables = find(self.image, &self.report, &scan.case_entries);
+                }
                 break;
             }
             scan.batches_started += 1;

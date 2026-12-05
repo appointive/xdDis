@@ -6,6 +6,7 @@ use crate::decode::{Flow, Instruction};
 
 pub(crate) const CALL_CLOBBERS: u32 = ((1 << 19) - 1) | (1 << 30);
 pub(crate) const FLAGS: u32 = 1 << 31;
+pub(crate) const SP: u8 = 32;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Offset {
@@ -216,7 +217,7 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
         };
         let flags = bits(word, 29, 1) != 0;
         // The immediate form reads SP for Rn=31. SP has no tracked value.
-        let left = if stack_left && src == 31 { 32 } else { src };
+        let left = if stack_left && src == 31 { SP } else { src };
         return AddSub {
             dst,
             left,
@@ -239,36 +240,7 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
         };
     }
     let bytes = 1 << bits(word, 30, 2);
-    let operand = match word & 0x3f20_0c00 {
-        0x3820_0800 => {
-            let option = bits(word, 13, 3) as u8;
-            if !matches!(option, 2 | 3 | 6 | 7) {
-                return Unknown;
-            }
-            Some((
-                Offset::Register {
-                    reg: rm,
-                    option,
-                    shift: (bits(word, 12, 1) * bits(word, 30, 2)) as u8,
-                },
-                None,
-            ))
-        }
-        _ if word & 0x3f00_0000 == 0x3900_0000 => Some((
-            Offset::Immediate(i64::from(bits(word, 10, 12) * u32::from(bytes))),
-            None,
-        )),
-        _ if word & 0x3f20_0000 == 0x3800_0000 => {
-            let offset = signed(bits(word, 12, 9), 9);
-            match bits(word, 10, 2) {
-                1 => Some((Offset::Immediate(0), Some(offset))),
-                3 => Some((Offset::Immediate(offset), Some(offset))),
-                _ => Some((Offset::Immediate(offset), None)),
-            }
-        }
-        _ => None,
-    };
-    if let Some((offset, writeback)) = operand {
+    if let Some((offset, writeback)) = memory_operand(word, bytes) {
         let op = bits(word, 22, 2);
         return match op {
             0 => Clobber(if writeback.is_some() {
@@ -278,7 +250,7 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
             }),
             1 | 2 | 3 if op == 1 || (op == 2 && bytes < 8) || (op == 3 && bytes < 4) => Load {
                 dst,
-                base: if src == 31 { 32 } else { src },
+                base: if src == 31 { SP } else { src },
                 bytes,
                 signed: op >= 2,
                 wide: bytes == 8 || op == 2,
@@ -312,6 +284,140 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
         0xd503_201f | 0xd503_241f | 0xd503_245f | 0xd503_249f | 0xd503_24df => Preserve,
         0xd503_233f | 0xd503_237f | 0xd503_23bf | 0xd503_23ff => Clobber(1 << 30),
         _ => Unknown,
+    }
+}
+
+fn memory_operand(word: u32, bytes: u8) -> Option<(Offset, Option<i64>)> {
+    match word & 0x3f20_0c00 {
+        0x3820_0800 => {
+            let option = bits(word, 13, 3) as u8;
+            if !matches!(option, 2 | 3 | 6 | 7) {
+                return None;
+            }
+            Some((
+                Offset::Register {
+                    reg: bits(word, 16, 5) as u8,
+                    option,
+                    shift: (bits(word, 12, 1) * bits(word, 30, 2)) as u8,
+                },
+                None,
+            ))
+        }
+        _ if word & 0x3f00_0000 == 0x3900_0000 => Some((
+            Offset::Immediate(i64::from(bits(word, 10, 12) * u32::from(bytes))),
+            None,
+        )),
+        _ if word & 0x3f20_0000 == 0x3800_0000 => {
+            let offset = signed(bits(word, 12, 9), 9);
+            match bits(word, 10, 2) {
+                1 => Some((Offset::Immediate(0), Some(offset))),
+                3 => Some((Offset::Immediate(offset), Some(offset))),
+                _ => Some((Offset::Immediate(offset), None)),
+            }
+        }
+        _ => None,
+    }
+}
+
+pub(crate) enum StackEffect {
+    Adjust(i64),
+    Store {
+        offset: i64,
+        adjust: i64,
+        bytes: u8,
+        first: u8,
+        second: Option<u8>,
+    },
+    Unknown,
+}
+
+pub(crate) fn stack_effect(instruction: &Instruction) -> StackEffect {
+    use StackEffect::*;
+    match instruction.flow {
+        Flow::Conditional { .. } | Flow::Jump { target: Some(_) } => return Adjust(0),
+        Flow::Next => {}
+        _ => return Unknown,
+    }
+    let Some(word) = word(instruction) else {
+        return Unknown;
+    };
+    let sp_base = bits(word, 5, 5) == 31;
+    let first = bits(word, 0, 5) as u8;
+    let size = bits(word, 30, 2);
+    if word & 0x3e00_0000 == 0x2800_0000 {
+        let load = bits(word, 22, 1) == 1;
+        let mode = bits(word, 23, 2);
+        let bytes = match size {
+            0 => 4,
+            1 if load && mode != 0 => 4,
+            2 => 8,
+            _ => return Unknown,
+        };
+        let displacement = signed(bits(word, 15, 7), 7) * i64::from(bytes);
+        let adjust = if sp_base && matches!(mode, 1 | 3) {
+            displacement
+        } else {
+            0
+        };
+        if load {
+            return Adjust(adjust);
+        }
+        if sp_base {
+            return Store {
+                offset: if mode == 1 { 0 } else { displacement },
+                adjust,
+                bytes,
+                first,
+                second: Some(bits(word, 10, 5) as u8),
+            };
+        }
+        return Unknown;
+    }
+    if bits(word, 22, 2) == 0 {
+        let bytes = 1 << size;
+        if let Some((offset, writeback)) = memory_operand(word, bytes) {
+            return match offset {
+                Offset::Immediate(offset) if sp_base => Store {
+                    offset,
+                    adjust: writeback.unwrap_or(0),
+                    bytes,
+                    first,
+                    second: None,
+                },
+                _ => Unknown,
+            };
+        }
+    }
+    match value_op(instruction) {
+        ValueOp::AddSub {
+            dst: 31,
+            left,
+            right,
+            wide,
+            sub,
+            flags: false,
+        } if word & 0x1f80_0000 == 0x1100_0000 || word & 0x1f20_0000 == 0x0b20_0000 => {
+            match right {
+                Offset::Immediate(amount) if wide && left == SP => {
+                    Adjust(if sub { -amount } else { amount })
+                }
+                _ => Unknown,
+            }
+        }
+        ValueOp::Logic { dst: 31, op, .. } if op != 3 => Unknown,
+        ValueOp::Load {
+            base: SP,
+            writeback,
+            ..
+        } => Adjust(writeback.unwrap_or(0)),
+        // Logical shifted-register instructions cannot modify SP or memory.
+        ValueOp::Unknown
+            if word & 0x1f00_0000 == 0x0a00_0000 && (word >> 31 != 0 || bits(word, 10, 6) < 32) =>
+        {
+            Adjust(0)
+        }
+        ValueOp::Unknown => Unknown,
+        _ => Adjust(0),
     }
 }
 

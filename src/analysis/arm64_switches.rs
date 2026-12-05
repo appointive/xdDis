@@ -2,7 +2,7 @@ use super::{Analysis, Block, EdgeKind, JumpTable, JumpTableSelector, jump_table:
 use crate::{
     decode::{
         Disassembler, Flow, Instruction, Syntax, arm64_unsigned_guard,
-        arm64_values::{Offset, ValueOp, extend, value_op, word},
+        arm64_values::{Offset, SP, StackEffect, ValueOp, extend, stack_effect, value_op, word},
     },
     image::{Format, Image},
 };
@@ -48,10 +48,11 @@ pub(super) fn find(
         image,
         report,
         incoming,
+        case_entries,
     };
     dispatches
         .into_iter()
-        .filter_map(|dispatch| control.recover(dispatch, case_entries))
+        .filter_map(|dispatch| control.recover(dispatch))
         .collect()
 }
 
@@ -59,10 +60,11 @@ struct Control<'a, 'data> {
     image: &'a Image<'data>,
     report: &'a Analysis,
     incoming: BTreeMap<u64, Vec<(u64, EdgeKind)>>,
+    case_entries: &'a BTreeSet<u64>,
 }
 
 impl Control<'_, '_> {
-    fn recover(&self, dispatch: &Block, case_entries: &BTreeSet<u64>) -> Option<Candidate> {
+    fn recover(&self, dispatch: &Block) -> Option<Candidate> {
         let [(predecessor, taken)] = self.incoming.get(&dispatch.address)?.as_slice() else {
             return None;
         };
@@ -83,7 +85,8 @@ impl Control<'_, '_> {
         let mut tail = self.report.block_instructions(guard).rev();
         let branch = tail.next()?;
         let compare = tail.next()?;
-        if case_entries
+        if self
+            .case_entries
             .range((
                 std::ops::Bound::Excluded(guard.address),
                 std::ops::Bound::Excluded(guard.end),
@@ -116,7 +119,7 @@ impl Control<'_, '_> {
         let mut instructions = self.report.block_instructions(dispatch);
         let jump = instructions.next_back()?;
         for operation in instructions {
-            trace.observe(value_op(operation))?;
+            trace.observe(dispatch.address, operation)?;
         }
         let operand = ((word(jump)? >> 5) & 31) as u8;
         let Value::Destination {
@@ -183,18 +186,25 @@ impl Control<'_, '_> {
         })
     }
 
-    fn constant_before(&self, block: u64, before: u64, register: u8) -> Option<u64> {
-        let mut pending = vec![(block, before, register, 0u64)];
+    fn constant_before(&self, block: u64, before: u64, value: Location) -> Option<u64> {
+        let mut pending = vec![(block, before, value, 0u64)];
         let mut seen = BTreeSet::new();
         let mut constant = None;
-        'work: while let Some((block, before, mut register, mut offset)) = pending.pop() {
-            if !seen.insert((block, before, register, offset)) {
+        'work: while let Some((block, before, mut location, mut offset)) = pending.pop() {
+            if !seen.insert((block, before, location, offset)) {
                 continue;
             }
             if seen.len() > 1024 {
                 return None;
             }
             for (_, instruction) in self.report.instructions.range(block..before).rev() {
+                let register = match location {
+                    Location::Register(register) => register,
+                    Location::Stack(slot) => {
+                        location = stack_definition(instruction, slot)?;
+                        continue;
+                    }
+                };
                 match value_op(instruction) {
                     ValueOp::Constant { dst, value } if dst == register => {
                         let value = value.wrapping_add(offset);
@@ -208,7 +218,7 @@ impl Control<'_, '_> {
                         dst,
                         src,
                         wide: true,
-                    } if dst == register && src < 31 => register = src,
+                    } if dst == register && src < 31 => location = Location::Register(src),
                     ValueOp::AddSub {
                         dst,
                         left,
@@ -217,26 +227,87 @@ impl Control<'_, '_> {
                         sub,
                         ..
                     } if dst == register && left < 31 => {
-                        register = left;
+                        location = Location::Register(left);
                         let delta = if sub { -amount } else { amount };
                         offset = offset.wrapping_add_signed(delta);
                     }
-                    op if op.writes(register) => return None,
-                    _ => {}
+                    op => {
+                        if let Some((_, slot)) =
+                            stack_reload(op).filter(|(dst, _)| *dst == register)
+                        {
+                            location = Location::Stack(slot);
+                        } else if op.writes(register) {
+                            return None;
+                        }
+                    }
                 }
             }
-            if self.report.functions.contains_key(&block) {
+            if self.report.functions.contains_key(&block) || self.case_entries.contains(&block) {
                 return None;
             }
             for &(source, edge) in self.incoming.get(&block)? {
                 if edge == EdgeKind::Recovery {
                     return None;
                 }
-                pending.push((source, self.report.blocks[&source].end, register, offset));
+                pending.push((source, self.report.blocks[&source].end, location, offset));
             }
         }
         constant
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Location {
+    Register(u8),
+    // Byte offset relative to SP at the instruction being traced.
+    Stack(i64),
+}
+
+fn stack_reload(operation: ValueOp) -> Option<(u8, i64)> {
+    match operation {
+        ValueOp::Load {
+            dst,
+            base: SP,
+            bytes: 8,
+            wide: true,
+            signed: false,
+            offset: Offset::Immediate(slot),
+            ..
+        } if slot >= 0 => Some((dst, slot)),
+        _ => None,
+    }
+}
+
+fn stack_definition(instruction: &Instruction, slot: i64) -> Option<Location> {
+    const POINTER_BYTES: i64 = 8;
+    let adjust = match stack_effect(instruction) {
+        StackEffect::Adjust(adjust) => adjust,
+        StackEffect::Store {
+            offset,
+            adjust,
+            bytes,
+            first,
+            second,
+        } => {
+            // Writeback occurs in the same instruction. Compare both offsets
+            // from the old SP before deciding which bytes the store replaced.
+            let slot = slot.checked_add(adjust)?;
+            let end = slot.checked_add(POINTER_BYTES)?;
+            let bytes = i64::from(bytes);
+            for (start, source) in std::iter::once((offset, first))
+                .chain(second.map(|source| (offset + bytes, source)))
+            {
+                if start < end && slot < start + bytes {
+                    return (start == slot && bytes == POINTER_BYTES && source < 31)
+                        .then_some(Location::Register(source));
+                }
+            }
+            adjust
+        }
+        StackEffect::Unknown => return None,
+    };
+    let slot = slot.checked_add(adjust)?;
+    (slot >= 0).then_some(Location::Stack(slot))
 }
 
 #[derive(Clone, Copy)]
@@ -294,7 +365,7 @@ impl Dispatch<'_, '_, '_> {
         if matches!(*value, Value::Incoming) {
             *value = self
                 .control
-                .constant_before(self.guard, self.before, register)
+                .constant_before(self.guard, self.before, Location::Register(register))
                 .map_or(Value::Unknown, Value::Constant);
         }
         *value
@@ -306,7 +377,16 @@ impl Dispatch<'_, '_, '_> {
         }
     }
 
-    fn observe(&mut self, operation: ValueOp) -> Option<()> {
+    fn observe(&mut self, block: u64, instruction: &Instruction) -> Option<()> {
+        let operation = value_op(instruction);
+        if let Some((dst, slot)) = stack_reload(operation) {
+            let value = self
+                .control
+                .constant_before(block, instruction.address, Location::Stack(slot))
+                .map_or(Value::Unknown, Value::Constant);
+            self.set(dst, value);
+            return Some(());
+        }
         let (dst, value) = match operation {
             ValueOp::Constant { dst, value } => (dst, Value::Constant(value)),
             ValueOp::Copy { dst, src, wide } => {

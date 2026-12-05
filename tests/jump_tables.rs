@@ -14,6 +14,9 @@ const ARM64_CLANG: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-cla
 // zig cc -target aarch64-linux-gnu -c switch-arm64-formats.S -o formats.o
 // zig ld.lld -shared -s --no-relax formats.o -o switch-arm64-formats.so
 const ARM64_FORMATS: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-formats.so");
+// zig cc -target aarch64-linux-gnu -c switch-arm64-stack.S -o stack.o
+// zig ld.lld -shared -s --no-relax stack.o -o switch-arm64-stack.so
+const ARM64_STACK: &[u8] = include_bytes!("fixtures/elf-imports/switch-arm64-stack.so");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -167,6 +170,85 @@ fn aarch64_saved_analysis_resumes_both_switch_and_callback_discovery() {
             serde_json::to_value(&full).unwrap(),
             "budget {budget}"
         );
+    }
+}
+
+#[test]
+fn aarch64_switch_recovers_a_stack_spill_across_a_join_and_frame_adjustment() {
+    let bytes = without_sections(ARM64_STACK);
+    let image = Image::parse(&bytes).unwrap();
+    let entry = image.resolve("switch_spilled").unwrap();
+    let jump = entry + 60;
+    let full = analyze(&image, &[], Options::default()).unwrap();
+    let table = &full.jump_tables[&jump];
+    assert_eq!(table.case_targets, [entry + 64, entry + 72, entry + 80]);
+    assert_eq!(table.default_target, entry + 80);
+    assert!(full.reachable_blocks(entry).contains(&(entry + 64)));
+    let ir = lift_ir(&full, Mode::Arm64, entry, Abi::SystemV64, None).unwrap();
+    assert!(ir.blocks.iter().any(|block| {
+        block.terminator.address == jump
+            && matches!(&block.terminator.exit, IrExit::Switch { case_targets, .. }
+                if case_targets == &table.case_targets)
+    }));
+
+    let budget = full.instructions.len() - 1;
+    let options = Options {
+        max_instructions: budget,
+        ..Options::default()
+    };
+    let (_, checkpoint) = analyze_incremental(&image, &[], options, None, |_| Ok(())).unwrap();
+    let serialized = serde_json::to_vec(&checkpoint.unwrap()).unwrap();
+    let checkpoint = serde_json::from_slice(&serialized).unwrap();
+    let (resumed, next) =
+        analyze_incremental(&image, &[], Options::default(), Some(&checkpoint), |_| {
+            Ok(())
+        })
+        .unwrap();
+    assert!(next.is_none());
+    assert_eq!(
+        serde_json::to_value(&full).unwrap(),
+        serde_json::to_value(&resumed).unwrap()
+    );
+
+    // Load in the guard's predecessor trace, before the register is used in the dispatch.
+    let mut before_guard = bytes.clone();
+    let offset = file_offset(&image, entry + 32);
+    let load = file_offset(&image, entry + 44);
+    before_guard.copy_within(load..load + 4, offset);
+    before_guard[load..load + 4].copy_from_slice(&0xd503_201f_u32.to_le_bytes());
+    let changed = Image::parse(&before_guard).unwrap();
+    let report = analyze(&changed, &[], Options::default()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&report.jump_tables[&jump]).unwrap(),
+        serde_json::to_value(table).unwrap()
+    );
+}
+
+#[test]
+fn aarch64_switch_checks_stack_writes_and_all_incoming_paths() {
+    let image = Image::parse(ARM64_STACK).unwrap();
+    let entry = image.resolve("switch_spilled").unwrap();
+    let other_path = entry + 24;
+    let overwrite = file_offset(&image, other_path);
+    let jump = entry + 60;
+    assert!(
+        !analyze(&image, &[other_path], Options::default())
+            .unwrap()
+            .jump_tables
+            .contains_key(&jump)
+    );
+    for (replacement, description) in [
+        (0xb800_c3e2_u32, "stur w2, [sp, #12], partial overlap"),
+        (0xf900_07e3, "str x3, [sp, #8], unknown replacement"),
+        (0xb900_0062, "str w2, [x3], possible alias"),
+        (0xd63f_0060, "blr x3, possible write through an alias"),
+        (0x9100_007f, "mov sp, x3, unknown stack pointer"),
+    ] {
+        let mut bytes = ARM64_STACK.to_vec();
+        bytes[overwrite..overwrite + 4].copy_from_slice(&replacement.to_le_bytes());
+        let changed = Image::parse(&bytes).unwrap();
+        let report = analyze(&changed, &[], Options::default()).unwrap();
+        assert!(!report.jump_tables.contains_key(&jump), "{description}");
     }
 }
 
