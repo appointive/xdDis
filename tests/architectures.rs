@@ -76,6 +76,7 @@ fn riscv_ir_recovers_sparse_register_and_stack_inputs_and_results() {
                     0x1004,
                     RiscVResult {
                         register: 10,
+                        high_register: None,
                         constant: Some(7)
                     }
                 ),
@@ -83,6 +84,7 @@ fn riscv_ir_recovers_sparse_register_and_stack_inputs_and_results() {
                     0x1018,
                     RiscVResult {
                         register: 10,
+                        high_register: None,
                         constant: None
                     }
                 ),
@@ -153,6 +155,7 @@ fn riscv_ir_merges_register_reads_and_rejects_overwritten_stack_inputs() {
         ir.blocks.last().unwrap().terminator.riscv_result,
         Some(RiscVResult {
             register: 10,
+            high_register: None,
             constant: None
         })
     );

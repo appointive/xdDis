@@ -14,3 +14,10 @@ unsigned forward_stack(unsigned a, unsigned b, unsigned c, unsigned d,
                        unsigned short narrow) {
     return consume_stack(a, b, c, d, e, f, g, h, extra, payload, narrow);
 }
+
+__attribute__((visibility("hidden"))) unsigned long long mix_pair(
+    unsigned, unsigned long long, unsigned);
+
+unsigned long long forward_pair(unsigned salt, unsigned long long value, unsigned carry) {
+    return mix_pair(salt, value, carry);
+}

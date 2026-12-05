@@ -2,7 +2,9 @@ use std::path::Path;
 use xddis::{
     analysis::{Options, analyze},
     debug::DebugSymbols,
-    decompile::{Abi, RiscVInput, RiscVStackArgumentSource, decompile_with_debug, lift_ir},
+    decompile::{
+        Abi, RiscVHighWord, RiscVInput, RiscVStackArgumentSource, decompile_with_debug, lift_ir,
+    },
     image::Image,
 };
 
@@ -201,19 +203,21 @@ fn recovers_outgoing_stack_slots_and_forwarded_inputs() {
             panic!("{call:?}")
         };
         assert_eq!(
-            (extra.offset, payload.offset, narrow.offset),
+            (extra.low.offset, payload.low.offset, narrow.low.offset),
             (0, word, 2 * word)
         );
         assert_eq!(
-            (extra.width, payload.width, narrow.width),
+            (extra.low.width, payload.low.width, narrow.low.width),
             (32, mode.bitness(), 16)
         );
         assert_eq!(
-            extra.source,
+            extra.low.source,
             Some(RiscVStackArgumentSource::Constant { value: 0x89ab_cdef })
         );
         assert!(
-            extra.entry_offset.unwrap() < 0 && payload.source.is_none() && narrow.source.is_none()
+            extra.low.entry_offset.unwrap() < 0
+                && payload.low.source.is_none()
+                && narrow.low.source.is_none()
         );
         assert!(
             op.display_text()
@@ -244,7 +248,7 @@ fn recovers_outgoing_stack_slots_and_forwarded_inputs() {
             .find(|operation| {
                 operation
                     .stack_access
-                    .is_some_and(|access| Some(access.offset) == extra.entry_offset)
+                    .is_some_and(|access| Some(access.offset) == extra.low.entry_offset)
             })
             .unwrap();
         assert_eq!(c.display_address(constant_store.address), op.address);
@@ -258,10 +262,10 @@ fn recovers_outgoing_stack_slots_and_forwarded_inputs() {
             .unwrap();
         for (index, argument) in call.stack_arguments.iter().enumerate() {
             assert_eq!(
-                argument.source,
+                argument.low.source,
                 Some(RiscVStackArgumentSource::Incoming {
                     offset: index as i64 * word,
-                    width: argument.width
+                    width: argument.low.width
                 })
             );
         }
@@ -284,17 +288,17 @@ fn recovers_outgoing_stack_slots_and_forwarded_inputs() {
         let call = terminal.riscv_call.as_ref().unwrap();
         for (index, argument) in call.stack_arguments.iter().enumerate() {
             let offset = index as i64 * word;
-            assert_eq!(argument.entry_offset, Some(offset));
+            assert_eq!(argument.low.entry_offset, Some(offset));
             assert_eq!(
-                argument.source,
+                argument.low.source,
                 Some(RiscVStackArgumentSource::Incoming {
                     offset,
-                    width: argument.width
+                    width: argument.low.width
                 })
             );
             assert!(tail.riscv_inputs.contains(&RiscVInput::Stack {
                 offset,
-                width: argument.width,
+                width: argument.low.width,
                 first_use: terminal.address
             }));
         }
@@ -313,10 +317,10 @@ fn recovers_outgoing_stack_slots_and_forwarded_inputs() {
             .find_map(|operation| operation.riscv_call.as_ref())
             .unwrap();
         assert_eq!(
-            call.stack_arguments[0].source,
+            call.stack_arguments[0].low.source,
             Some(RiscVStackArgumentSource::Constant { value: 0x55 })
         );
-        assert_eq!(call.stack_arguments[2].source, None);
+        assert_eq!(call.stack_arguments[2].low.source, None);
         let c = pseudocode("join_stack").to_string();
         assert!(
             c.contains("0x55U") && c.contains("__read16(__stack_address("),
@@ -347,5 +351,151 @@ fn reduced_register_elf_does_not_use_the_eight_register_signature() {
     assert!(
         !ops.into_iter()
             .any(|operation| operation.riscv_call.is_some())
+    );
+}
+
+#[test]
+fn rv32_recovers_wide_fixed_arguments_and_returns() {
+    let (path, bytes) = FIXTURES[0];
+    let image = Image::parse(bytes).unwrap();
+    let mode = image.mode;
+    let debug = DebugSymbols::load_for_mode(Path::new(path), bytes, None, mode)
+        .unwrap()
+        .unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let entry = |name| {
+        image
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.name == name)
+            .unwrap()
+            .address
+    };
+    let ir = |name| lift_ir(&report, mode, entry(name), Abi::Unknown, Some(&debug)).unwrap();
+    let c = |name| {
+        decompile_with_debug(&report, mode, entry(name), Abi::Unknown, Some(&debug)).unwrap()
+    };
+
+    let pair = ir("call_pair");
+    let call = pair
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find_map(|op| op.riscv_call.as_ref())
+        .unwrap();
+    let [salt, value, carry] = call.arguments.as_slice() else {
+        panic!("{call:?}")
+    };
+    assert_eq!(
+        (salt.register, value.register, carry.register),
+        (10, 11, 13)
+    );
+    assert!(matches!(
+        value.high,
+        Some(RiscVHighWord::Register { register: 12 })
+    ));
+    let result = call.result.as_ref().unwrap();
+    assert_eq!(result.register, 10);
+    assert!(matches!(
+        result.high,
+        Some(RiscVHighWord::Register { register: 11 })
+    ));
+    assert!(
+        call.to_string().contains("a1/a2: unsigned long long")
+            && call.to_string().ends_with("-> a0/a1: unsigned long long")
+    );
+    let text = c("call_pair").to_string();
+    assert!(text.contains("unsigned long long call_pair(unsigned int salt, unsigned long long value, unsigned int carry)"), "{text}");
+    assert!(text.contains("(uint32_t)((uint64_t)value >> 32)"), "{text}");
+    assert!(
+        text.contains(" = (uint64_t)mix_pair(") && text.matches("mix_pair(").count() == 1,
+        "{text}"
+    );
+    assert!(
+        text.contains("a1 = (uint32_t)(__rv_call_") && !text.contains("__rv_read_registers"),
+        "{text}"
+    );
+
+    let slots = ir("call_wide_slots");
+    let op = slots
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .find(|op| op.riscv_call.is_some())
+        .unwrap();
+    let call = op.riscv_call.as_ref().unwrap();
+    let split = call.arguments.last().unwrap();
+    assert_eq!(split.register, 17);
+    let Some(RiscVHighWord::Stack(high)) = &split.high else {
+        panic!("{split:?}")
+    };
+    assert_eq!((high.offset, high.width), (0, 32));
+    let [stacked, tag] = call.stack_arguments.as_slice() else {
+        panic!("{call:?}")
+    };
+    let stacked_high = stacked.high.as_ref().unwrap();
+    assert_eq!(
+        (stacked.low.offset, stacked_high.offset, tag.low.offset),
+        (8, 12, 16)
+    );
+    assert_eq!(
+        stacked.low.source,
+        Some(RiscVStackArgumentSource::Constant { value: 0x89ab_cdef })
+    );
+    assert_eq!(
+        stacked_high.source,
+        Some(RiscVStackArgumentSource::Constant { value: 0x8123_4567 })
+    );
+    let json = serde_json::to_value(op).unwrap();
+    assert_eq!(json["riscv_call"]["arguments"][7]["high"]["offset"], 0);
+    assert_eq!(
+        json["riscv_call"]["stack_arguments"][0]["high"]["offset"],
+        12
+    );
+    let text = c("call_wide_slots").to_string();
+    assert!(
+        text.contains("0x8123456789abcdefULL") && !text.contains("__stack_address"),
+        "{text}"
+    );
+    let callee = c("mix_wide_slots");
+    assert_eq!(callee.parameters[7].location, "a7/stack[0x0]");
+    assert_eq!(callee.parameters[8].location, "stack[0x8]/stack[0xc]");
+    let text = callee.to_string();
+    assert!(
+        text.contains("(uint32_t)((uint64_t)split >> 32)")
+            && text.contains("(uint32_t)((uint64_t)stacked >> 32)"),
+        "{text}"
+    );
+    let forwarded_stack = c("forward_wide_slots").to_string();
+    assert!(
+        forwarded_stack.contains(", (unsigned long long)stacked,")
+            && !forwarded_stack.contains("__stack_address"),
+        "{forwarded_stack}"
+    );
+
+    let constant = ir("constant_pair");
+    let result = constant
+        .blocks
+        .iter()
+        .find_map(|block| block.terminator.riscv_result)
+        .unwrap();
+    assert_eq!(result.high_register, Some(11));
+    assert_eq!(result.constant, Some(0x8123_4567_89ab_cdef));
+    let signed = c("call_signed_pair").to_string();
+    assert!(
+        signed.starts_with("long long call_signed_pair(long long value)")
+            && signed.contains("return (long long)("),
+        "{signed}"
+    );
+
+    let forwarded = c("forward_pair").to_string();
+    assert!(
+        forwarded.starts_with("uint64_t forward_pair(") && forwarded.contains("return mix_pair("),
+        "{forwarded}"
+    );
+    let tail = c("jump_pair").to_string();
+    assert!(
+        tail.starts_with("uint64_t jump_pair(") && tail.contains("return mix_pair("),
+        "{tail}"
     );
 }

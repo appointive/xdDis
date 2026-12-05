@@ -23,7 +23,10 @@ use crate::{
 pub use ir::{IrBlock, IrExit, IrFunction, IrOperation, IrTerminator, lift_ir};
 pub use recover::{Pointee, ValueType, Variable};
 pub use riscv_abi::{RiscVInput, RiscVResult};
-pub use riscv_calls::{RiscVCall, RiscVCallValue, RiscVStackArgument, RiscVStackArgumentSource};
+pub use riscv_calls::{
+    RiscVCall, RiscVCallValue, RiscVHighWord, RiscVStackArgument, RiscVStackArgumentSource,
+    RiscVStackWord,
+};
 pub use riscv_stack::RiscVStackAccess;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

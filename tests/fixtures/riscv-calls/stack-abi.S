@@ -5,6 +5,12 @@ jump_stack:
     tail consume_stack
 .size jump_stack, .-jump_stack
 
+.globl jump_pair
+.type jump_pair, @function
+jump_pair:
+    tail mix_pair
+.size jump_pair, .-jump_pair
+
 #if __riscv_xlen == 64
 #define LOAD ld
 #define STORE sd

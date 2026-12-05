@@ -1,5 +1,5 @@
 use super::{Effect, IrExit, Operand, Operator};
-use crate::decompile::{IrBlock, IrOperation, RiscVStackArgument};
+use crate::decompile::{IrBlock, IrOperation, RiscVStackWord};
 use std::{collections::BTreeMap, ops::Range};
 
 const RA: u32 = 1;
@@ -59,7 +59,7 @@ pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
     {
         return None;
     }
-    let keeps_frame_slots = |argument: &RiscVStackArgument| {
+    let keeps_frame_slots = |argument: &RiscVStackWord| {
         argument.entry_offset.is_some_and(|offset| {
             offset.checked_add(word).is_some_and(|end| {
                 slots
@@ -69,7 +69,7 @@ pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
         })
     };
     if let Some(call) = tail
-        && !call.stack_arguments.iter().all(keeps_frame_slots)
+        && !call.stack_words().all(keeps_frame_slots)
     {
         return None;
     }
@@ -77,7 +77,7 @@ pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
     let mut body = ops[live.clone()].iter().peekable();
     while let Some(op) = body.next() {
         if let Some(call) = &op.riscv_call {
-            if !call.stack_arguments.iter().all(keeps_frame_slots) {
+            if !call.stack_words().all(keeps_frame_slots) {
                 return None;
             }
             continue;
@@ -131,11 +131,11 @@ pub(super) fn body(block: &IrBlock, xlen: u32) -> Option<Range<usize>> {
 pub(super) fn outgoing_stores(
     operations: &[IrOperation],
     word: i64,
-) -> Option<(u64, BTreeMap<u64, &RiscVStackArgument>)> {
+) -> Option<(u64, BTreeMap<u64, &RiscVStackWord>)> {
     let mut calls = operations.iter().filter(|op| op.riscv_call.is_some());
     let transfer = calls.next()?;
     let call = transfer.riscv_call.as_ref()?;
-    if calls.next().is_some() || call.stack_arguments.is_empty() {
+    if calls.next().is_some() || call.stack_words().next().is_none() {
         return None;
     }
     let mut accesses: Vec<_> = operations
@@ -144,7 +144,7 @@ pub(super) fn outgoing_stores(
         .collect();
     accesses.sort_unstable_by_key(|(access, _)| access.offset);
     let mut stores = BTreeMap::new();
-    for argument in &call.stack_arguments {
+    for argument in call.stack_words() {
         let Some(offset) = argument.entry_offset.filter(|offset| offset % word == 0) else {
             continue;
         };

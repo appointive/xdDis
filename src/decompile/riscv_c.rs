@@ -1,9 +1,9 @@
 use super::{
-    Abi, Block, DecompiledFunction, Exit, IrExit, IrFunction, IrOperation, Line, RiscVInput,
-    RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand, RiscVIntegerOperator as Operator,
-    RiscVStackArgument, RiscVStackArgumentSource, ValueType, Variable, Writer, identifier,
-    is_c_identifier, lift_ir, replace_word_once,
-    riscv_abi::{A0, ARG_REGISTERS},
+    Abi, Block, DecompiledFunction, Exit, IrExit, IrFunction, IrOperation, Line, RiscVHighWord,
+    RiscVInput, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
+    RiscVIntegerOperator as Operator, RiscVStackArgumentSource, RiscVStackWord, ValueType,
+    Variable, Writer, identifier, is_c_identifier, lift_ir, replace_word_once,
+    riscv_abi::{A0, ARG_REGISTERS, ArgumentLayout, Location, scalar},
     structure, switches, word_offsets,
 };
 use crate::{
@@ -28,17 +28,22 @@ pub(super) fn decompile(
 ) -> Option<DecompiledFunction> {
     let ir = lift_ir(report, mode, entry, Abi::Unknown, symbols)?;
     let debug = symbols.and_then(|symbols| symbols.function(entry));
-    let signature = debug.filter(|debug| {
+    let standard = debug.filter(|_| {
         symbols.is_some_and(|symbols| symbols.has_standard_riscv_calling_convention(entry))
+    });
+    let return_type = standard
+        .and_then(|function| function.return_type.as_ref())
+        .filter(|ty| ty.is_void || scalar(ty, mode.bitness()).is_some());
+    let signature = standard.filter(|debug| {
+        return_type.is_some()
             && debug.parameters_known
-            && debug
-                .parameters
-                .iter()
-                .all(|parameter| scalar(parameter.value_type.as_ref(), mode))
-            && debug
-                .return_type
-                .as_ref()
-                .is_some_and(|ty| ty.is_void || scalar(Some(ty), mode))
+            && debug.parameters.iter().all(|parameter| {
+                parameter
+                    .value_type
+                    .as_ref()
+                    .and_then(|ty| scalar(ty, mode.bitness()))
+                    .is_some()
+            })
     });
     let tail_result = |block: &super::IrBlock| {
         block
@@ -53,7 +58,13 @@ pub(super) fn decompile(
         || debug.is_none() && ir.blocks.len() == 1 && tail_result(&ir.blocks[0]) == Some(false)
     {
         ResultKind::Void
-    } else if signature.is_some()
+    } else if return_type
+        .and_then(|ty| scalar(ty, mode.bitness()))
+        .is_some_and(|ty| ty.bits(mode.bitness()) > mode.bitness())
+        || mode == Mode::RiscV32 && debug.is_none() && has_wide_returns(&ir)
+    {
+        ResultKind::Wide
+    } else if return_type.is_some()
         || ir.blocks.iter().any(|block| {
             block.terminator.riscv_result.is_some() || tail_result(block) == Some(true)
         })
@@ -62,7 +73,7 @@ pub(super) fn decompile(
     } else {
         ResultKind::Unknown
     };
-    let mut printer = Printer::new(report, mode, &ir, signature, result);
+    let mut printer = Printer::new(report, mode, &ir, signature, return_type, result);
     let mut blocks = BTreeMap::new();
     let mut recovered = BTreeMap::new();
     for block in &ir.blocks {
@@ -95,19 +106,18 @@ pub(super) fn decompile(
         );
     }
     let declarator = format!("{name}({})", parameters.join(", "));
-    let header = signature
-        .and_then(|function| function.return_type.as_ref())
-        .map_or_else(
-            || {
-                let ty = match result {
-                    ResultKind::Void => "void",
-                    ResultKind::Integer => printer.word(),
-                    ResultKind::Unknown => "__unknown_return",
-                };
-                format!("{ty} {declarator}")
-            },
-            |ty| ty.declaration(&declarator),
-        );
+    let header = return_type.map_or_else(
+        || {
+            let ty = match result {
+                ResultKind::Void => "void",
+                ResultKind::Integer => printer.word(),
+                ResultKind::Wide => "uint64_t",
+                ResultKind::Unknown => "__unknown_return",
+            };
+            format!("{ty} {declarator}")
+        },
+        |ty| ty.declaration(&declarator),
+    );
     let mut text = Writer {
         lines: Vec::new(),
         resume_points: blocks
@@ -158,7 +168,7 @@ pub(super) fn decompile(
         uses_goto,
         parameters: printer.parameters,
         locals,
-        debug_format: signature.and(symbols.map(|symbols| symbols.format)),
+        debug_format: return_type.and(symbols.map(|symbols| symbols.format)),
     })
 }
 
@@ -169,20 +179,57 @@ fn render_label(text: &mut Writer, blocks: &BTreeMap<u64, Block>, address: u64) 
     text.exit(block, blocks, 1);
 }
 
-fn scalar(ty: Option<&DebugType>, mode: Mode) -> bool {
-    ty.is_some_and(|ty| {
-        ty.representation.is_some()
-            && ty
-                .size
-                .is_some_and(|size| size > 0 && size <= u64::from(mode.bitness() / 8))
-    })
+fn has_wide_returns(ir: &IrFunction) -> bool {
+    let local = |address| {
+        ir.blocks
+            .binary_search_by_key(&address, |block| block.address)
+            .is_ok_and(|index| !ir.blocks[index].recovered)
+    };
+    let mut found = false;
+    for block in ir.blocks.iter().filter(|block| !block.recovered) {
+        let terminal = &block.terminator;
+        let wide = if let Some(call) = &terminal.riscv_call {
+            call.result
+                .as_ref()
+                .is_some_and(|value| value.high_register().is_some())
+        } else if matches!(terminal.exit, IrExit::Return { .. }) {
+            terminal
+                .riscv_result
+                .is_some_and(|value| value.high_register.is_some())
+        } else {
+            match &terminal.exit {
+                IrExit::Jump { target } if local(*target) => continue,
+                IrExit::Branch { taken, other, .. } if local(*taken) && local(*other) => continue,
+                IrExit::Switch {
+                    case_targets,
+                    default_target,
+                    ..
+                } if case_targets.iter().copied().all(local) && local(*default_target) => {
+                    continue;
+                }
+                _ => return false,
+            }
+        };
+        if !wide {
+            return false;
+        }
+        found = true;
+    }
+    found
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResultKind {
     Void,
     Integer,
+    Wide,
     Unknown,
+}
+
+#[derive(Clone, Copy)]
+struct ParameterWord {
+    index: usize,
+    shift: Option<u32>,
 }
 
 struct SwitchInput {
@@ -197,13 +244,15 @@ struct Printer<'a> {
     mode: Mode,
     result: ResultKind,
     signature: Option<&'a DebugFunction>,
+    return_type: Option<&'a DebugType>,
     parameters: Vec<Variable>,
-    register_parameters: BTreeMap<u32, usize>,
-    stack_reads: BTreeMap<u64, usize>,
-    stack_parameters: BTreeMap<i64, usize>,
+    register_parameters: BTreeMap<u32, ParameterWord>,
+    stack_reads: BTreeMap<u64, ParameterWord>,
+    stack_parameters: BTreeMap<i64, ParameterWord>,
     outgoing_arguments: BTreeMap<(u64, i64), Variable>,
+    call_results: BTreeMap<u64, Variable>,
     register_names: BTreeMap<u32, String>,
-    calls: BTreeMap<u64, bool>,
+    calls: BTreeMap<u64, u32>,
     selectors: BTreeMap<u64, SwitchInput>,
     snapshots: BTreeMap<u64, Vec<u64>>,
     aliases: BTreeMap<u64, u64>,
@@ -217,6 +266,7 @@ impl<'a> Printer<'a> {
         mode: Mode,
         ir: &IrFunction,
         signature: Option<&'a DebugFunction>,
+        return_type: Option<&'a DebugType>,
         result: ResultKind,
     ) -> Self {
         let mut printer = Self {
@@ -224,11 +274,13 @@ impl<'a> Printer<'a> {
             mode,
             result,
             signature,
+            return_type,
             parameters: Vec::new(),
             register_parameters: BTreeMap::new(),
             stack_reads: BTreeMap::new(),
             stack_parameters: BTreeMap::new(),
             outgoing_arguments: BTreeMap::new(),
+            call_results: BTreeMap::new(),
             register_names: BTreeMap::new(),
             calls: ir
                 .blocks
@@ -236,7 +288,11 @@ impl<'a> Printer<'a> {
                 .flat_map(|block| &block.operations)
                 .filter_map(|operation| {
                     let call = operation.riscv_call.as_ref()?;
-                    Some((operation.address, call.result.is_some()))
+                    let words = call
+                        .result
+                        .as_ref()
+                        .map_or(0, |value| 1 + u32::from(value.high_register().is_some()));
+                    Some((operation.address, words))
                 })
                 .collect(),
             selectors: BTreeMap::new(),
@@ -259,6 +315,7 @@ impl<'a> Printer<'a> {
                 .map(|call| call.name.as_str())
                 .collect();
             let mut used = BTreeSet::new();
+            let mut layout = ArgumentLayout::new(mode.bitness());
             for (index, parameter) in debug.parameters.iter().enumerate() {
                 // Reserve machine register and generated names for the pseudocode body.
                 let source = &parameter.name;
@@ -275,23 +332,35 @@ impl<'a> Printer<'a> {
                 } else {
                     format!("arg_{index}")
                 };
-                let location = if index < ARG_REGISTERS {
-                    riscv_gpr(A0 + index as u32).into()
-                } else {
-                    format!(
-                        "stack[{:#x}]",
-                        (index - ARG_REGISTERS) * (mode.bitness() as usize / 8)
-                    )
-                };
+                let ty = parameter
+                    .value_type
+                    .as_ref()
+                    .and_then(|ty| scalar(ty, mode.bitness()))
+                    .unwrap();
+                let (low, high) = layout.scalar(ty);
+                let location = high.map_or_else(|| low.to_string(), |high| format!("{low}/{high}"));
                 printer.parameters.push(Variable {
                     name,
-                    value_type: ValueType::Unsigned(mode.bitness()),
+                    value_type: ty,
                     location,
                     source_type: parameter.value_type.clone(),
                     source_name: Some(source.clone()),
                 });
-                if index < ARG_REGISTERS {
-                    printer.register_parameters.insert(A0 + index as u32, index);
+                printer.bind_parameter(
+                    low,
+                    ParameterWord {
+                        index,
+                        shift: high.map(|_| 0),
+                    },
+                );
+                if let Some(high) = high {
+                    printer.bind_parameter(
+                        high,
+                        ParameterWord {
+                            index,
+                            shift: Some(32),
+                        },
+                    );
                 }
             }
         }
@@ -303,43 +372,37 @@ impl<'a> Printer<'a> {
                         mode.bitness(),
                         riscv_gpr(register).into(),
                     );
-                    printer.register_parameters.insert(register, index);
+                    printer.bind_parameter(
+                        Location::Register(register),
+                        ParameterWord { index, shift: None },
+                    );
                 }
                 RiscVInput::Stack {
                     offset,
                     width,
                     first_use,
                 } => {
-                    let word_bytes = i64::from(mode.bitness() / 8);
-                    let index = if signature.is_none() {
-                        if let Some(&index) = printer.stack_parameters.get(&offset) {
-                            let parameter = &mut printer.parameters[index];
-                            if width > parameter.value_type.bits(mode.bitness()) {
-                                parameter.value_type = ValueType::Unsigned(width);
-                                parameter.name = format!("arg_stack_{offset:x}_{width}");
-                            }
-                            index
-                        } else {
-                            printer.parameter(
-                                format!("arg_stack_{offset:x}_{width}"),
-                                width,
-                                format!("stack[{offset:#x}]"),
-                            )
+                    let word = if let Some(&word) = printer.stack_parameters.get(&offset) {
+                        let parameter = &mut printer.parameters[word.index];
+                        if signature.is_none() && width > parameter.value_type.bits(mode.bitness())
+                        {
+                            parameter.value_type = ValueType::Unsigned(width);
+                            parameter.name = format!("arg_stack_{offset:x}_{width}");
                         }
-                    } else if offset % word_bytes == 0 {
-                        let Ok(index) = usize::try_from(offset / word_bytes + ARG_REGISTERS as i64)
-                        else {
-                            continue;
-                        };
-                        if index >= printer.parameters.len() {
-                            continue;
-                        }
-                        index
+                        word
+                    } else if signature.is_none() {
+                        let index = printer.parameter(
+                            format!("arg_stack_{offset:x}_{width}"),
+                            width,
+                            format!("stack[{offset:#x}]"),
+                        );
+                        let word = ParameterWord { index, shift: None };
+                        printer.bind_parameter(Location::Stack(offset), word);
+                        word
                     } else {
                         continue;
                     };
-                    printer.stack_parameters.insert(offset, index);
-                    printer.stack_reads.insert(first_use, index);
+                    printer.stack_reads.insert(first_use, word);
                 }
                 _ => {}
             }
@@ -394,6 +457,22 @@ impl<'a> Printer<'a> {
         index
     }
 
+    fn bind_parameter(&mut self, location: Location, word: ParameterWord) {
+        match location {
+            Location::Register(register) => self.register_parameters.insert(register, word),
+            Location::Stack(offset) => self.stack_parameters.insert(offset, word),
+        };
+    }
+
+    fn parameter_word(&self, word: ParameterWord) -> String {
+        let name = &self.parameters[word.index].name;
+        match word.shift {
+            Some(0) => format!("(uint32_t){name}"),
+            Some(shift) => format!("(uint32_t)((uint64_t){name} >> {shift})"),
+            None => name.clone(),
+        }
+    }
+
     fn register(&mut self, register: u32) -> String {
         if register == 0 {
             return "0".into();
@@ -402,8 +481,8 @@ impl<'a> Printer<'a> {
             .entry(register)
             .or_insert_with(|| {
                 if self.signature.is_none() {
-                    if let Some(&parameter) = self.register_parameters.get(&register) {
-                        return self.parameters[parameter].name.clone();
+                    if let Some(word) = self.register_parameters.get(&register) {
+                        return self.parameters[word.index].name.clone();
                     }
                 }
                 if register == A0 && self.result == ResultKind::Integer && self.signature.is_none()
@@ -432,12 +511,14 @@ impl<'a> Printer<'a> {
                 continue;
             }
             let mut initial = Some(format!("__rv_register({register})"));
-            if let Some(&parameter) = self.register_parameters.get(&register) {
-                let parameter = &self.parameters[parameter];
+            if let Some(&word) = self.register_parameters.get(&register) {
+                let parameter = &self.parameters[word.index];
                 if parameter.name == *name {
                     continue;
                 }
-                initial = Some(
+                initial = Some(if word.shift.is_some() {
+                    self.parameter_word(word)
+                } else {
                     parameter
                         .source_type
                         .as_ref()
@@ -445,8 +526,8 @@ impl<'a> Printer<'a> {
                         .map_or_else(
                             || parameter.name.clone(),
                             |ty| self.register_value(ty, &parameter.name),
-                        ),
-                );
+                        )
+                });
             } else if straight_line
                 && blocks.clone().next().is_some_and(|block| {
                     block
@@ -493,7 +574,11 @@ impl<'a> Printer<'a> {
         if !locals.is_empty() || !self.selectors.is_empty() {
             out.line(None, "");
         }
-        for variable in self.outgoing_arguments.values() {
+        for variable in self
+            .outgoing_arguments
+            .values()
+            .chain(self.call_results.values())
+        {
             out.indented(1, None, format!("{};", variable.declaration()));
             locals.push(Variable {
                 name: variable.name.clone(),
@@ -508,7 +593,7 @@ impl<'a> Printer<'a> {
 
     fn block(&mut self, block: &super::IrBlock) -> Block {
         let terminal = &block.terminator;
-        let fold = self.result == ResultKind::Integer
+        let fold = matches!(self.result, ResultKind::Integer | ResultKind::Wide)
             && terminal.riscv_result.is_some()
             && matches!(terminal.exit, IrExit::Return { .. });
         let mut body = Vec::new();
@@ -575,14 +660,21 @@ impl<'a> Printer<'a> {
                 && index + 1 == operations.len()
                 && let Some(call) = &operation.riscv_call
                 && let Some(value) = &call.result
+                && (self.result != ResultKind::Wide || value.high_register().is_some())
             {
                 let expression = self.call_expression(call, operation.address);
                 result = Some(self.register_value(value.ty, &expression));
                 self.alias(operation.address, terminal.address);
                 continue;
             }
-            if let Some((destination, expression)) = self.assignment(operation) {
-                if fold && destination == A0 && index + 1 == operations.len() {
+            if let Some(call) = &operation.riscv_call {
+                self.render_call(&mut body, call, operation.address);
+            } else if let Some((destination, expression)) = self.assignment(operation) {
+                if fold
+                    && self.result == ResultKind::Integer
+                    && destination == A0
+                    && index + 1 == operations.len()
+                {
                     result = Some(self.fold_previous(&mut body, expression, terminal.address));
                     self.aliases.insert(operation.address, terminal.address);
                 } else {
@@ -611,11 +703,10 @@ impl<'a> Printer<'a> {
         let exit = if let Some(call) = &terminal.riscv_call {
             let expression = self.call_expression(call, terminal.address);
             match (&call.result, self.result) {
-                (Some(value), ResultKind::Integer) => {
-                    let same_type = self
-                        .signature
-                        .and_then(|function| function.return_type.as_ref())
-                        .is_some_and(|ty| ty.name() == value.c_type);
+                (Some(value), ResultKind::Integer | ResultKind::Wide)
+                    if self.result != ResultKind::Wide || value.high_register().is_some() =>
+                {
+                    let same_type = self.return_type.is_some_and(|ty| ty.name() == value.c_type);
                     if same_type {
                         Exit::Return(expression)
                     } else {
@@ -659,12 +750,7 @@ impl<'a> Printer<'a> {
         let mut kept = Vec::with_capacity(body.len());
         for line in std::mem::take(body).into_iter().rev() {
             let mut reads = line.text.as_str();
-            if let Some((name, rhs)) = reads.split_once(" = ")
-                && let Some((&register, _)) = self
-                    .register_names
-                    .iter()
-                    .find(|(_, register)| *register == name)
-            {
+            if let Some((register, rhs)) = self.register_assignment(reads) {
                 let needed = live.remove(&register);
                 let pure = line
                     .address
@@ -705,66 +791,74 @@ impl<'a> Printer<'a> {
             .filter_map(|(&register, name)| word_offsets(text, name).next().map(|_| register))
     }
 
+    fn register_assignment<'b>(&self, text: &'b str) -> Option<(u32, &'b str)> {
+        let (left, right) = text.split_once(" = ")?;
+        self.register_names
+            .iter()
+            .find_map(|(&register, name)| (name == left).then_some((register, right)))
+    }
+
+    fn live_after_calls(&self, before: &[Line], exit: &Exit) -> BTreeMap<u64, BTreeSet<u32>> {
+        let Exit::Return(value) = exit else {
+            return BTreeMap::new();
+        };
+        if !before.iter().any(|line| {
+            line.address
+                .is_some_and(|address| self.calls.contains_key(&address))
+        }) {
+            return BTreeMap::new();
+        }
+        let mut live: BTreeSet<_> = self.registers_used_by(value).collect();
+        let mut results = BTreeMap::new();
+        for line in before.iter().rev() {
+            if let Some(address) = line.address
+                && self.calls.contains_key(&address)
+            {
+                results.entry(address).or_insert_with(|| live.clone());
+            }
+            let reads = if let Some((register, rhs)) = self.register_assignment(&line.text) {
+                live.remove(&register);
+                rhs
+            } else {
+                &line.text
+            };
+            live.extend(self.registers_used_by(reads));
+        }
+        results
+    }
+
     fn synchronize<'b>(&self, blocks: impl Iterator<Item = &'b mut Block>) {
-        let binding = |is_call: bool,
-                       result: bool,
-                       after: Option<(&BTreeMap<u32, usize>, usize)>| {
+        let binding = |is_call: bool, result_words: u32, after: Option<&BTreeSet<u32>>| {
             let bindings = self
                 .register_names
                 .iter()
                 .filter(|(register, _)| {
                     (!is_call || matches!(**register, 1 | 5..=7 | 10..=17 | 28..=31))
-                        && (!result || **register != A0)
+                        && !(A0..A0 + result_words).contains(register)
                 })
-                .filter(|(register, _)| {
-                    after.is_none_or(|(last_use, index)| {
-                        last_use.get(register).is_some_and(|last| *last > index)
-                    })
-                })
+                .filter(|(register, _)| after.is_none_or(|live| live.contains(register)))
                 .map(|(register, name)| format!("{register}, &{name}"))
                 .collect::<Vec<_>>();
             (!bindings.is_empty()).then(|| format!("__rv_read_registers({});", bindings.join(", ")))
         };
-        let sync_call = binding(true, false, None);
-        let sync_assembly = binding(false, false, None);
+        let sync_call = binding(true, 0, None);
+        let sync_assembly = binding(false, 0, None);
         for block in blocks {
             let before = std::mem::take(&mut block.body);
             block.body.reserve(before.len());
-            let last_use = if let Exit::Return(value) = &block.exit
-                && before.iter().any(|line| {
-                    line.address
-                        .is_some_and(|address| self.calls.contains_key(&address))
-                }) {
-                Some(
-                    self.register_names
-                        .iter()
-                        .filter_map(|(&register, name)| {
-                            if word_offsets(value, name).next().is_some() {
-                                Some((register, before.len()))
-                            } else {
-                                let last = before.iter().rposition(|line| {
-                                    word_offsets(&line.text, name).next().is_some()
-                                })?;
-                                Some((register, last))
-                            }
-                        })
-                        .collect(),
-                )
-            } else {
-                None
-            };
-            let mut remaining = before.into_iter().enumerate().peekable();
-            while let Some((index, operation)) = remaining.next() {
+            let live_after = self.live_after_calls(&before, &block.exit);
+            let mut remaining = before.into_iter().peekable();
+            while let Some(operation) = remaining.next() {
                 let known = operation
                     .address
                     .filter(|address| {
                         remaining
                             .peek()
-                            .is_none_or(|(_, line)| line.address != Some(*address))
+                            .is_none_or(|line| line.address != Some(*address))
                     })
-                    .and_then(|address| self.calls.get(&address));
-                let effect = if let Some(&result) = known {
-                    binding(true, result, last_use.as_ref().map(|uses| (uses, index)))
+                    .and_then(|address| Some((address, *self.calls.get(&address)?)));
+                let effect = if let Some((address, result)) = known {
+                    binding(true, result, live_after.get(&address))
                 } else if operation.text.starts_with("__call") {
                     sync_call.clone()
                 } else if operation.text.starts_with("__asm(") {
@@ -866,9 +960,16 @@ impl<'a> Printer<'a> {
                 width,
                 signed,
             } => {
-                let expression = if let Some(&index) = self.stack_reads.get(&operation.address) {
-                    let parameter = &self.parameters[index];
-                    if let Some(ty) = parameter
+                let expression = if let Some(&word) = self.stack_reads.get(&operation.address) {
+                    let parameter = &self.parameters[word.index];
+                    if word.shift.is_some() {
+                        let value = self.parameter_word(word);
+                        if width < self.mode.bitness() {
+                            format!("({})({value})", integer(width, false))
+                        } else {
+                            value
+                        }
+                    } else if let Some(ty) = parameter
                         .source_type
                         .as_ref()
                         .and_then(|ty| ty.representation)
@@ -918,18 +1019,49 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn statement(&mut self, operation: &IrOperation) -> String {
-        if let Some(call) = &operation.riscv_call {
-            let mut expression = self.call_expression(call, operation.address);
-            if let Some(value) = &call.result {
-                expression = format!(
-                    "{} = {}",
-                    self.register(value.register),
-                    self.register_value(value.ty, &expression)
+    fn render_call(&mut self, body: &mut Vec<Line>, call: &super::RiscVCall, address: u64) {
+        let expression = self.call_expression(call, address);
+        match &call.result {
+            Some(result) if result.high_register().is_some() => {
+                let high = result.high_register().unwrap();
+                let temp = format!("__rv_call_{address:x}");
+                self.call_results.insert(
+                    address,
+                    Variable {
+                        name: temp.clone(),
+                        value_type: ValueType::Unsigned(64),
+                        location: format!(
+                            "call {address:#x} {}/{}",
+                            riscv_gpr(result.register),
+                            riscv_gpr(high)
+                        ),
+                        source_type: None,
+                        source_name: None,
+                    },
                 );
+                body.push(line(address, format!("{temp} = (uint64_t){expression};")));
+                body.push(line(
+                    address,
+                    format!("{} = (uint32_t){temp};", self.register(result.register)),
+                ));
+                body.push(line(
+                    address,
+                    format!("{} = (uint32_t)({temp} >> 32);", self.register(high)),
+                ));
             }
-            return format!("{expression};");
+            Some(result) => body.push(line(
+                address,
+                format!(
+                    "{} = {};",
+                    self.register(result.register),
+                    self.register_value(result.ty, &expression)
+                ),
+            )),
+            None => body.push(line(address, format!("{expression};"))),
         }
+    }
+
+    fn statement(&mut self, operation: &IrOperation) -> String {
         if let Some(Effect::Store {
             source,
             base,
@@ -968,29 +1100,69 @@ impl<'a> Printer<'a> {
             .arguments
             .iter()
             .map(|argument| {
-                let register = self.register(argument.register);
-                self.typed_argument(argument.ty, &argument.c_type, register)
+                let low = self.register(argument.register);
+                let value = match &argument.high {
+                    Some(RiscVHighWord::Register { register }) => {
+                        join_words(&low, &self.register(*register))
+                    }
+                    Some(RiscVHighWord::Stack(word)) => {
+                        join_words(&low, &self.stack_word(word, transfer))
+                    }
+                    None => low,
+                };
+                self.typed_argument(argument.ty, &argument.c_type, value)
             })
             .collect::<Vec<_>>();
         for argument in &call.stack_arguments {
-            let value =
-                if let Some(variable) = self.outgoing_arguments.get(&(transfer, argument.offset)) {
-                    variable.name.clone()
-                } else if let Some(value) = self.stack_argument_source(argument) {
-                    value
-                } else {
-                    let address = argument.entry_offset.map_or_else(
-                        || self.offset(2, argument.offset),
-                        |offset| format!("__stack_address({})", displacement(offset)),
-                    );
-                    format!("__read{}({address})", argument.width)
-                };
+            let value = match &argument.high {
+                Some(high) => self.stack_pair(&argument.low, high, transfer),
+                None => self.stack_word(&argument.low, transfer),
+            };
             args.push(self.typed_argument(argument.ty, &argument.c_type, value));
         }
         format!("{}({})", call.name, args.join(", "))
     }
 
-    fn capture_argument(&mut self, transfer: u64, argument: &RiscVStackArgument) -> String {
+    fn stack_pair(&mut self, low: &RiscVStackWord, high: &RiscVStackWord, transfer: u64) -> String {
+        use RiscVStackArgumentSource::{Constant, Incoming};
+        match (low.source, high.source) {
+            (Some(Constant { value: low }), Some(Constant { value: high })) => {
+                return literal((high << 32) | low, 64);
+            }
+            (Some(Incoming { offset: low, .. }), Some(Incoming { offset: high, .. })) => {
+                if let (Some(low), Some(high)) = (
+                    self.stack_parameters.get(&low),
+                    self.stack_parameters.get(&high),
+                ) && low.index == high.index
+                    && low.shift == Some(0)
+                    && high.shift == Some(32)
+                {
+                    return self.parameters[low.index].name.clone();
+                }
+            }
+            _ => {}
+        }
+        join_words(
+            &self.stack_word(low, transfer),
+            &self.stack_word(high, transfer),
+        )
+    }
+
+    fn stack_word(&mut self, word: &RiscVStackWord, transfer: u64) -> String {
+        if let Some(variable) = self.outgoing_arguments.get(&(transfer, word.offset)) {
+            return variable.name.clone();
+        }
+        if let Some(value) = self.stack_argument_source(word) {
+            return value;
+        }
+        let address = word.entry_offset.map_or_else(
+            || self.offset(2, word.offset),
+            |offset| format!("__stack_address({})", displacement(offset)),
+        );
+        format!("__read{}({address})", word.width)
+    }
+
+    fn capture_argument(&mut self, transfer: u64, argument: &RiscVStackWord) -> String {
         let word = i64::from(self.mode.bitness() / 8);
         let index = ARG_REGISTERS as i64 + argument.offset / word + 1;
         let base = format!("stack_arg_{index}");
@@ -1016,23 +1188,22 @@ impl<'a> Printer<'a> {
         name
     }
 
-    fn stack_argument_source(&self, argument: &RiscVStackArgument) -> Option<String> {
+    fn stack_argument_source(&self, argument: &RiscVStackWord) -> Option<String> {
         match argument.source? {
             RiscVStackArgumentSource::Constant { value } => Some(literal(value, argument.width)),
             RiscVStackArgumentSource::Incoming { offset, .. } => {
-                let index = *self.stack_parameters.get(&offset)?;
-                let parameter = &self.parameters[index];
+                let word = *self.stack_parameters.get(&offset)?;
+                let parameter = &self.parameters[word.index];
                 Some(
                     if parameter
                         .source_type
                         .as_ref()
                         .and_then(|ty| ty.representation)
                         .is_some_and(ValueType::is_pointer)
-                        && !argument.ty.is_pointer()
                     {
                         format!("(uintptr_t){}", parameter.name)
                     } else {
-                        parameter.name.clone()
+                        self.parameter_word(word)
                     },
                 )
             }
@@ -1061,10 +1232,7 @@ impl<'a> Printer<'a> {
     }
 
     fn return_value(&self, value: String) -> String {
-        let Some(ty) = self
-            .signature
-            .and_then(|function| function.return_type.as_ref())
-        else {
+        let Some(ty) = self.return_type else {
             return value;
         };
         let pointer_cast = if ty.representation.is_some_and(ValueType::is_pointer) {
@@ -1189,8 +1357,15 @@ impl<'a> Printer<'a> {
                 let result = match self.result {
                     ResultKind::Void => String::new(),
                     ResultKind::Unknown => "__rv_unknown_result()".into(),
-                    ResultKind::Integer => {
-                        let value = result.unwrap_or_else(|| self.register(A0));
+                    ResultKind::Integer | ResultKind::Wide => {
+                        let value = result.unwrap_or_else(|| {
+                            let low = self.register(A0);
+                            if self.result == ResultKind::Wide {
+                                join_words(&low, &self.register(A0 + 1))
+                            } else {
+                                low
+                            }
+                        });
                         self.return_value(value)
                     }
                 };
@@ -1281,6 +1456,10 @@ impl<'a> Printer<'a> {
     fn word(&self) -> &'static str {
         integer(self.mode.bitness(), false)
     }
+}
+
+fn join_words(low: &str, high: &str) -> String {
+    format!("((uint64_t)(uint32_t)({low}) | ((uint64_t)({high}) << 32))")
 }
 
 fn line(address: u64, text: String) -> Line {

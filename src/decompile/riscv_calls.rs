@@ -1,10 +1,10 @@
 use super::{
     IrBlock, IrExit, ValueType, calls, identifier,
-    riscv_abi::{A0, ARG_REGISTERS},
+    riscv_abi::{A0, ArgumentLayout, Location, scalar},
 };
 use crate::{
     analysis::Analysis,
-    debug::{DebugSymbols, DebugType},
+    debug::DebugSymbols,
     decode::{Flow, Instruction, riscv_gpr},
     image::Mode,
 };
@@ -26,24 +26,52 @@ pub struct RiscVCall {
 #[derive(Debug, Serialize)]
 pub struct RiscVCallValue {
     pub register: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high: Option<RiscVHighWord>,
     pub c_type: String,
     #[serde(skip)]
     pub(super) ty: ValueType,
 }
 
 #[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RiscVHighWord {
+    Register { register: u32 },
+    Stack(RiscVStackWord),
+}
+
+#[derive(Debug, Serialize)]
 pub struct RiscVStackArgument {
+    #[serde(flatten)]
+    pub low: RiscVStackWord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high: Option<RiscVStackWord>,
+    pub c_type: String,
+    #[serde(skip)]
+    pub(super) ty: ValueType,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RiscVStackWord {
     /// Byte offset from SP at the call instruction.
     pub offset: i64,
     /// Width of the value. The ABI slot itself is one machine word.
     pub width: u32,
-    pub c_type: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_offset: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<RiscVStackArgumentSource>,
-    #[serde(skip)]
-    pub(super) ty: ValueType,
+}
+
+impl RiscVStackWord {
+    fn new(offset: i64, width: u32) -> Self {
+        Self {
+            offset,
+            width,
+            entry_offset: None,
+            source: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -53,6 +81,45 @@ pub enum RiscVStackArgumentSource {
     Incoming { offset: i64, width: u32 },
 }
 
+impl RiscVCall {
+    pub(super) fn stack_words(&self) -> impl Iterator<Item = &RiscVStackWord> {
+        self.arguments
+            .iter()
+            .filter_map(|argument| match &argument.high {
+                Some(RiscVHighWord::Stack(word)) => Some(word),
+                _ => None,
+            })
+            .chain(
+                self.stack_arguments
+                    .iter()
+                    .flat_map(|argument| [&argument.low].into_iter().chain(&argument.high)),
+            )
+    }
+
+    pub(super) fn stack_words_mut(&mut self) -> impl Iterator<Item = &mut RiscVStackWord> {
+        self.arguments
+            .iter_mut()
+            .filter_map(|argument| match &mut argument.high {
+                Some(RiscVHighWord::Stack(word)) => Some(word),
+                _ => None,
+            })
+            .chain(
+                self.stack_arguments
+                    .iter_mut()
+                    .flat_map(|argument| [&mut argument.low].into_iter().chain(&mut argument.high)),
+            )
+    }
+}
+
+impl RiscVCallValue {
+    pub(super) fn high_register(&self) -> Option<u32> {
+        match self.high {
+            Some(RiscVHighWord::Register { register }) => Some(register),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for RiscVCall {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str("ABI (")?;
@@ -60,27 +127,56 @@ impl fmt::Display for RiscVCall {
             if index != 0 {
                 out.write_str(", ")?;
             }
-            write!(out, "{}: {}", riscv_gpr(argument.register), argument.c_type)?;
+            write!(out, "{}", riscv_gpr(argument.register))?;
+            match &argument.high {
+                Some(RiscVHighWord::Register { register }) => {
+                    write!(out, "/{}", riscv_gpr(*register))?
+                }
+                Some(RiscVHighWord::Stack(word)) => write!(out, "/sp[{:#x}]", word.offset)?,
+                None => {}
+            }
+            write!(out, ": {}", argument.c_type)?;
+            if let Some(RiscVHighWord::Stack(word)) = &argument.high {
+                write!(out, " (high sp[{:#x}]{})", word.offset, stack_source(word))?;
+            }
         }
         for argument in &self.stack_arguments {
-            write!(out, ", sp[{:#x}]: {}", argument.offset, argument.c_type)?;
-            match argument.source {
-                Some(RiscVStackArgumentSource::Constant { value }) => write!(out, " = {value:#x}")?,
-                Some(RiscVStackArgumentSource::Incoming { offset, .. }) => {
-                    write!(out, " = entry_sp[{offset:#x}]")?
-                }
-                None => {}
+            write!(out, ", sp[{:#x}]", argument.low.offset)?;
+            if let Some(high) = &argument.high {
+                write!(
+                    out,
+                    "/sp[{:#x}]: {} (low sp[{:#x}]{}, high sp[{:#x}]{})",
+                    high.offset,
+                    argument.c_type,
+                    argument.low.offset,
+                    stack_source(&argument.low),
+                    high.offset,
+                    stack_source(high)
+                )?;
+            } else {
+                write!(out, ": {}{}", argument.c_type, stack_source(&argument.low))?;
             }
         }
         match &self.result {
-            Some(result) => write!(
-                out,
-                ") -> {}: {}",
-                riscv_gpr(result.register),
-                result.c_type
-            ),
+            Some(result) => {
+                write!(out, ") -> {}", riscv_gpr(result.register))?;
+                if let Some(high) = result.high_register() {
+                    write!(out, "/{}", riscv_gpr(high))?;
+                }
+                write!(out, ": {}", result.c_type)
+            }
             None => out.write_str(") -> void"),
         }
+    }
+}
+
+fn stack_source(word: &RiscVStackWord) -> String {
+    match word.source {
+        Some(RiscVStackArgumentSource::Constant { value }) => format!(" = {value:#x}"),
+        Some(RiscVStackArgumentSource::Incoming { offset, .. }) => {
+            format!(" = entry_sp[{offset:#x}]")
+        }
+        None => String::new(),
     }
 }
 
@@ -156,6 +252,7 @@ fn resolve(
         let signature = calls::libc_signature(&import.name, xlen)?;
         let result = signature.result.map(|ty| RiscVCallValue {
             register: A0,
+            high: None,
             c_type: ty.c_name().trim_end().into(),
             ty,
         });
@@ -165,6 +262,7 @@ fn resolve(
             .zip(A0..)
             .map(|(parameter, register)| RiscVCallValue {
                 register,
+                high: None,
                 c_type: parameter.spelling,
                 ty: parameter.ty,
             })
@@ -194,36 +292,43 @@ fn resolve(
     let result = if return_type.is_void {
         None
     } else {
+        let ty = scalar(return_type, xlen)?;
         Some(RiscVCallValue {
             register: A0,
+            high: (ty.bits(xlen) > xlen).then_some(RiscVHighWord::Register { register: A0 + 1 }),
             c_type: return_type.name(),
-            ty: scalar(return_type, xlen)?,
+            ty,
         })
     };
     let mut arguments = Vec::new();
     let mut stack_arguments = Vec::new();
-    for (index, parameter) in function.parameters.iter().enumerate() {
+    let mut layout = ArgumentLayout::new(xlen);
+    for parameter in &function.parameters {
         let debug_type = parameter.value_type.as_ref()?;
         let ty = scalar(debug_type, xlen)?;
         let c_type = debug_type.name();
-        if index < ARG_REGISTERS {
-            arguments.push(RiscVCallValue {
-                register: A0 + index as u32,
+        let (low, high) = layout.scalar(ty);
+        match low {
+            Location::Register(register) => arguments.push(RiscVCallValue {
+                register,
+                high: high.map(|location| match location {
+                    Location::Register(register) => RiscVHighWord::Register { register },
+                    Location::Stack(offset) => {
+                        RiscVHighWord::Stack(RiscVStackWord::new(offset, xlen))
+                    }
+                }),
                 c_type,
                 ty,
-            });
-        } else {
-            let offset = i64::try_from(index - ARG_REGISTERS)
-                .ok()?
-                .checked_mul(i64::from(xlen / 8))?;
-            stack_arguments.push(RiscVStackArgument {
-                offset,
-                width: ty.bits(xlen),
+            }),
+            Location::Stack(offset) => stack_arguments.push(RiscVStackArgument {
+                low: RiscVStackWord::new(offset, ty.bits(xlen).min(xlen)),
+                high: match high {
+                    Some(Location::Stack(offset)) => Some(RiscVStackWord::new(offset, xlen)),
+                    _ => None,
+                },
                 c_type,
-                entry_offset: None,
-                source: None,
                 ty,
-            });
+            }),
         }
     }
     Some(RiscVCall {
@@ -233,13 +338,4 @@ fn resolve(
         result,
         setup_address,
     })
-}
-
-fn scalar(ty: &DebugType, xlen: u32) -> Option<ValueType> {
-    let representation = ty.representation?;
-    let width = representation.bits(xlen);
-    if !matches!(width, 8 | 16 | 32 | 64) || width > xlen || ty.size? != u64::from(width / 8) {
-        return None;
-    }
-    Some(representation)
 }

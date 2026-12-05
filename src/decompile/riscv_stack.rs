@@ -50,6 +50,7 @@ pub(super) fn annotate(
     entry: u64,
     blocks: &mut [IrBlock],
     void: bool,
+    return_width: Option<u32>,
 ) -> Vec<RiscVInput> {
     let indexes: BTreeMap<_, _> = blocks
         .iter()
@@ -114,17 +115,30 @@ pub(super) fn annotate(
                 state.arguments(mode, call);
                 observed.call(&state.abi, call, terminal.address);
             }
+            let wide = return_width.map_or_else(
+                || state.has_forwarded_result_pair(),
+                |width| width > mode.bitness(),
+            );
             if !void
                 && matches!(terminal.exit, IrExit::Return { .. })
                 && riscv::is_abi_return(instruction)
-                && state.abi.result_defined
+                && (wide || state.abi.result_defined)
             {
-                let constant = match state.get(A0) {
-                    Value::Constant(value) => Some(value),
-                    _ => None,
+                let constant = if let Value::Constant(low) = state.get(A0) {
+                    if wide {
+                        match state.get(A0 + 1) {
+                            Value::Constant(high) => Some((high << 32) | low),
+                            _ => None,
+                        }
+                    } else {
+                        Some(low)
+                    }
+                } else {
+                    None
                 };
                 terminal.riscv_result = Some(RiscVResult {
                     register: A0,
+                    high_register: wide.then_some(A0 + 1),
                     constant,
                 });
             }
@@ -140,6 +154,7 @@ enum Value {
     Constant(u64),
     Entry(u32),
     IncomingStack { offset: i64, width: u32 },
+    CallWord { address: u64, high: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -298,12 +313,29 @@ impl State {
                 }
                 self.spills.clear();
                 self.abi.call();
-                if operation
+                if let Some(result) = operation
                     .riscv_call
                     .as_ref()
-                    .is_some_and(|call| call.result.is_some())
+                    .and_then(|call| call.result.as_ref())
                 {
-                    self.define(A0, Value::Unknown);
+                    if let Some(high) = result.high_register() {
+                        self.define(
+                            A0,
+                            Value::CallWord {
+                                address: operation.address,
+                                high: false,
+                            },
+                        );
+                        self.define(
+                            high,
+                            Value::CallWord {
+                                address: operation.address,
+                                high: true,
+                            },
+                        );
+                    } else {
+                        self.define(A0, Value::Unknown);
+                    }
                 }
             }
             None => self.apply_opaque(instruction),
@@ -322,7 +354,7 @@ impl State {
     }
 
     fn arguments(&self, mode: Mode, call: &mut RiscVCall) {
-        for argument in &mut call.stack_arguments {
+        for argument in call.stack_words_mut() {
             let Some(offset) = self.stack_offset(mode, SP as u32, argument.offset, argument.width)
             else {
                 continue;
@@ -336,6 +368,21 @@ impl State {
                 _ => None,
             };
         }
+    }
+
+    fn has_forwarded_result_pair(&self) -> bool {
+        let Value::CallWord {
+            address,
+            high: false,
+        } = self.get(A0)
+        else {
+            return false;
+        };
+        self.get(A0 + 1)
+            == Value::CallWord {
+                address,
+                high: true,
+            }
     }
 
     fn apply_opaque(&mut self, instruction: &Instruction) {

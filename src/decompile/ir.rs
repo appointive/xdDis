@@ -102,6 +102,10 @@ impl IrTerminator {
         if let Some(result) = self.riscv_result {
             text.push_str("  // Integer result candidate ");
             text.push_str(riscv_gpr(result.register));
+            if let Some(high) = result.high_register {
+                text.push('/');
+                text.push_str(riscv_gpr(high));
+            }
             if let Some(constant) = result.constant {
                 text.push_str(&format!(" = {constant:#x}"));
             }
@@ -273,7 +277,14 @@ pub fn lift_ir(
         let void = debug
             .and_then(|function| function.return_type.as_ref())
             .is_some_and(|ty| ty.is_void);
-        riscv_stack::annotate(report, mode, entry, &mut blocks, void)
+        let return_width = debug
+            .and_then(|function| function.return_type.as_ref())
+            .filter(|_| {
+                symbols.is_some_and(|symbols| symbols.has_standard_riscv_calling_convention(entry))
+            })
+            .and_then(|ty| super::riscv_abi::scalar(ty, mode.bitness()))
+            .map(|ty| ty.bits(mode.bitness()));
+        riscv_stack::annotate(report, mode, entry, &mut blocks, void, return_width)
     } else {
         Vec::new()
     };

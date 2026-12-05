@@ -1,13 +1,77 @@
 use super::{
     IrOperation, RiscVCall, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
-    RiscVIntegerOperator as Operator, RiscVStackArgumentSource,
+    RiscVIntegerOperator as Operator, RiscVStackArgumentSource, ValueType,
 };
-use crate::decode::{Instruction, riscv, riscv_gpr};
+use crate::{
+    debug::DebugType,
+    decode::{Instruction, riscv, riscv_gpr},
+};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt, ops::Range};
 
 pub(super) const A0: u32 = 10;
 pub(super) const ARG_REGISTERS: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) enum Location {
+    Register(u32),
+    Stack(i64),
+}
+
+impl fmt::Display for Location {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Register(register) => out.write_str(riscv_gpr(register)),
+            Self::Stack(offset) => write!(out, "stack[{offset:#x}]"),
+        }
+    }
+}
+
+pub(super) struct ArgumentLayout {
+    xlen: u32,
+    register: u32,
+    stack: i64,
+}
+
+impl ArgumentLayout {
+    pub fn new(xlen: u32) -> Self {
+        Self {
+            xlen,
+            register: A0,
+            stack: 0,
+        }
+    }
+
+    pub fn scalar(&mut self, ty: ValueType) -> (Location, Option<Location>) {
+        let wide = ty.bits(self.xlen) > self.xlen;
+        if wide && self.register == A0 + ARG_REGISTERS as u32 {
+            let alignment = i64::from(self.xlen / 4);
+            self.stack = (self.stack + alignment - 1) & !(alignment - 1);
+        }
+        let low = self.word();
+        let high = wide.then(|| self.word());
+        (low, high)
+    }
+
+    fn word(&mut self) -> Location {
+        if self.register < A0 + ARG_REGISTERS as u32 {
+            let register = self.register;
+            self.register += 1;
+            Location::Register(register)
+        } else {
+            let offset = self.stack;
+            self.stack += i64::from(self.xlen / 8);
+            Location::Stack(offset)
+        }
+    }
+}
+
+pub(super) fn scalar(ty: &DebugType, xlen: u32) -> Option<ValueType> {
+    let representation = ty.representation?;
+    let width = representation.bits(xlen);
+    (matches!(width, 8 | 16 | 32 | 64) && ty.size? == u64::from(width / 8))
+        .then_some(representation)
+}
 
 /// A read of an incoming integer ABI location. These observations can have gaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -37,6 +101,8 @@ impl fmt::Display for RiscVInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct RiscVResult {
     pub register: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub high_register: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constant: Option<u64>,
 }
@@ -213,9 +279,12 @@ impl Observations {
     pub fn call(&mut self, state: &AbiState, call: &RiscVCall, address: u64) {
         for argument in &call.arguments {
             self.register(state, argument.register, address);
+            if let Some(super::RiscVHighWord::Register { register }) = argument.high {
+                self.register(state, register, address);
+            }
         }
-        for argument in &call.stack_arguments {
-            if let Some(RiscVStackArgumentSource::Incoming { offset, width }) = argument.source {
+        for word in call.stack_words() {
+            if let Some(RiscVStackArgumentSource::Incoming { offset, width }) = word.source {
                 self.stack_read(offset, width, address);
             }
         }
