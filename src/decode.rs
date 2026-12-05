@@ -8,6 +8,7 @@ mod native;
 mod render;
 pub(crate) mod x86;
 pub(crate) use builtin::ebpf_lddw_hint;
+pub(crate) use native::arm64::{Arm64ImportTracker, elf_plt_slot as arm64_elf_plt_slot};
 pub(crate) use x86::x86_envelope_length;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

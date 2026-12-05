@@ -224,6 +224,9 @@ pub struct Analysis {
     pub import_slots: BTreeMap<u64, crate::image::Import>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub import_thunks: BTreeMap<u64, u64>,
+    /// Call or jump instruction address to the import pointer slot it uses.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub import_transfers: BTreeMap<u64, u64>,
     pub issues: BTreeMap<u64, DecodeIssue>,
     pub instruction_limit_reached: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -310,6 +313,11 @@ struct JumpTableScan {
 }
 
 impl Analysis {
+    pub fn import_at_transfer(&self, address: u64) -> Option<(u64, &crate::image::Import)> {
+        let &slot = self.import_transfers.get(&address)?;
+        Some((slot, self.import_slots.get(&slot)?))
+    }
+
     pub fn is_partial(&self) -> bool {
         self.paused || self.instruction_limit_reached
     }

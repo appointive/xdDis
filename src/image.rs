@@ -314,7 +314,9 @@ impl<'a> Image<'a> {
         let imports = match file {
             object::File::Pe32(file) => pe_imports::read(self, file),
             object::File::Pe64(file) => pe_imports::read(self, file),
-            object::File::Elf64(file) if self.mode == Mode::X64 => elf_imports::read(self, file),
+            object::File::Elf64(file) if matches!(self.mode, Mode::X64 | Mode::Arm64) => {
+                elf_imports::read(self, file)
+            }
             _ => file
                 .imports()
                 .map(|imports| {

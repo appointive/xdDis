@@ -1,6 +1,8 @@
 use super::{Analysis, Function, FunctionSource, Reference, ReferenceKind};
 use crate::{
-    decode::{Disassembler, Flow, Syntax, x86_import_operand},
+    decode::{
+        Arm64ImportTracker, Disassembler, Flow, Syntax, arm64_elf_plt_slot, x86_import_operand,
+    },
     image::{Format, Image, Mode},
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const ENDBR64: [u8; 4] = [0xf3, 0x0f, 0x1e, 0xfa];
 
 pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
-    if image.mode != Mode::X64 || report.import_slots.is_empty() {
+    if report.import_slots.is_empty() || !matches!(image.mode, Mode::X64 | Mode::Arm64) {
         return;
     }
     let plt: Vec<_> = image
@@ -36,9 +38,10 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
             } if report.functions.contains_key(&target)
                 || plt.iter().any(|region| region.contains(&target))
                 || (matches!(image.format, Format::Elf)
-                    && image
-                        .code_at(target)
-                        .is_some_and(|bytes| is_plt_entry(target, bytes))) =>
+                    && image.code_at(target).is_some_and(|bytes| match image.mode {
+                        Mode::Arm64 => arm64_elf_plt_slot(target, bytes).is_some(),
+                        _ => is_x64_plt_entry(target, bytes),
+                    })) =>
             {
                 candidates.insert(target);
             }
@@ -50,21 +53,21 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
         .into_iter()
         .filter_map(|entry| {
             let bytes = image.code_at(entry)?;
-            let jump = if bytes.starts_with(&ENDBR64) {
-                entry.checked_add(ENDBR64.len() as u64)?
+            let slot = if image.mode == Mode::Arm64 {
+                arm64_elf_plt_slot(entry, bytes)?
             } else {
-                entry
+                let jump = if bytes.starts_with(&ENDBR64) {
+                    entry.checked_add(ENDBR64.len() as u64)?
+                } else {
+                    entry
+                };
+                let instruction = image.decode_at(&mut decoder, jump).ok()?;
+                if instruction.flow != (Flow::Jump { target: None }) {
+                    return None;
+                }
+                x86_import_operand(&instruction, image.mode)?
             };
-            let instruction = image.decode_at(&mut decoder, jump).ok()?;
-            if instruction.flow != (Flow::Jump { target: None }) {
-                return None;
-            }
-            let slot = x86_import_operand(&instruction, image.mode)?;
-            report
-                .import_slots
-                .get(&slot)
-                .filter(|import| import.function != Some(false))
-                .map(|_| (entry, slot))
+            function_slot(report, slot).map(|slot| (entry, slot))
         })
         .collect();
 
@@ -86,31 +89,59 @@ pub(super) fn resolve_thunks(image: &Image<'_>, report: &mut Analysis) {
             function.name = format!("{}@{suffix}", import.name);
         }
     }
-    report
-        .references
-        .extend(report.instructions.values().filter_map(|instruction| {
-            let target = match instruction.flow {
+    let mut transfers: BTreeMap<_, _> = report
+        .instructions
+        .values()
+        .filter_map(|instruction| {
+            let slot = match instruction.flow {
                 Flow::Call {
                     target: Some(target),
                 }
                 | Flow::Jump {
                     target: Some(target),
-                } => target,
+                } => *thunks.get(&target)?,
+                Flow::Call { target: None } | Flow::Jump { target: None }
+                    if image.mode == Mode::X64 =>
+                {
+                    function_slot(report, x86_import_operand(instruction, image.mode)?)?
+                }
                 _ => return None,
             };
-            Some(Reference {
-                source: instruction.address,
-                target: *thunks.get(&target)?,
-                kind: ReferenceKind::Import,
-            })
+            Some((instruction.address, slot))
+        })
+        .collect();
+    if image.mode == Mode::Arm64 {
+        for block in report.blocks.values() {
+            let mut tracker = Arm64ImportTracker::default();
+            transfers.extend(report.block_instructions(block).filter_map(|instruction| {
+                let slot = function_slot(report, tracker.transfer_slot(instruction)?)?;
+                Some((instruction.address, slot))
+            }));
+        }
+    }
+    report
+        .references
+        .extend(transfers.iter().map(|(&source, &target)| Reference {
+            source,
+            target,
+            kind: ReferenceKind::Import,
         }));
     report.import_thunks = thunks;
+    report.import_transfers = transfers;
+}
+
+fn function_slot(report: &Analysis, slot: u64) -> Option<u64> {
+    report
+        .import_slots
+        .get(&slot)
+        .filter(|import| import.function != Some(false))
+        .map(|_| slot)
 }
 
 // A tail jump may be the only reference to a PLT entry. Without a section
 // name or a discovered function, require an x86-64 linker stub layout before
 // treating its target as a function rather than an internal block.
-fn is_plt_entry(address: u64, bytes: &[u8]) -> bool {
+fn is_x64_plt_entry(address: u64, bytes: &[u8]) -> bool {
     let classic = matches!(
         bytes.get(..16),
         Some([0xff, 0x25, _, _, _, _, 0x68, _, _, _, _, 0xe9, ..])

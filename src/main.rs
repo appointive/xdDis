@@ -89,7 +89,7 @@ enum Command {
         input: Input,
         #[command(flatten)]
         analysis: AnalysisArgs,
-        /// Target virtual address or exact symbol name.
+        /// Target virtual address, exact symbol name, or imported symbol with optional version.
         #[arg(long)]
         to: String,
     },
@@ -385,22 +385,41 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             }
         }
         Command::Xrefs { analysis, to, .. } => {
-            let target = image.resolve(&to)?;
+            let targets = match image.resolve(&to) {
+                Ok(target) => vec![target],
+                Err(error) => {
+                    if image.symbols().iter().any(|symbol| symbol.name == to) {
+                        return Err(error);
+                    }
+                    let slots: Vec<_> = image
+                        .import_slots
+                        .iter()
+                        .filter(|(_, import)| import.name == to || import.display_name() == to)
+                        .map(|(&address, _)| address)
+                        .collect();
+                    if slots.is_empty() {
+                        return Err(error);
+                    }
+                    slots
+                }
+            };
             let report = analysis.run(&image, None)?;
             warn_if_limited(&report);
-            let references = report.references_to(target);
-            if references.is_empty() {
-                writeln!(out, "No references found to {target:#x}.")?;
-            }
-            for reference in references {
-                writeln!(
-                    out,
-                    "{:#018x}  {:<6}  {:#018x}  {}",
-                    reference.source,
-                    reference.kind.label(),
-                    reference.target,
-                    report.instructions[&reference.source].text
-                )?;
+            for target in targets {
+                let references = report.references_to(target);
+                if references.is_empty() {
+                    writeln!(out, "No references found to {target:#x}.")?;
+                }
+                for reference in references {
+                    writeln!(
+                        out,
+                        "{:#018x}  {:<6}  {:#018x}  {}",
+                        reference.source,
+                        reference.kind.label(),
+                        reference.target,
+                        report.instructions[&reference.source].text
+                    )?;
+                }
             }
             Ok(())
         }

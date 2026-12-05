@@ -1,5 +1,7 @@
 use super::{bits, signed};
-use crate::decode::Flow;
+use crate::decode::{Flow, Instruction};
+
+const AUTIA1716: u32 = 0xd503_219f;
 
 pub(in crate::decode) fn flow(word: u32, address: u64, mnemonic: &str) -> Flow {
     let target =
@@ -73,4 +75,134 @@ pub(super) fn paired_memory_target(address: u64, adrp: u32, word: u32) -> Option
 
 pub(in crate::decode) fn adr_offset(word: u32) -> i64 {
     signed((bits(word, 5, 19) << 2) | bits(word, 29, 2), 21)
+}
+
+pub(crate) fn elf_plt_slot(entry: u64, bytes: &[u8]) -> Option<u64> {
+    let mut words = bytes
+        .chunks_exact(4)
+        .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
+    let mut address = entry;
+    let mut adrp = words.next()?;
+    if matches!(adrp, 0xd503_245f | 0xd503_24df) {
+        adrp = words.next()?;
+        address = address.checked_add(4)?;
+    }
+    let ldr = words.next()?;
+    let add = words.next()?;
+    if adrp & 0x9f00_001f != 0x9000_0010
+        || ldr & 0xffc0_03ff != 0xf940_0211
+        || add & 0xffc0_03ff != 0x9100_0210
+        || bits(ldr, 10, 12) * 8 != bits(add, 10, 12)
+    {
+        return None;
+    }
+    let mut branch = words.next()?;
+    if branch == AUTIA1716 {
+        branch = words.next()?;
+    }
+    (branch == 0xd61f_0220)
+        .then(|| (address & !0xfff).wrapping_add_signed(adr_offset(adrp) * 4096))
+        .map(|page| page.wrapping_add(u64::from(bits(add, 10, 12))))
+}
+
+#[derive(Clone, Copy)]
+enum Origin {
+    Address(u64),
+    Load(u64),
+}
+
+// Keep provenance inside a decoded block. Any instruction with unmodeled
+// effects ends the proof, and a call clears all registers before fallthrough.
+#[derive(Default)]
+pub(crate) struct Arm64ImportTracker {
+    registers: [Option<Origin>; 31],
+    next: Option<u64>,
+}
+
+impl Arm64ImportTracker {
+    pub(crate) fn transfer_slot(&mut self, instruction: &Instruction) -> Option<u64> {
+        if self.next != Some(instruction.address) {
+            self.registers.fill(None);
+        }
+        self.next = Some(instruction.end());
+        let word = u32::from_le_bytes(instruction.bytes.as_slice().try_into().ok()?);
+        let rd = bits(word, 0, 5) as usize;
+        let rn = bits(word, 5, 5) as usize;
+        let get = |register: usize| self.registers.get(register).copied().flatten();
+        let source = get(rn);
+        if instruction.flow != Flow::Next {
+            self.registers.fill(None);
+            return match (word & 0xffff_fc1f, source) {
+                (0xd61f_0000 | 0xd63f_0000, Some(Origin::Load(slot))) => Some(slot),
+                _ => None,
+            };
+        }
+        let pc_kind = word & 0x9f00_0000;
+        let origin = if matches!(pc_kind, 0x1000_0000 | 0x9000_0000) {
+            let offset = adr_offset(word);
+            Some(Origin::Address(if pc_kind == 0x9000_0000 {
+                (instruction.address & !0xfff).wrapping_add_signed(offset * 4096)
+            } else {
+                instruction.address.wrapping_add_signed(offset)
+            }))
+        } else if word & 0xbf80_0000 == 0x9100_0000 {
+            let offset = i64::from(bits(word, 10, 12) << (bits(word, 22, 1) * 12));
+            match source {
+                Some(Origin::Address(address)) => {
+                    let delta = if word & 0x4000_0000 == 0 {
+                        offset
+                    } else {
+                        -offset
+                    };
+                    Some(Origin::Address(address.wrapping_add_signed(delta)))
+                }
+                _ if offset == 0 => source,
+                _ => None,
+            }
+        } else if word & 0xffc0_0000 == 0xf940_0000 {
+            match source {
+                Some(Origin::Address(address)) => Some(Origin::Load(
+                    address.wrapping_add(u64::from(bits(word, 10, 12)) * 8),
+                )),
+                _ => None,
+            }
+        } else if word & 0xff00_0000 == 0x5800_0000 {
+            memory_target(word, instruction.address).map(Origin::Load)
+        } else if word & 0x7fe0_ffe0 == 0x2a00_03e0 {
+            if word >> 31 == 0 {
+                None
+            } else {
+                get(bits(word, 16, 5) as usize)
+            }
+        } else if word & 0x1f80_0000 == 0x1280_0000 {
+            None
+        } else {
+            match word {
+                0xd503_201f | 0xd503_245f | 0xd503_249f | 0xd503_24df => {}
+                AUTIA1716 => {
+                    if !matches!((get(16), get(17)), (Some(Origin::Address(a)), Some(Origin::Load(b))) if a == b)
+                    {
+                        self.registers[17] = None;
+                    }
+                }
+                _ if word & 0xfe00_03e0 == 0xa800_03e0 => {
+                    // A stack pair load writes its two destinations, not
+                    // the other registers holding a GOT address or pointer.
+                    if word & (1 << 22) != 0 {
+                        for register in [rd, bits(word, 10, 5) as usize] {
+                            if let Some(value) = self.registers.get_mut(register) {
+                                *value = None;
+                            }
+                        }
+                    }
+                }
+                _ => self.registers.fill(None),
+            }
+            return None;
+        };
+        if let Some(register) = self.registers.get_mut(rd) {
+            *register = origin;
+        }
+        None
+    }
 }

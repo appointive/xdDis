@@ -4,7 +4,8 @@ use object::{
 };
 use xddis::{
     analysis::{FunctionSource, Options, ReferenceKind, analyze, analyze_incremental},
-    decompile::{Abi, decompile_with_abi},
+    decode::Flow,
+    decompile::{Abi, IrExit, decompile_with_abi, lift_ir},
     image::{Image, Mode},
     search::{Kind, SearchIndex},
 };
@@ -16,6 +17,13 @@ const GOT: &[u8] = include_bytes!("fixtures/elf-imports/imports-got.so");
 // zig cc -target x86_64-linux-gnu -O2 -g0 -s -fPIE -pie -Wl,--hash-style=gnu
 // -Wl,--eh-frame-hdr program.c -lc -o program-pie.elf
 const PIE: &[u8] = include_bytes!("fixtures/elf-imports/program-pie.elf");
+// zig cc -target aarch64-linux-gnu -shared -fPIC -O2 -g0 -s -fno-builtin
+// imports.c imports-arm64.S -lc -o imports-arm64.so
+const ARM64: &[u8] = include_bytes!("fixtures/elf-imports/imports-arm64.so");
+// Compile imports.c with the same target, -c -fPIC -O2 -g0 -fno-builtin
+// -mbranch-protection=standard, then link it with the matching libc.so.6 using
+// zig ld.lld -shared -s --eh-frame-hdr -z force-bti -z pac-plt.
+const ARM64_PAC: &[u8] = include_bytes!("fixtures/elf-imports/imports-arm64-pac-bti.so");
 
 fn without_sections(bytes: &[u8]) -> Vec<u8> {
     let offset = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
@@ -344,4 +352,171 @@ fn broken_sectionless_elf_versions_do_not_hide_imports_or_exports() {
             .iter()
             .any(|warning| warning.contains("ELF dynamic symbol versions"))
     );
+}
+
+#[test]
+fn aarch64_resolves_versioned_plt_calls_and_tail_jumps() {
+    for bytes in [
+        ARM64,
+        ARM64_PAC,
+        &without_sections(ARM64),
+        &without_sections(ARM64_PAC),
+    ] {
+        let image = Image::parse(bytes).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        assert!(image.warnings.is_empty(), "{:?}", image.warnings);
+        assert_eq!(report.import_thunks.len(), 3);
+
+        let entry = image.resolve("compare_bytes").unwrap();
+        let ir = lift_ir(&report, Mode::Arm64, entry, Abi::SystemV64, None).unwrap();
+        let exit = &ir.blocks[0].terminator;
+        let IrExit::ImportJump {
+            name,
+            slot,
+            thunk: Some(thunk),
+        } = &exit.exit
+        else {
+            panic!("expected an imported tail jump, got {ir}");
+        };
+        assert_eq!(name, "memcmp@GLIBC_2.17");
+        assert_eq!(report.import_slots[slot].library, "libc.so.6");
+        assert_eq!(report.functions[thunk].name, "memcmp@plt");
+        assert!(
+            report.functions[thunk]
+                .sources
+                .contains(&FunctionSource::ImportThunk)
+        );
+        assert!(report.references_to(*slot).iter().any(|reference| {
+            reference.source == exit.address && reference.kind == ReferenceKind::Import
+        }));
+        assert!(report.references_to(*thunk).iter().any(|reference| {
+            reference.source == exit.address && reference.kind == ReferenceKind::Branch
+        }));
+
+        let entry = image.resolve("measure_plus").unwrap();
+        let ir = lift_ir(&report, Mode::Arm64, entry, Abi::SystemV64, None).unwrap();
+        assert!(ir.to_string().contains("call_import strlen@GLIBC_2.17"));
+        let search = SearchIndex::new(&image).find(&report, name, Some(Kind::Import), 8);
+        assert!(search.hits.iter().any(|hit| hit.address == Some(*slot)));
+    }
+}
+
+#[test]
+fn aarch64_links_block_local_got_transfers_and_rejects_stale_or_data_targets() {
+    let bytes = without_sections(ARM64);
+    let image = Image::parse(&bytes).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    for (name, symbol, kind) in [
+        ("got_tail", "strlen", Flow::Jump { target: None }),
+        ("got_call", "memcmp", Flow::Call { target: None }),
+    ] {
+        let entry = image.resolve(name).unwrap();
+        let branch = report
+            .block_instructions(&report.blocks[&entry])
+            .find(|instruction| instruction.flow == kind)
+            .unwrap();
+        let (slot, import) = report.import_at_transfer(branch.address).unwrap();
+        assert_eq!(import.name, symbol);
+        assert!(
+            report
+                .import_thunks
+                .values()
+                .all(|plt_slot| *plt_slot != slot)
+        );
+        assert!(report.references_to(slot).iter().any(|reference| {
+            reference.source == branch.address && reference.kind == ReferenceKind::Import
+        }));
+        let ir = lift_ir(&report, Mode::Arm64, entry, Abi::SystemV64, None)
+            .unwrap()
+            .to_string();
+        assert!(
+            ir.contains(&format!("_import {symbol}@GLIBC_2.17 via GOT[")),
+            "{ir}"
+        );
+        assert!(!ir.contains("(thunk "), "{ir}");
+    }
+
+    for name in [
+        "callback_from_data",
+        "clobbered_pointer",
+        "after_call",
+        "shared_tail",
+    ] {
+        let entry = image.resolve(name).unwrap();
+        let ir = lift_ir(&report, Mode::Arm64, entry, Abi::SystemV64, None)
+            .unwrap()
+            .to_string();
+        assert!(ir.contains("jump_indirect"), "{ir}");
+        assert!(!ir.contains("jump_import"), "{ir}");
+    }
+    let (&slot, data) = report
+        .import_slots
+        .iter()
+        .find(|(_, import)| import.name == "environ")
+        .unwrap();
+    assert_eq!(data.function, Some(false));
+    assert!(
+        report
+            .references_to(slot)
+            .iter()
+            .any(|reference| reference.kind == ReferenceKind::Memory)
+    );
+    assert!(
+        report
+            .references_to(slot)
+            .iter()
+            .all(|reference| reference.kind != ReferenceKind::Import)
+    );
+
+    let limited = Options {
+        max_instructions: 15,
+        ..Options::default()
+    };
+    let (_, checkpoint) = analyze_incremental(&image, &[], limited, None, |_| Ok(())).unwrap();
+    let (resumed, next) =
+        analyze_incremental(&image, &[], Options::default(), checkpoint.as_ref(), |_| {
+            Ok(())
+        })
+        .unwrap();
+    assert!(checkpoint.is_some() && next.is_none());
+    assert_eq!(resumed.import_transfers, report.import_transfers);
+    assert_eq!(resumed.references, report.references);
+}
+
+#[test]
+fn aarch64_plt_validates_bti_pac_and_the_shared_slot_offset() {
+    let image = Image::parse(ARM64_PAC).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    let (&thunk, &slot) = report
+        .import_thunks
+        .iter()
+        .find(|(_, slot)| report.import_slots[slot].name == "memcmp")
+        .unwrap();
+    let mut bytes = without_sections(ARM64_PAC);
+    let offset = window_at(&bytes, thunk);
+    assert_eq!(thunk >> 12, (thunk + 4) >> 12);
+    assert_eq!(
+        &bytes[offset + 12..offset + 16],
+        &0xd503_219fu32.to_le_bytes()
+    ); // autia1716
+    assert_eq!(
+        &bytes[offset + 20..offset + 24],
+        &0xd503_201fu32.to_le_bytes()
+    ); // nop
+    // Install the optional landing pad in place of linker padding.
+    bytes.copy_within(offset..offset + 20, offset + 4);
+    bytes[offset..offset + 4].copy_from_slice(&0xd503_245fu32.to_le_bytes()); // bti c
+    let image = Image::parse(&bytes).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    assert_eq!(report.import_thunks[&thunk], slot);
+    assert_eq!(report.instructions[&thunk].text, "bti c");
+    assert_eq!(report.instructions[&(thunk + 16)].text, "autia1716");
+    assert_eq!(report.import_transfers[&(thunk + 20)], slot);
+
+    // The modifier in x16 must refer to the same slot as the pointer in x17.
+    bytes[offset + 12..offset + 16].copy_from_slice(&0x9100_0210u32.to_le_bytes());
+    let image = Image::parse(&bytes).unwrap();
+    let report = analyze(&image, &[], Options::default()).unwrap();
+    assert!(!report.import_thunks.contains_key(&thunk));
+    assert!(!report.import_transfers.contains_key(&(thunk + 20)));
 }

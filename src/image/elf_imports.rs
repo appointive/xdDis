@@ -1,4 +1,4 @@
-use super::{Image, Import, lossy_name};
+use super::{Image, Import, Mode, lossy_name};
 use anyhow::Result;
 use object::{
     Object, RelocationFlags, RelocationTarget, SymbolIndex, elf,
@@ -93,7 +93,12 @@ impl Slots {
         symbol_type: u8,
         import: &Import,
     ) {
-        if !matches!(kind, elf::R_X86_64_JUMP_SLOT | elf::R_X86_64_GLOB_DAT)
+        let (jump_slot, glob_dat) = match image.mode {
+            Mode::X64 => (elf::R_X86_64_JUMP_SLOT, elf::R_X86_64_GLOB_DAT),
+            Mode::Arm64 => (elf::R_AARCH64_JUMP_SLOT, elf::R_AARCH64_GLOB_DAT),
+            _ => return,
+        };
+        if (kind != jump_slot && kind != glob_dat)
             || !matches!(
                 symbol_type,
                 elf::STT_NOTYPE | elf::STT_OBJECT | elf::STT_FUNC | elf::STT_GNU_IFUNC
@@ -105,7 +110,7 @@ impl Slots {
         }
         let mut import = import.clone();
         // JUMP_SLOT identifies a function even if the assembler omitted STT_FUNC.
-        if kind == elf::R_X86_64_JUMP_SLOT {
+        if kind == jump_slot {
             if import.function == Some(false) {
                 return;
             }

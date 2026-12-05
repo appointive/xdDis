@@ -114,14 +114,14 @@ pub(super) fn read<'a, Elf: FileHeader<Endian = Endianness>>(
         }
     }
 
-    if image.mode == Mode::X64 && Elf::is_type_64_sized() {
+    if matches!(image.mode, Mode::X64 | Mode::Arm64) && Elf::is_type_64_sized() {
         let mut slots = elf_imports::Slots::default();
         for (address, size) in RELOCATIONS
             .into_iter()
             .filter(|&(address, size)| address != elf::DT_REL && tables.get(size).unwrap_or(0) != 0)
         {
             match tables.relocation_type(address).and_then(|kind| {
-                ensure!(kind == elf::DT_RELA, "invalid x86-64 DT_PLTREL");
+                ensure!(kind == elf::DT_RELA, "invalid ELF64 DT_PLTREL");
                 tables.relocations::<elf::Rela64<_>>(image, address, size, elf::DT_RELAENT)
             }) {
                 Ok(relocations) => {

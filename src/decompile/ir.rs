@@ -62,6 +62,12 @@ pub enum IrExit {
     IndirectJump {
         operand: String,
     },
+    ImportJump {
+        name: String,
+        slot: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thunk: Option<u64>,
+    },
     Branch {
         condition: String,
         taken: u64,
@@ -237,19 +243,40 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
         );
     for instruction in report.block_instructions(block) {
         last = instruction.address;
-        let text = match instruction.flow {
-            Flow::Next => format!("asm {:?}", instruction.text),
-            Flow::Call {
-                target: Some(target),
-            } => {
+        let text = match (instruction.flow, report.import_at_transfer(last)) {
+            (Flow::Next, _) => format!("asm {:?}", instruction.text),
+            (Flow::Call { target }, Some((slot, import))) => {
+                let mut text = format!("call_import {} via GOT[{slot:#x}]", import.display_name());
+                if let Some(thunk) = target {
+                    use std::fmt::Write as _;
+                    let _ = write!(text, " (thunk {thunk:#x})");
+                }
+                text
+            }
+            (
+                Flow::Call {
+                    target: Some(target),
+                },
+                None,
+            ) => {
                 let name = report
                     .functions
                     .get(&target)
                     .map_or_else(|| format!("{target:#x}"), |function| function.name.clone());
                 format!("call {name}")
             }
-            Flow::Call { target: None } => format!("call_indirect machine({:?})", instruction.text),
-            flow => {
+            (Flow::Call { target: None }, None) => {
+                format!("call_indirect machine({:?})", instruction.text)
+            }
+            (Flow::Jump { target }, Some((slot, import))) => {
+                exit = IrExit::ImportJump {
+                    name: import.display_name(),
+                    slot,
+                    thunk: target,
+                };
+                break;
+            }
+            (flow, _) => {
                 exit = match flow {
                     Flow::Return => IrExit::Return { value: None },
                     Flow::Jump {
@@ -328,6 +355,13 @@ impl fmt::Display for IrExit {
             Self::Return { value: None } => f.write_str("ret"),
             Self::Jump { target } => write!(f, "jump bb_{target:x}"),
             Self::IndirectJump { operand } => write!(f, "jump_indirect {operand}"),
+            Self::ImportJump { name, slot, thunk } => {
+                write!(f, "jump_import {name} via GOT[{slot:#x}]")?;
+                if let Some(thunk) = thunk {
+                    write!(f, " (thunk {thunk:#x})")?;
+                }
+                Ok(())
+            }
             Self::Branch {
                 condition,
                 taken,

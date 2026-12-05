@@ -293,7 +293,7 @@ fn assembly_table(
                     };
                     views::cell(ui, rect, 160.0, asm_x - 170.0, display, DIM, true);
                 }
-                let destination = target_address(insn);
+                let destination = target_address(workspace, insn);
                 let target =
                     destination.and_then(|address| workspace.location(address, Some(view)));
                 let symbol = destination.and_then(|address| workspace.target_name(address));
@@ -337,6 +337,12 @@ fn assembly_table(
                     if ui.button("Show References").clicked() {
                         action = Some(AssemblyAction::References(address));
                         ui.close_menu();
+                    }
+                    if let Some((slot, _)) = workspace.report.import_at_transfer(address) {
+                        if ui.button("Show Import References").clicked() {
+                            action = Some(AssemblyAction::References(slot));
+                            ui.close_menu();
+                        }
                     }
                     if let Some(target) = target {
                         if ui.button("Follow Target").clicked() {
@@ -424,7 +430,7 @@ fn inspector(
         ui.label(mono(insn.text.clone(), TEXT))
             .on_hover_text(&insn.text);
         ui.label(mono(bytes(insn), DIM).size(12.0));
-        if let Some(address) = target_address(insn) {
+        if let Some(address) = target_address(workspace, insn) {
             ui.add_space(4.0);
             ui.label(muted("Target").size(12.0));
             let label = workspace
@@ -437,6 +443,14 @@ fn inspector(
                     .clicked()
                 {
                     action = Some(AssemblyAction::Follow(location));
+                }
+            } else if workspace.report.import_slots.contains_key(&address) {
+                if ui
+                    .link(label)
+                    .on_hover_text("Show import references")
+                    .clicked()
+                {
+                    action = Some(AssemblyAction::References(address));
                 }
             } else {
                 ui.label(mono(label, TEXT));
@@ -1096,8 +1110,17 @@ fn bytes(instruction: &Instruction) -> String {
     bytes
 }
 
-fn target_address(instruction: &Instruction) -> Option<u64> {
-    instruction.flow.target().or(instruction.memory_target)
+fn target_address(workspace: &Workspace, instruction: &Instruction) -> Option<u64> {
+    instruction
+        .flow
+        .target()
+        .or_else(|| {
+            workspace
+                .report
+                .import_at_transfer(instruction.address)
+                .map(|(slot, _)| slot)
+        })
+        .or(instruction.memory_target)
 }
 
 fn flow_label(flow: Flow) -> &'static str {
