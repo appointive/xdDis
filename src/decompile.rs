@@ -1,3 +1,4 @@
+mod arm64_ir;
 mod calls;
 mod ir;
 mod lift;
@@ -19,6 +20,10 @@ use crate::{
     analysis::{Analysis, RecoveryMethod},
     debug::{DebugFormat, DebugSymbols},
     image::{Format, Mode},
+};
+pub use arm64_ir::{
+    Arm64Address, Arm64Effect, Arm64Extension, Arm64Operand, Arm64Predicate, Arm64Register,
+    Arm64Shift,
 };
 pub use ir::{IrBlock, IrExit, IrFunction, IrOperation, IrTerminator, lift_ir};
 pub use recover::{Pointee, ValueType, Variable};

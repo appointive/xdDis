@@ -7,6 +7,9 @@ use crate::decode::{Flow, Instruction};
 pub(crate) const CALL_CLOBBERS: u32 = ((1 << 19) - 1) | (1 << 30);
 pub(crate) const FLAGS: u32 = 1 << 31;
 pub(crate) const SP: u8 = 32;
+pub(crate) const CONDITIONS: [&str; 16] = [
+    "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv",
+];
 
 #[derive(Clone, Copy)]
 pub(crate) enum Offset {
@@ -72,6 +75,74 @@ pub(crate) fn logical_register(word: u32) -> Option<(u8, ShiftedLogic)> {
             invert: bits(word, 21, 1) != 0,
         },
     ))
+}
+
+pub(crate) fn shifted_add_sub(word: u32) -> Option<ShiftedLogic> {
+    let amount = bits(word, 10, 6);
+    let shift = Shift::decode(bits(word, 22, 2));
+    if word & 0x1f20_0000 != 0x0b00_0000 || (word >> 31 == 0 && amount >= 32) || shift == Shift::Ror
+    {
+        return None;
+    }
+    Some(ShiftedLogic {
+        register: bits(word, 16, 5) as u8,
+        shift,
+        amount,
+        invert: false,
+    })
+}
+
+pub(crate) fn register_binary(word: u32) -> Option<&'static str> {
+    Some(match word & 0x7fe0_fc00 {
+        0x1ac0_0800 => "udiv",
+        0x1ac0_0c00 => "sdiv",
+        0x1ac0_2000 => "lsl",
+        0x1ac0_2400 => "lsr",
+        0x1ac0_2800 => "asr",
+        0x1ac0_2c00 => "ror",
+        _ => return None,
+    })
+}
+
+pub(crate) enum Bitfield {
+    Extract {
+        right: u8,
+        shift: u32,
+    },
+    Move {
+        operation: u32,
+        rotate: u32,
+        end: u32,
+    },
+}
+
+pub(crate) fn bitfield(word: u32) -> Option<Bitfield> {
+    let extract = word & 0x7fa0_0000 == 0x1380_0000;
+    if !extract && word & 0x1f80_0000 != 0x1300_0000 {
+        return None;
+    }
+    let wide = word >> 31;
+    if bits(word, 22, 1) != wide {
+        return None;
+    }
+    let width = 32 << wide;
+    let end = bits(word, 10, 6);
+    if end >= width {
+        return None;
+    }
+    if extract {
+        return Some(Bitfield::Extract {
+            right: bits(word, 16, 5) as u8,
+            shift: end,
+        });
+    }
+    let rotate = bits(word, 16, 6);
+    let operation = bits(word, 29, 2);
+    (rotate < width && operation < 3).then_some(Bitfield::Move {
+        operation,
+        rotate,
+        end,
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -552,7 +623,7 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
     }
 }
 
-fn memory_operand(word: u32, bytes: u8) -> Option<(Offset, Option<i64>)> {
+pub(crate) fn memory_operand(word: u32, bytes: u8) -> Option<(Offset, Option<i64>)> {
     match word & 0x3f20_0c00 {
         0x3820_0800 => {
             let option = bits(word, 13, 3) as u8;

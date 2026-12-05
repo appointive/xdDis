@@ -131,7 +131,7 @@ Run `xddis <command> --help` for the options available to each command. Use `--e
 | Architecture | Binary formats | IR | C pseudocode |
 | --- | --- | --- | --- |
 | x86 and x86-64 | PE, ELF, Mach-O, raw | Lifted operations and control flow | Yes |
-| AArch64 | PE, ELF, Mach-O, raw | Control flow with assembly | — |
+| AArch64 | PE, ELF, Mach-O, raw | Typed scalar integer operations, memory access, and control flow | — |
 | RISC-V 32 and 64 | ELF, raw | Typed integer operations and control flow | Integer operations and structured control flow |
 | LoongArch64 | ELF, raw | Control flow with assembly | — |
 | eBPF (little-endian) | Raw, linked and relocatable ELF | Control flow with assembly | — |
@@ -166,6 +166,8 @@ On AArch64, x86-64, RV32, and RV64 ELF executables, xdDis can discover `main` by
 AArch64 ELF analysis can also follow indirect calls through relocated code pointers in read-only or GNU RELRO data. It preserves the order of indexed slots and distinguishes a proven local index bound from candidates obtained by scanning consecutive relocations. The graph and IR summarize the dispatch, the IR JSON includes each slot, and cross-references link to discovered functions.
 
 AArch64 switch recovery recognizes guarded relative tables with 8-, 16-, and 32-bit entries in ELF and raw images. The IR retains case numbers from selector adjustments, repeated destinations, and the default branch. The graph and cross-references follow the decoded case destinations.
+
+AArch64 IR describes scalar arithmetic, logical operations, bitfields, register selects, and ordinary integer loads and stores. It distinguishes `sp` from the zero register, shows sign and zero extension, and records the order of paired transfers and base writeback. Conditional branches show the register test or NZCV condition. Text and JSON retain instruction addresses, and operations outside this coverage keep their assembly text.
 
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.
 

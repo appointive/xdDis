@@ -1,6 +1,7 @@
 use super::{
-    Abi, Exit, RiscVCall, RiscVInput, RiscVIntegerEffect, RiscVResult, RiscVStackAccess, lift,
-    lift_x86, recovered_addresses, riscv_calls, riscv_ir, riscv_stack,
+    Abi, Arm64Effect, Arm64Predicate, Exit, RiscVCall, RiscVInput, RiscVIntegerEffect, RiscVResult,
+    RiscVStackAccess, arm64_ir, lift, lift_x86, recovered_addresses, riscv_calls, riscv_ir,
+    riscv_stack,
 };
 use crate::{
     analysis::{Analysis, DecodeIssue, EdgeKind, IndirectCall, JumpTableSelector, RecoveryMethod},
@@ -66,6 +67,8 @@ pub struct IrOperation {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indirect_call: Option<IndirectCall>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_effect: Option<Arm64Effect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_effect: Option<RiscVIntegerEffect>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_call: Option<RiscVCall>,
@@ -90,6 +93,8 @@ pub struct IrTerminator {
     pub address: u64,
     #[serde(flatten)]
     pub exit: IrExit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm64_condition: Option<Arm64Predicate>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub riscv_result: Option<RiscVResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -201,6 +206,7 @@ pub fn lift_ir(
                             address,
                             text: format_operation(&line.text, flow),
                             indirect_call: None,
+                            arm64_effect: None,
                             riscv_effect: None,
                             riscv_call: None,
                             stack_access: None,
@@ -256,6 +262,7 @@ pub fn lift_ir(
                         address: block.exit_address,
                         exit,
                         riscv_result: None,
+                        arm64_condition: None,
                         riscv_call: None,
                     },
                 }
@@ -310,6 +317,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             terminator: IrTerminator {
                 address,
                 riscv_result: None,
+                arm64_condition: None,
                 riscv_call: None,
                 exit: IrExit::DecodeGap {
                     resume_at: *resume_at,
@@ -320,6 +328,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
     }
     let block = &report.blocks[&address];
     let mut operations = Vec::new();
+    let mut arm64_condition = None;
     let mut last = address;
     let mut exit = block
         .successors
@@ -344,11 +353,19 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             .is_riscv()
             .then(|| riscv::integer_effect(instruction, mode))
             .flatten();
+        let arm64_effect = (mode == Mode::Arm64)
+            .then(|| arm64_ir::lift(instruction))
+            .flatten();
         let text = match (instruction.flow, report.import_at_transfer(last)) {
-            (Flow::Next, _) => riscv_effect.as_ref().map_or_else(
-                || format!("asm {:?}", instruction.text),
-                |effect| riscv_ir::render(effect, mode.bitness()),
-            ),
+            (Flow::Next, _) => {
+                if let Some(effect) = &arm64_effect {
+                    effect.to_string()
+                } else if let Some(effect) = &riscv_effect {
+                    riscv_ir::render(effect, mode.bitness())
+                } else {
+                    format!("asm {:?}", instruction.text)
+                }
+            }
             (Flow::Call { target }, Some((slot, import))) => {
                 let mut text = format!("call_import {} via GOT[{slot:#x}]", import.display_name());
                 if let Some(thunk) = target {
@@ -402,11 +419,19 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
                             operand: format!("machine({:?})", instruction.text),
                         },
                     },
-                    Flow::Conditional { target } => IrExit::Branch {
-                        condition: branch_condition(mode, instruction),
-                        taken: target,
-                        other: instruction.fallthrough(mode),
-                    },
+                    Flow::Conditional { target } => {
+                        if mode == Mode::Arm64 {
+                            arm64_condition = arm64_ir::predicate(instruction);
+                        }
+                        IrExit::Branch {
+                            condition: arm64_condition.as_ref().map_or_else(
+                                || branch_condition(mode, instruction),
+                                ToString::to_string,
+                            ),
+                            taken: target,
+                            other: instruction.fallthrough(mode),
+                        }
+                    }
                     Flow::Stop => IrExit::Stop {
                         effect: format!("asm {:?}", instruction.text),
                     },
@@ -419,6 +444,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             address: last,
             text,
             indirect_call: indirect_call.cloned(),
+            arm64_effect,
             riscv_effect,
             riscv_call: None,
             stack_access: None,
@@ -436,6 +462,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
         terminator: IrTerminator {
             address: last,
             exit,
+            arm64_condition,
             riscv_result: None,
             riscv_call: None,
         },

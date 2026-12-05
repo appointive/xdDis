@@ -1,17 +1,16 @@
 use super::{Decoded, bits, immediate, signed, signed_immediate};
 use crate::decode::{
     Flow,
-    arm64_values::{Multiply, Product, Shift, Unary, logical_register, multiply},
+    arm64_values::{
+        CONDITIONS, Multiply, Product, Shift, Unary, logical_register, multiply, register_binary,
+        shifted_add_sub,
+    },
     native::arm64 as semantics,
     render::arm64::system,
 };
 
 mod bitfield;
 mod scalable;
-
-const CONDITIONS: [&str; 16] = [
-    "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv",
-];
 
 pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     let word = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
@@ -33,16 +32,7 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
             reg(rn, wide, false)
         )));
     }
-    let binary = match word & 0x7fe0_fc00 {
-        0x1ac0_0800 => Some("udiv"),
-        0x1ac0_0c00 => Some("sdiv"),
-        0x1ac0_2000 => Some("lsl"),
-        0x1ac0_2400 => Some("lsr"),
-        0x1ac0_2800 => Some("asr"),
-        0x1ac0_2c00 => Some("ror"),
-        _ => None,
-    };
-    if let Some(name) = binary {
+    if let Some(name) = register_binary(word) {
         let rm = bits(word, 16, 5);
         return Some(next(format!(
             "{name} {}, {}, {}",
@@ -436,13 +426,14 @@ fn shifted_register(word: u32, rd: u32, rn: u32, wide: bool) -> Option<String> {
             u32::from(operand.register),
         )
     } else {
-        let shift = Shift::decode(bits(word, 22, 2));
-        let count = bits(word, 10, 6);
-        if word & 0x1f20_0000 != 0x0b00_0000 || (!wide && count >= 32) || shift == Shift::Ror {
-            return None;
-        }
+        let operand = shifted_add_sub(word)?;
         let name = ["add", "adds", "sub", "subs"][bits(word, 29, 2) as usize];
-        (name, shift, count, bits(word, 16, 5))
+        (
+            name,
+            operand.shift,
+            operand.amount,
+            u32::from(operand.register),
+        )
     };
     let dest = reg(rd, wide, false);
     let left = reg(rn, wide, false);

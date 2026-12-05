@@ -1,37 +1,30 @@
 use super::{bits, reg};
+use crate::decode::arm64_values::{Bitfield, bitfield};
 
 pub(super) fn render(word: u32) -> Option<String> {
-    let extract = word & 0x7fa0_0000 == 0x1380_0000;
-    if !extract && word & 0x1f80_0000 != 0x1300_0000 {
-        return None;
-    }
     let wide = word >> 31 != 0;
     let width = if wide { 64 } else { 32 };
-    if bits(word, 22, 1) != u32::from(wide) {
-        return None;
-    }
     let rd = bits(word, 0, 5);
     let rn = bits(word, 5, 5);
     let dest = reg(rd, wide, false);
     let source = reg(rn, wide, false);
-    if extract {
-        let shift = bits(word, 10, 6);
-        if shift >= width {
-            return None;
+    let (op, rotate, end) = match bitfield(word)? {
+        Bitfield::Extract { right, shift } => {
+            return Some(if rn == u32::from(right) {
+                format!("ror {dest}, {source}, #{shift}")
+            } else {
+                format!(
+                    "extr {dest}, {source}, {}, #{shift}",
+                    reg(u32::from(right), wide, false)
+                )
+            });
         }
-        let rm = bits(word, 16, 5);
-        return Some(if rn == rm {
-            format!("ror {dest}, {source}, #{shift}")
-        } else {
-            format!("extr {dest}, {source}, {}, #{shift}", reg(rm, wide, false))
-        });
-    }
-    let rotate = bits(word, 16, 6);
-    let end = bits(word, 10, 6);
-    if rotate >= width || end >= width {
-        return None;
-    }
-    let op = bits(word, 29, 2);
+        Bitfield::Move {
+            operation,
+            rotate,
+            end,
+        } => (operation, rotate, end),
+    };
     let extension = match (op, rotate, end, wide) {
         (0, 0, 7, _) => Some("sxtb"),
         (0, 0, 15, _) => Some("sxth"),

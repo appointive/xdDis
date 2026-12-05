@@ -47,7 +47,7 @@ pub(in crate::decode) fn flow(word: u32, address: u64, mnemonic: &str) -> Flow {
     }
 }
 
-pub(in crate::decode) fn memory_target(word: u32, address: u64) -> Option<u64> {
+pub(crate) fn memory_target(word: u32, address: u64) -> Option<u64> {
     if word & 0x9f00_0000 == 0x1000_0000 {
         return Some(address.wrapping_add_signed(adr_offset(word)));
     }

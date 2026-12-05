@@ -9,7 +9,8 @@ mod render;
 pub(crate) mod x86;
 pub(crate) use builtin::ebpf_lddw_hint;
 pub(crate) use native::arm64::{
-    Arm64AddressTracker, elf_plt_slot as arm64_elf_plt_slot, unsigned_guard as arm64_unsigned_guard,
+    Arm64AddressTracker, elf_plt_slot as arm64_elf_plt_slot, memory_target as arm64_memory_target,
+    unsigned_guard as arm64_unsigned_guard,
 };
 pub(crate) use native::arm64_values;
 pub(crate) use native::riscv;
