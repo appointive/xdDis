@@ -1,6 +1,7 @@
 use super::{
-    IrBlock, IrExit, IrOperation, RiscVInput, RiscVIntegerEffect as Effect,
+    IrBlock, IrExit, IrOperation, RiscVCall, RiscVInput, RiscVIntegerEffect as Effect,
     RiscVIntegerOperand as Operand, RiscVIntegerOperator as Operator, RiscVResult,
+    RiscVStackArgumentSource,
     riscv_abi::{A0, AbiState, Observations, preserves_destination},
 };
 use crate::{
@@ -15,7 +16,7 @@ use std::{
 };
 
 const SP: usize = 2;
-// Bound propagated word values per block. Address annotations do not use this limit.
+// Bound propagated stack values per block. Address annotations do not use this limit.
 const MAX_SPILLS: usize = 64;
 
 /// A memory access whose address is known relative to the function's entry SP.
@@ -99,6 +100,9 @@ pub(super) fn annotate(
         let Some(mut state) = input else { continue };
         for operation in &mut block.operations {
             let instruction = &report.instructions[&operation.address];
+            if let Some(call) = &mut operation.riscv_call {
+                state.arguments(mode, call);
+            }
             observed.operation(&state.abi, operation, instruction, mode.bitness());
             operation.stack_access = state.apply(mode, operation, instruction);
             observed.stack_load(&state.abi, operation);
@@ -106,7 +110,8 @@ pub(super) fn annotate(
         let terminal = &mut block.terminator;
         if let Some(instruction) = report.instructions.get(&terminal.address) {
             observed.transfer(&state.abi, instruction);
-            if let Some(call) = &terminal.riscv_call {
+            if let Some(call) = &mut terminal.riscv_call {
+                state.arguments(mode, call);
                 observed.call(&state.abi, call, terminal.address);
             }
             if !void
@@ -134,12 +139,47 @@ enum Value {
     Stack(i64),
     Constant(u64),
     Entry(u32),
+    IncomingStack { offset: i64, width: u32 },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Spill {
+    width: u32,
+    value: Value,
+}
+
+impl Spill {
+    fn read(self, mode: Mode, width: u32, signed: bool) -> Value {
+        if self.width < width {
+            return Value::Unknown;
+        }
+        match self.value {
+            Value::Constant(value) => {
+                let shift = 64 - width;
+                let value = if signed {
+                    (((value << shift) as i64) >> shift) as u64
+                } else {
+                    (value << shift) >> shift
+                };
+                Value::Constant(mode.wrap_address(value))
+            }
+            Value::IncomingStack {
+                offset,
+                width: source_width,
+            } => Value::IncomingStack {
+                offset,
+                width: source_width.min(width),
+            },
+            value if width == mode.bitness() => value,
+            _ => Value::Unknown,
+        }
+    }
 }
 
 #[derive(Clone)]
 struct State {
     registers: [Value; 32],
-    spills: BTreeMap<i64, Value>,
+    spills: BTreeMap<i64, Spill>,
     abi: AbiState,
 }
 
@@ -186,7 +226,6 @@ impl State {
         instruction: &Instruction,
     ) -> Option<RiscVStackAccess> {
         let xlen = mode.bitness();
-        let word_bytes = i64::from(xlen / 8);
         match operation.riscv_effect {
             Some(Effect::Address { destination, .. }) => self.define(destination, Value::Unknown),
             Some(Effect::Constant { destination, value }) => {
@@ -216,13 +255,12 @@ impl State {
                 base,
                 offset,
                 width,
-                ..
+                signed,
             }) => {
                 let offset = self.stack_offset(mode, base, offset, width);
-                let value = offset
-                    .filter(|_| width == xlen)
-                    .and_then(|offset| self.spills.get(&offset).copied())
-                    .unwrap_or(Value::Unknown);
+                let value = offset.map_or(Value::Unknown, |offset| {
+                    self.load_stack(mode, offset, width, signed)
+                });
                 self.define(destination, value);
                 return offset.map(|offset| stack_access(offset, width, value));
             }
@@ -240,17 +278,15 @@ impl State {
                 let bytes = i64::from(width / 8);
                 let end = offset + bytes;
                 self.abi.stack_write(offset, end);
-                self.spills
-                    .retain(|&start, _| start >= end || start + word_bytes <= offset);
-                let value = if width == xlen {
-                    self.get(source)
-                } else {
-                    Value::Unknown
-                };
+                self.spills.retain(|&start, spill| {
+                    start >= end || start + i64::from(spill.width / 8) <= offset
+                });
+                let value = self.get(source);
                 if value != Value::Unknown && self.spills.len() < MAX_SPILLS {
-                    self.spills.insert(offset, value);
+                    self.spills.insert(offset, Spill { width, value });
                 }
-                return Some(stack_access(offset, width, value));
+                let entry = if width == xlen { value } else { Value::Unknown };
+                return Some(stack_access(offset, width, entry));
             }
             None if matches!(instruction.flow, Flow::Call { .. }) => {
                 // RISC-V psABI preserves SP and s0-s11. A callee can access a
@@ -273,6 +309,33 @@ impl State {
             None => self.apply_opaque(instruction),
         }
         None
+    }
+
+    fn load_stack(&self, mode: Mode, offset: i64, width: u32, signed: bool) -> Value {
+        if let Some(spill) = self.spills.get(&offset) {
+            spill.read(mode, width, signed)
+        } else if self.abi.reads_entry_stack(offset, width) {
+            Value::IncomingStack { offset, width }
+        } else {
+            Value::Unknown
+        }
+    }
+
+    fn arguments(&self, mode: Mode, call: &mut RiscVCall) {
+        for argument in &mut call.stack_arguments {
+            let Some(offset) = self.stack_offset(mode, SP as u32, argument.offset, argument.width)
+            else {
+                continue;
+            };
+            argument.entry_offset = Some(offset);
+            argument.source = match self.load_stack(mode, offset, argument.width, false) {
+                Value::Constant(value) => Some(RiscVStackArgumentSource::Constant { value }),
+                Value::IncomingStack { offset, width } if width == argument.width => {
+                    Some(RiscVStackArgumentSource::Incoming { offset, width })
+                }
+                _ => None,
+            };
+        }
     }
 
     fn apply_opaque(&mut self, instruction: &Instruction) {
@@ -310,6 +373,19 @@ impl State {
 
     fn define(&mut self, register: u32, value: Value) {
         if register != 0 {
+            if register as usize == SP {
+                match (self.get(register), value) {
+                    // A new allocation cannot reuse facts about a released slot.
+                    // Keep the old contents available to explicit epilogue loads.
+                    (Value::Stack(previous), Value::Stack(next)) if next < previous => {
+                        self.spills.retain(|&start, spill| {
+                            start >= previous || start + i64::from(spill.width / 8) <= next
+                        });
+                    }
+                    (_, Value::Stack(_)) => {}
+                    _ => self.spills.clear(),
+                }
+            }
             self.registers[register as usize] = value;
             let entry = value == Value::Entry(register);
             self.abi.write_register(register, entry, !entry);

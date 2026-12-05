@@ -23,3 +23,10 @@ __attribute__((visibility("hidden"))) int sum_variadic(int count, ...) {
 __attribute__((visibility("hidden"))) double blend(double left, double right) {
     return left + right;
 }
+
+__attribute__((visibility("hidden"))) unsigned consume_stack(
+    unsigned a, unsigned b, unsigned c, unsigned d, unsigned e, unsigned f,
+    unsigned g, unsigned h, unsigned extra, const unsigned *payload,
+    unsigned short narrow) {
+    return (a + b + c + d + e + f + g + h) ^ extra ^ *payload ^ narrow;
+}

@@ -1,4 +1,7 @@
-use super::{IrBlock, IrExit, ValueType, calls, identifier, riscv_abi::A0};
+use super::{
+    IrBlock, IrExit, ValueType, calls, identifier,
+    riscv_abi::{A0, ARG_REGISTERS},
+};
 use crate::{
     analysis::Analysis,
     debug::{DebugSymbols, DebugType},
@@ -8,11 +11,13 @@ use crate::{
 use serde::Serialize;
 use std::{collections::BTreeSet, fmt};
 
-/// A call with a verified register-only RISC-V integer ABI signature.
+/// A call with a verified scalar RISC-V integer ABI signature.
 #[derive(Debug, Serialize)]
 pub struct RiscVCall {
     pub name: String,
     pub arguments: Vec<RiscVCallValue>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub stack_arguments: Vec<RiscVStackArgument>,
     pub result: Option<RiscVCallValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setup_address: Option<u64>,
@@ -26,6 +31,28 @@ pub struct RiscVCallValue {
     pub(super) ty: ValueType,
 }
 
+#[derive(Debug, Serialize)]
+pub struct RiscVStackArgument {
+    /// Byte offset from SP at the call instruction.
+    pub offset: i64,
+    /// Width of the value. The ABI slot itself is one machine word.
+    pub width: u32,
+    pub c_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_offset: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<RiscVStackArgumentSource>,
+    #[serde(skip)]
+    pub(super) ty: ValueType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RiscVStackArgumentSource {
+    Constant { value: u64 },
+    Incoming { offset: i64, width: u32 },
+}
+
 impl fmt::Display for RiscVCall {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str("ABI (")?;
@@ -34,6 +61,16 @@ impl fmt::Display for RiscVCall {
                 out.write_str(", ")?;
             }
             write!(out, "{}: {}", riscv_gpr(argument.register), argument.c_type)?;
+        }
+        for argument in &self.stack_arguments {
+            write!(out, ", sp[{:#x}]: {}", argument.offset, argument.c_type)?;
+            match argument.source {
+                Some(RiscVStackArgumentSource::Constant { value }) => write!(out, " = {value:#x}")?,
+                Some(RiscVStackArgumentSource::Incoming { offset, .. }) => {
+                    write!(out, " = entry_sp[{offset:#x}]")?
+                }
+                None => {}
+            }
         }
         match &self.result {
             Some(result) => write!(
@@ -135,6 +172,7 @@ fn resolve(
         return Some(RiscVCall {
             name: identifier(&import.name, slot),
             arguments,
+            stack_arguments: Vec::new(),
             result,
             setup_address,
         });
@@ -146,10 +184,9 @@ fn resolve(
     }
     let symbols = symbols?;
     let function = symbols.function(target)?;
-    if !symbols.has_default_calling_convention(target)
+    if !symbols.has_standard_riscv_calling_convention(target)
         || !function.parameters_known
         || function.variadic
-        || function.parameters.len() > 8
     {
         return None;
     }
@@ -157,31 +194,52 @@ fn resolve(
     let result = if return_type.is_void {
         None
     } else {
-        Some(scalar(return_type, xlen, A0)?)
+        Some(RiscVCallValue {
+            register: A0,
+            c_type: return_type.name(),
+            ty: scalar(return_type, xlen)?,
+        })
     };
-    let arguments = function
-        .parameters
-        .iter()
-        .zip(A0..)
-        .map(|(parameter, register)| scalar(parameter.value_type.as_ref()?, xlen, register))
-        .collect::<Option<_>>()?;
+    let mut arguments = Vec::new();
+    let mut stack_arguments = Vec::new();
+    for (index, parameter) in function.parameters.iter().enumerate() {
+        let debug_type = parameter.value_type.as_ref()?;
+        let ty = scalar(debug_type, xlen)?;
+        let c_type = debug_type.name();
+        if index < ARG_REGISTERS {
+            arguments.push(RiscVCallValue {
+                register: A0 + index as u32,
+                c_type,
+                ty,
+            });
+        } else {
+            let offset = i64::try_from(index - ARG_REGISTERS)
+                .ok()?
+                .checked_mul(i64::from(xlen / 8))?;
+            stack_arguments.push(RiscVStackArgument {
+                offset,
+                width: ty.bits(xlen),
+                c_type,
+                entry_offset: None,
+                source: None,
+                ty,
+            });
+        }
+    }
     Some(RiscVCall {
         name: identifier(&function.name, target),
         arguments,
+        stack_arguments,
         result,
         setup_address,
     })
 }
 
-fn scalar(ty: &DebugType, xlen: u32, register: u32) -> Option<RiscVCallValue> {
+fn scalar(ty: &DebugType, xlen: u32) -> Option<ValueType> {
     let representation = ty.representation?;
     let width = representation.bits(xlen);
     if !matches!(width, 8 | 16 | 32 | 64) || width > xlen || ty.size? != u64::from(width / 8) {
         return None;
     }
-    Some(RiscVCallValue {
-        register,
-        c_type: ty.name(),
-        ty: representation,
-    })
+    Some(representation)
 }

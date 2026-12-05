@@ -1,7 +1,9 @@
 use super::{
     Abi, Block, DecompiledFunction, Exit, IrExit, IrFunction, IrOperation, Line, RiscVInput,
     RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand, RiscVIntegerOperator as Operator,
-    ValueType, Variable, Writer, identifier, is_c_identifier, lift_ir, replace_word_once,
+    RiscVStackArgument, RiscVStackArgumentSource, ValueType, Variable, Writer, identifier,
+    is_c_identifier, lift_ir, replace_word_once,
+    riscv_abi::{A0, ARG_REGISTERS},
     structure, switches, word_offsets,
 };
 use crate::{
@@ -18,8 +20,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod frame;
 
-const A0: u32 = 10;
-
 pub(super) fn decompile(
     report: &Analysis,
     mode: Mode,
@@ -29,7 +29,7 @@ pub(super) fn decompile(
     let ir = lift_ir(report, mode, entry, Abi::Unknown, symbols)?;
     let debug = symbols.and_then(|symbols| symbols.function(entry));
     let signature = debug.filter(|debug| {
-        symbols.is_some_and(|symbols| symbols.has_default_calling_convention(entry))
+        symbols.is_some_and(|symbols| symbols.has_standard_riscv_calling_convention(entry))
             && debug.parameters_known
             && debug
                 .parameters
@@ -200,6 +200,8 @@ struct Printer<'a> {
     parameters: Vec<Variable>,
     register_parameters: BTreeMap<u32, usize>,
     stack_reads: BTreeMap<u64, usize>,
+    stack_parameters: BTreeMap<i64, usize>,
+    outgoing_arguments: BTreeMap<(u64, i64), Variable>,
     register_names: BTreeMap<u32, String>,
     calls: BTreeMap<u64, bool>,
     selectors: BTreeMap<u64, SwitchInput>,
@@ -225,6 +227,8 @@ impl<'a> Printer<'a> {
             parameters: Vec::new(),
             register_parameters: BTreeMap::new(),
             stack_reads: BTreeMap::new(),
+            stack_parameters: BTreeMap::new(),
+            outgoing_arguments: BTreeMap::new(),
             register_names: BTreeMap::new(),
             calls: ir
                 .blocks
@@ -260,6 +264,7 @@ impl<'a> Printer<'a> {
                 let source = &parameter.name;
                 let name = if is_c_identifier(source)
                     && !source.starts_with("arg_")
+                    && !source.starts_with("stack_arg_")
                     && !source.starts_with("__")
                     && source != "result"
                     && !callees.contains(source.as_str())
@@ -270,10 +275,13 @@ impl<'a> Printer<'a> {
                 } else {
                     format!("arg_{index}")
                 };
-                let location = if index < 8 {
+                let location = if index < ARG_REGISTERS {
                     riscv_gpr(A0 + index as u32).into()
                 } else {
-                    format!("stack[{:#x}]", (index - 8) * (mode.bitness() as usize / 8))
+                    format!(
+                        "stack[{:#x}]",
+                        (index - ARG_REGISTERS) * (mode.bitness() as usize / 8)
+                    )
                 };
                 printer.parameters.push(Variable {
                     name,
@@ -282,7 +290,7 @@ impl<'a> Printer<'a> {
                     source_type: parameter.value_type.clone(),
                     source_name: Some(source.clone()),
                 });
-                if index < 8 {
+                if index < ARG_REGISTERS {
                     printer.register_parameters.insert(A0 + index as u32, index);
                 }
             }
@@ -304,13 +312,23 @@ impl<'a> Printer<'a> {
                 } => {
                     let word_bytes = i64::from(mode.bitness() / 8);
                     let index = if signature.is_none() {
-                        printer.parameter(
-                            format!("arg_stack_{offset:x}_{width}"),
-                            width,
-                            format!("stack[{offset:#x}]"),
-                        )
+                        if let Some(&index) = printer.stack_parameters.get(&offset) {
+                            let parameter = &mut printer.parameters[index];
+                            if width > parameter.value_type.bits(mode.bitness()) {
+                                parameter.value_type = ValueType::Unsigned(width);
+                                parameter.name = format!("arg_stack_{offset:x}_{width}");
+                            }
+                            index
+                        } else {
+                            printer.parameter(
+                                format!("arg_stack_{offset:x}_{width}"),
+                                width,
+                                format!("stack[{offset:#x}]"),
+                            )
+                        }
                     } else if offset % word_bytes == 0 {
-                        let Ok(index) = usize::try_from(offset / word_bytes + 8) else {
+                        let Ok(index) = usize::try_from(offset / word_bytes + ARG_REGISTERS as i64)
+                        else {
                             continue;
                         };
                         if index >= printer.parameters.len() {
@@ -320,6 +338,7 @@ impl<'a> Printer<'a> {
                     } else {
                         continue;
                     };
+                    printer.stack_parameters.insert(offset, index);
                     printer.stack_reads.insert(first_use, index);
                 }
                 _ => {}
@@ -403,24 +422,44 @@ impl<'a> Printer<'a> {
         blocks: impl Iterator<Item = &'b Block> + Clone,
     ) -> Vec<Variable> {
         let mut locals = Vec::new();
+        let straight_line = blocks.clone().count() == 1
+            && blocks
+                .clone()
+                .next()
+                .is_some_and(|block| matches!(block.exit, Exit::Return(_)));
         for (&register, name) in &self.register_names {
             if !blocks.clone().any(|block| uses_name(block, name)) {
                 continue;
             }
-            let mut initial = format!("__rv_register({register})");
+            let mut initial = Some(format!("__rv_register({register})"));
             if let Some(&parameter) = self.register_parameters.get(&register) {
                 let parameter = &self.parameters[parameter];
                 if parameter.name == *name {
                     continue;
                 }
-                initial = parameter
-                    .source_type
-                    .as_ref()
-                    .and_then(|ty| ty.representation)
-                    .map_or_else(
-                        || parameter.name.clone(),
-                        |ty| self.register_value(ty, &parameter.name),
-                    );
+                initial = Some(
+                    parameter
+                        .source_type
+                        .as_ref()
+                        .and_then(|ty| ty.representation)
+                        .map_or_else(
+                            || parameter.name.clone(),
+                            |ty| self.register_value(ty, &parameter.name),
+                        ),
+                );
+            } else if straight_line
+                && blocks.clone().next().is_some_and(|block| {
+                    block
+                        .body
+                        .iter()
+                        .find(|line| word_offsets(&line.text, name).next().is_some())
+                        .and_then(|line| line.text.split_once(" = "))
+                        .is_some_and(|(left, right)| {
+                            left == name && word_offsets(right, name).next().is_none()
+                        })
+                })
+            {
+                initial = None;
             }
             let variable = Variable {
                 name: name.clone(),
@@ -429,7 +468,15 @@ impl<'a> Printer<'a> {
                 source_type: None,
                 source_name: None,
             };
-            out.indented(1, None, format!("{} = {initial};", variable.declaration()));
+            let declaration = variable.declaration();
+            out.indented(
+                1,
+                None,
+                match initial {
+                    Some(value) => format!("{declaration} = {value};"),
+                    None => format!("{declaration};"),
+                },
+            );
             locals.push(variable);
         }
         for selector in self.selectors.values() {
@@ -446,6 +493,16 @@ impl<'a> Printer<'a> {
         if !locals.is_empty() || !self.selectors.is_empty() {
             out.line(None, "");
         }
+        for variable in self.outgoing_arguments.values() {
+            out.indented(1, None, format!("{};", variable.declaration()));
+            locals.push(Variable {
+                name: variable.name.clone(),
+                value_type: variable.value_type,
+                location: variable.location.clone(),
+                source_type: None,
+                source_name: None,
+            });
+        }
         locals
     }
 
@@ -457,6 +514,7 @@ impl<'a> Printer<'a> {
         let mut body = Vec::new();
         let mut result = None;
         let mut operations = block.operations.as_slice();
+        let mut outgoing = None;
         if let Some(live) = self
             .report
             .instructions
@@ -477,9 +535,27 @@ impl<'a> Printer<'a> {
                 self.aliases.insert(operation.address, terminal.address);
             }
             operations = &operations[live];
+            if terminal.riscv_call.is_none() {
+                outgoing = frame::outgoing_stores(operations, i64::from(self.mode.bitness() / 8));
+            }
         }
         for (index, operation) in operations.iter().enumerate() {
             self.snapshot(&mut body, operation.address);
+            if let Some((transfer, stores)) = &outgoing
+                && let Some(argument) = stores.get(&operation.address)
+                && let Some(Effect::Store { source, .. }) = operation.riscv_effect
+            {
+                if self.stack_argument_source(argument).is_some() {
+                    self.alias(operation.address, *transfer);
+                } else {
+                    let name = self.capture_argument(*transfer, argument);
+                    body.push(line(
+                        operation.address,
+                        format!("{name} = {};", self.register(source)),
+                    ));
+                }
+                continue;
+            }
             let following_call = operations.get(index + 1).map_or_else(
                 || {
                     terminal
@@ -500,7 +576,7 @@ impl<'a> Printer<'a> {
                 && let Some(call) = &operation.riscv_call
                 && let Some(value) = &call.result
             {
-                let expression = self.call_expression(call);
+                let expression = self.call_expression(call, operation.address);
                 result = Some(self.register_value(value.ty, &expression));
                 self.alias(operation.address, terminal.address);
                 continue;
@@ -533,7 +609,7 @@ impl<'a> Printer<'a> {
             self.snapshot(&mut body, terminal.address);
         }
         let exit = if let Some(call) = &terminal.riscv_call {
-            let expression = self.call_expression(call);
+            let expression = self.call_expression(call, terminal.address);
             match (&call.result, self.result) {
                 (Some(value), ResultKind::Integer) => {
                     let same_type = self
@@ -558,11 +634,75 @@ impl<'a> Printer<'a> {
         } else {
             self.exit(terminal, result)
         };
+        if let Some((transfer, stores)) = outgoing
+            && !stores.is_empty()
+            && let Exit::Return(value) = &exit
+        {
+            self.remove_dead_argument_setup(&mut body, operations, value, transfer);
+        }
         Block {
             body,
             exit,
             exit_address: terminal.address,
         }
+    }
+
+    fn remove_dead_argument_setup(
+        &mut self,
+        body: &mut Vec<Line>,
+        operations: &[IrOperation],
+        returned: &str,
+        transfer: u64,
+    ) {
+        let transfer = self.aliases.get(&transfer).copied().unwrap_or(transfer);
+        let mut live: BTreeSet<_> = self.registers_used_by(returned).collect();
+        let mut kept = Vec::with_capacity(body.len());
+        for line in std::mem::take(body).into_iter().rev() {
+            let mut reads = line.text.as_str();
+            if let Some((name, rhs)) = reads.split_once(" = ")
+                && let Some((&register, _)) = self
+                    .register_names
+                    .iter()
+                    .find(|(_, register)| *register == name)
+            {
+                let needed = live.remove(&register);
+                let pure = line
+                    .address
+                    .and_then(|address| {
+                        let index = operations
+                            .binary_search_by_key(&address, |op| op.address)
+                            .ok()?;
+                        operations[index].riscv_effect
+                    })
+                    .is_some_and(|effect| match effect {
+                        Effect::Binary { .. }
+                        | Effect::Constant { .. }
+                        | Effect::Address { .. } => true,
+                        Effect::Load { .. } => line
+                            .address
+                            .is_some_and(|address| self.stack_reads.contains_key(&address)),
+                        Effect::Store { .. } => false,
+                    });
+                if !needed
+                    && pure
+                    && let Some(address) = line.address
+                {
+                    self.alias(address, transfer);
+                    continue;
+                }
+                reads = rhs;
+            }
+            live.extend(self.registers_used_by(reads));
+            kept.push(line);
+        }
+        kept.reverse();
+        *body = kept;
+    }
+
+    fn registers_used_by<'b>(&'b self, text: &'b str) -> impl Iterator<Item = u32> + 'b {
+        self.register_names
+            .iter()
+            .filter_map(|(&register, name)| word_offsets(text, name).next().map(|_| register))
     }
 
     fn synchronize<'b>(&self, blocks: impl Iterator<Item = &'b mut Block>) {
@@ -728,7 +868,16 @@ impl<'a> Printer<'a> {
             } => {
                 let expression = if let Some(&index) = self.stack_reads.get(&operation.address) {
                     let parameter = &self.parameters[index];
-                    if parameter.source_type.is_some() {
+                    if let Some(ty) = parameter
+                        .source_type
+                        .as_ref()
+                        .and_then(|ty| ty.representation)
+                        && width == self.mode.bitness()
+                    {
+                        self.register_value(ty, &parameter.name)
+                    } else if parameter.source_type.is_some()
+                        || parameter.value_type.bits(self.mode.bitness()) != width
+                    {
                         format!("({}){}", integer(width, false), parameter.name)
                     } else {
                         parameter.name.clone()
@@ -771,7 +920,7 @@ impl<'a> Printer<'a> {
 
     fn statement(&mut self, operation: &IrOperation) -> String {
         if let Some(call) = &operation.riscv_call {
-            let mut expression = self.call_expression(call);
+            let mut expression = self.call_expression(call, operation.address);
             if let Some(value) = &call.result {
                 expression = format!(
                     "{} = {}",
@@ -814,22 +963,90 @@ impl<'a> Printer<'a> {
         format!("__asm({:?});", instruction.text)
     }
 
-    fn call_expression(&mut self, call: &super::RiscVCall) -> String {
-        let args = call
+    fn call_expression(&mut self, call: &super::RiscVCall, transfer: u64) -> String {
+        let mut args = call
             .arguments
             .iter()
             .map(|argument| {
                 let register = self.register(argument.register);
-                if argument.ty.is_pointer() {
-                    format!("({})(uintptr_t){register}", argument.c_type)
-                } else if argument.ty != ValueType::Unsigned(self.mode.bitness()) {
-                    format!("({}){register}", argument.c_type)
-                } else {
-                    register
-                }
+                self.typed_argument(argument.ty, &argument.c_type, register)
             })
             .collect::<Vec<_>>();
+        for argument in &call.stack_arguments {
+            let value =
+                if let Some(variable) = self.outgoing_arguments.get(&(transfer, argument.offset)) {
+                    variable.name.clone()
+                } else if let Some(value) = self.stack_argument_source(argument) {
+                    value
+                } else {
+                    let address = argument.entry_offset.map_or_else(
+                        || self.offset(2, argument.offset),
+                        |offset| format!("__stack_address({})", displacement(offset)),
+                    );
+                    format!("__read{}({address})", argument.width)
+                };
+            args.push(self.typed_argument(argument.ty, &argument.c_type, value));
+        }
         format!("{}({})", call.name, args.join(", "))
+    }
+
+    fn capture_argument(&mut self, transfer: u64, argument: &RiscVStackArgument) -> String {
+        let word = i64::from(self.mode.bitness() / 8);
+        let index = ARG_REGISTERS as i64 + argument.offset / word + 1;
+        let base = format!("stack_arg_{index}");
+        let name = if self
+            .outgoing_arguments
+            .values()
+            .any(|variable| variable.name == base)
+        {
+            format!("{base}_{transfer:x}")
+        } else {
+            base
+        };
+        self.outgoing_arguments.insert(
+            (transfer, argument.offset),
+            Variable {
+                name: name.clone(),
+                value_type: ValueType::Unsigned(argument.width),
+                location: format!("call {transfer:#x} sp[{:#x}]", argument.offset),
+                source_type: None,
+                source_name: None,
+            },
+        );
+        name
+    }
+
+    fn stack_argument_source(&self, argument: &RiscVStackArgument) -> Option<String> {
+        match argument.source? {
+            RiscVStackArgumentSource::Constant { value } => Some(literal(value, argument.width)),
+            RiscVStackArgumentSource::Incoming { offset, .. } => {
+                let index = *self.stack_parameters.get(&offset)?;
+                let parameter = &self.parameters[index];
+                Some(
+                    if parameter
+                        .source_type
+                        .as_ref()
+                        .and_then(|ty| ty.representation)
+                        .is_some_and(ValueType::is_pointer)
+                        && !argument.ty.is_pointer()
+                    {
+                        format!("(uintptr_t){}", parameter.name)
+                    } else {
+                        parameter.name.clone()
+                    },
+                )
+            }
+        }
+    }
+
+    fn typed_argument(&self, ty: ValueType, c_type: &str, value: String) -> String {
+        if ty.is_pointer() {
+            format!("({c_type})(uintptr_t){value}")
+        } else if ty != ValueType::Unsigned(self.mode.bitness()) {
+            format!("({c_type}){value}")
+        } else {
+            value
+        }
     }
 
     fn register_value(&self, ty: ValueType, expression: &str) -> String {

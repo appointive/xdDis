@@ -1,12 +1,13 @@
 use super::{
     IrOperation, RiscVCall, RiscVIntegerEffect as Effect, RiscVIntegerOperand as Operand,
-    RiscVIntegerOperator as Operator,
+    RiscVIntegerOperator as Operator, RiscVStackArgumentSource,
 };
 use crate::decode::{Instruction, riscv, riscv_gpr};
 use serde::Serialize;
 use std::{collections::BTreeMap, fmt, ops::Range};
 
 pub(super) const A0: u32 = 10;
+pub(super) const ARG_REGISTERS: usize = 8;
 
 /// A read of an incoming integer ABI location. These observations can have gaps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -129,7 +130,7 @@ impl AbiState {
         true
     }
 
-    fn reads_entry_stack(&self, offset: i64, width: u32) -> bool {
+    pub fn reads_entry_stack(&self, offset: i64, width: u32) -> bool {
         let Some(end) = offset.checked_add(i64::from(width / 8)) else {
             return false;
         };
@@ -195,11 +196,7 @@ impl Observations {
             return;
         };
         if state.reads_entry_stack(access.offset, access.width) {
-            let first = self
-                .stack_reads
-                .entry((access.offset, access.width))
-                .or_insert(operation.address);
-            *first = (*first).min(operation.address);
+            self.stack_read(access.offset, access.width, operation.address);
         }
     }
 
@@ -217,6 +214,16 @@ impl Observations {
         for argument in &call.arguments {
             self.register(state, argument.register, address);
         }
+        for argument in &call.stack_arguments {
+            if let Some(RiscVStackArgumentSource::Incoming { offset, width }) = argument.source {
+                self.stack_read(offset, width, address);
+            }
+        }
+    }
+
+    fn stack_read(&mut self, offset: i64, width: u32, address: u64) {
+        let first = self.stack_reads.entry((offset, width)).or_insert(address);
+        *first = (*first).min(address);
     }
 
     fn register(&mut self, state: &AbiState, register: u32, address: u64) {
@@ -265,7 +272,7 @@ pub(super) fn preserves_destination(
 }
 
 fn argument_bit(register: u32) -> Option<u8> {
-    (A0..A0 + 8)
+    (A0..A0 + ARG_REGISTERS as u32)
         .contains(&register)
         .then(|| 1 << (register - A0))
 }
