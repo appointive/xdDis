@@ -2,8 +2,8 @@ use super::{Decoded, bits, immediate, signed, signed_immediate};
 use crate::decode::{
     Flow,
     arm64_values::{
-        CONDITIONS, Multiply, Product, Shift, Unary, logical_register, multiply, register_binary,
-        shifted_add_sub,
+        CONDITIONS, CompareOperand, ConditionalCompare, Multiply, Product, Shift, Unary,
+        logical_register, multiply, register_binary, shifted_add_sub,
     },
     native::arm64 as semantics,
     render::arm64::system,
@@ -195,6 +195,19 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
             reg(rd, wide, false),
             reg(rn, wide, false),
             reg(bits(word, 16, 5), wide, false)
+        )));
+    }
+    if let Some(compare) = ConditionalCompare::decode(word) {
+        let name = if compare.subtract { "ccmp" } else { "ccmn" };
+        let left = reg(u32::from(compare.left), compare.wide, false);
+        let right = match compare.right {
+            CompareOperand::Register(register) => reg(u32::from(register), compare.wide, false),
+            CompareOperand::Immediate(value) => format!("#{}", immediate(u64::from(value))),
+        };
+        let condition = CONDITIONS[usize::from(compare.condition)];
+        return Some(next(format!(
+            "{name} {left}, {right}, #{}, {condition}",
+            immediate(u64::from(compare.else_nzcv))
         )));
     }
     if let Some(text) = shifted_register(word, rd, rn, wide) {

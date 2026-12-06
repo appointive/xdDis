@@ -94,7 +94,8 @@ pub(super) fn decompile(
         };
         destination.insert(block.address, printer.block(block, ir.blocks.len() == 1));
     }
-    let disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
+    let mut disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
+    disposable.append(&mut printer.folded_flags);
     let track_loops = recovered.is_empty() && ir.blocks.iter().any(loops::may_have_loops);
     let (incoming_reads, live_in) =
         printer.prune_machine_reads(&mut blocks, &disposable, entry, track_loops);
@@ -277,6 +278,7 @@ struct Printer<'a> {
     opaque: usize,
     unresolved: usize,
     keep_flags: bool,
+    folded_flags: BTreeSet<u64>,
 }
 
 impl<'a> Printer<'a> {
@@ -417,6 +419,7 @@ impl<'a> Printer<'a> {
             opaque: 0,
             unresolved: 0,
             keep_flags,
+            folded_flags: BTreeSet::new(),
         };
         if let Some((signature, layout)) = signature {
             for (parameter, argument) in signature.parameters.iter().zip(layout) {
@@ -767,6 +770,12 @@ impl<'a> Printer<'a> {
         } else {
             self.exit(block, previous)
         };
+        if let Exit::Branch { condition, .. } = &mut exit
+            && let Some((expression, sources)) = self.conditional_compare_branch(block)
+        {
+            *condition = expression;
+            self.folded_flags.extend(sources);
+        }
         if self.frame.hide_sp {
             self.fold_scratch_updates(&mut body);
         }
@@ -869,6 +878,30 @@ impl<'a> Printer<'a> {
         }
         match &operation.arm64_effect {
             Some(Arm64Effect::Nop) => {}
+            Some(Arm64Effect::ConditionalCompare {
+                width,
+                subtract,
+                left,
+                right,
+                condition,
+                else_nzcv,
+            }) => {
+                if self.keep_flags {
+                    let left = self.operand(left, *width);
+                    let right = self.operand(right, *width);
+                    let operator = if *subtract { "sub" } else { "add" };
+                    let comparison = format!("__{operator}_flags{width}({left}, {right})");
+                    let value = if matches!(*condition, "al" | "nv") {
+                        comparison
+                    } else {
+                        format!(
+                            "{} ? {comparison} : __arm64_nzcv_bits({else_nzcv:#x})",
+                            flag_test(condition)
+                        )
+                    };
+                    push(body, address, format!("nzcv = {value};"));
+                }
+            }
             Some(Arm64Effect::Compute {
                 destination,
                 width,
@@ -1288,17 +1321,7 @@ impl<'a> Printer<'a> {
                     right,
                     relation,
                     signed,
-                }) => {
-                    let operand = |operand| {
-                        let text = self.operand(operand, width);
-                        if signed {
-                            cast(width, true, &text)
-                        } else {
-                            text
-                        }
-                    };
-                    format!("{} {relation} {}", operand(left), operand(right))
-                }
+                }) => self.subtract_test(width, left, right, relation, signed),
                 Some(Comparison::Test {
                     width,
                     left,
@@ -1325,6 +1348,107 @@ impl<'a> Printer<'a> {
                 format!("__machine_condition({:#x})", block.terminator.address)
             }
         }
+    }
+
+    fn subtract_test(
+        &self,
+        width: u8,
+        left: &Arm64Operand,
+        right: &Arm64Operand,
+        relation: &str,
+        signed: bool,
+    ) -> String {
+        let operand = |operand| {
+            let text = self.operand(operand, width);
+            if signed {
+                cast(width, true, &text)
+            } else {
+                text
+            }
+        };
+        format!("{} {relation} {}", operand(left), operand(right))
+    }
+
+    fn conditional_compare_branch(&self, block: &IrBlock) -> Option<(String, Vec<u64>)> {
+        let Arm64Predicate::Flags { mut condition } = block.terminator.arm64_condition? else {
+            return None;
+        };
+        let mut operations = block.operations.iter().rev();
+        let mut address_sources = Vec::new();
+        let mut tests = Vec::new();
+        let mut base = operations.next()?;
+        // All operands stay live because this suffix only writes NZCV.
+        while let Some(Arm64Effect::ConditionalCompare {
+            width,
+            subtract,
+            left,
+            right,
+            condition: gate,
+            else_nzcv,
+        }) = &base.arm64_effect
+        {
+            let code = cpu::CONDITIONS.iter().position(|&name| name == condition)? as u8;
+            let fallback = cpu::condition_holds(code, *else_nzcv);
+            let gate = cpu::CONDITIONS.iter().position(|name| name == gate)?;
+            let conditional = gate < 14;
+            tests.push((
+                self.comparison_test(*width, *subtract, left, right, condition),
+                conditional.then_some(fallback),
+            ));
+            address_sources.push(base.address);
+            condition = cpu::CONDITIONS[gate ^ usize::from(conditional && fallback)];
+            if tests.len() >= 16 {
+                return None;
+            }
+            base = operations.next()?;
+        }
+        let Some(Arm64Effect::Compute {
+            destination: Register::Zero,
+            width,
+            operator: operator @ ("sub" | "add"),
+            operands,
+            sets_flags: true,
+        }) = &base.arm64_effect
+        else {
+            return None;
+        };
+        let [left, right] = operands.as_slice() else {
+            return None;
+        };
+        if tests.is_empty() {
+            return None;
+        }
+        address_sources.push(base.address);
+        let mut expression =
+            self.comparison_test(*width, *operator == "sub", left, right, condition);
+        for (comparison, fallback) in tests.into_iter().rev() {
+            expression = match fallback {
+                None => comparison,
+                Some(true) => format!("({expression}) || ({comparison})"),
+                Some(false) => format!("({expression}) && ({comparison})"),
+            };
+        }
+        Some((expression, address_sources))
+    }
+
+    fn comparison_test(
+        &self,
+        width: u8,
+        subtract: bool,
+        left: &Arm64Operand,
+        right: &Arm64Operand,
+        condition: &str,
+    ) -> String {
+        if matches!(condition, "al" | "nv") {
+            return "1".into();
+        }
+        if subtract && let Some((relation, signed)) = subtract_relation(condition) {
+            return self.subtract_test(width, left, right, relation, signed);
+        }
+        let operator = if subtract { "sub" } else { "add" };
+        let left = self.operand(left, width);
+        let right = self.operand(right, width);
+        format!("__nzcv_{condition}(__{operator}_flags{width}({left}, {right}))")
     }
 
     fn fold_return(&self, block: &IrBlock, body: &mut Vec<Line>, expression: &mut String) {
@@ -1470,6 +1594,16 @@ impl Registers {
         let stack_access = frame.stack_access(operation);
         let used = |lane| stack_access.is_none_or(|access| frame.variable(access, lane).is_some());
         match &operation.arm64_effect {
+            Some(Arm64Effect::ConditionalCompare {
+                left,
+                right,
+                condition,
+                ..
+            }) => {
+                self.operand(left);
+                self.operand(right);
+                return !matches!(*condition, "al" | "nv");
+            }
             Some(Arm64Effect::Compute {
                 destination,
                 width,
@@ -1599,7 +1733,18 @@ fn inline_test(block: &IrBlock) -> Option<Comparison<'_>> {
     if *operator != "sub" {
         return None;
     }
-    let (relation, signed) = match condition {
+    let (relation, signed) = subtract_relation(condition)?;
+    Some(Comparison::Subtract {
+        width: *width,
+        left,
+        right,
+        relation,
+        signed,
+    })
+}
+
+fn subtract_relation(condition: &str) -> Option<(&'static str, bool)> {
+    Some(match condition {
         "eq" => ("==", false),
         "ne" => ("!=", false),
         "lo" => ("<", false),
@@ -1611,13 +1756,6 @@ fn inline_test(block: &IrBlock) -> Option<Comparison<'_>> {
         "gt" => (">", true),
         "ge" => (">=", true),
         _ => return None,
-    };
-    Some(Comparison::Subtract {
-        width: *width,
-        left,
-        right,
-        relation,
-        signed,
     })
 }
 

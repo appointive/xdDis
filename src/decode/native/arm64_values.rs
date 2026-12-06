@@ -11,6 +11,59 @@ pub(crate) const CONDITIONS: [&str; 16] = [
     "eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv",
 ];
 
+pub(crate) fn condition_holds(condition: u8, nzcv: u8) -> bool {
+    let (n, z, c, v) = (nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
+    let matched = match condition >> 1 {
+        0 => z,
+        1 => c,
+        2 => n,
+        3 => v,
+        4 => c && !z,
+        5 => n == v,
+        6 => !z && n == v,
+        _ => return true,
+    };
+    matched ^ (condition & 1 != 0)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CompareOperand {
+    Register(u8),
+    Immediate(u8),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ConditionalCompare {
+    pub(crate) wide: bool,
+    pub(crate) subtract: bool,
+    pub(crate) left: u8,
+    pub(crate) right: CompareOperand,
+    pub(crate) condition: u8,
+    pub(crate) else_nzcv: u8,
+}
+
+impl ConditionalCompare {
+    pub(crate) fn decode(word: u32) -> Option<Self> {
+        // Register and immediate forms differ only in bit 11 and the second operand.
+        if word & 0x3fe0_0410 != 0x3a40_0000 {
+            return None;
+        }
+        let operand = bits(word, 16, 5) as u8;
+        Some(Self {
+            wide: word >> 31 != 0,
+            subtract: word & (1 << 30) != 0,
+            left: bits(word, 5, 5) as u8,
+            right: if word & (1 << 11) == 0 {
+                CompareOperand::Register(operand)
+            } else {
+                CompareOperand::Immediate(operand)
+            },
+            condition: bits(word, 12, 4) as u8,
+            else_nzcv: bits(word, 0, 4) as u8,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Offset {
     Immediate(i64),
@@ -341,6 +394,7 @@ pub(crate) enum ValueOp {
         sub: bool,
         flags: bool,
     },
+    ConditionalCompare(ConditionalCompare),
     ShiftRight {
         dst: u8,
         src: u8,
@@ -404,6 +458,7 @@ impl ValueOp {
             | Self::ShiftRight { dst, .. }
             | Self::Unary { dst, .. } => register_mask(dst),
             Self::AddSub { dst, flags, .. } => register_mask(dst) | if flags { FLAGS } else { 0 },
+            Self::ConditionalCompare(_) => FLAGS,
             Self::Logic { dst, op, .. } => register_mask(dst) | if op == 3 { FLAGS } else { 0 },
             Self::Multiply(multiply) => register_mask(multiply.dst),
             Self::Load {
@@ -446,6 +501,13 @@ impl ValueOp {
             }
             Self::MovePart { dst, .. } => register_mask(dst),
             Self::AddSub { left, right, .. } => register_mask(left) | offset_mask(right),
+            Self::ConditionalCompare(compare) => {
+                let right = match compare.right {
+                    CompareOperand::Register(register) => register_mask(register),
+                    CompareOperand::Immediate(_) => 0,
+                };
+                register_mask(compare.left) | right | if compare.condition < 14 { FLAGS } else { 0 }
+            }
             Self::Load { base, offset, .. } => register_mask(base) | offset_mask(offset),
             Self::Unknown => u32::MAX,
             _ => 0,
@@ -465,6 +527,9 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
     let Some(word) = word(instruction) else {
         return Unknown;
     };
+    if let Some(compare) = self::ConditionalCompare::decode(word) {
+        return ConditionalCompare(compare);
+    }
     let dst = bits(word, 0, 5) as u8;
     let src = bits(word, 5, 5) as u8;
     let rm = bits(word, 16, 5) as u8;

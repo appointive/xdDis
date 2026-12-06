@@ -170,6 +170,14 @@ pub enum Arm64Effect {
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         sets_flags: bool,
     },
+    ConditionalCompare {
+        width: u8,
+        subtract: bool,
+        left: Arm64Operand,
+        right: Arm64Operand,
+        condition: &'static str,
+        else_nzcv: u8,
+    },
     Load {
         destination: Arm64Register,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -380,6 +388,19 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Arm64Effect> {
             };
             Some(add_sub(dst, left, right, width, word))
         }
+        ValueOp::ConditionalCompare(compare) => Some(Arm64Effect::ConditionalCompare {
+            width,
+            subtract: compare.subtract,
+            left: reg(compare.left),
+            right: match compare.right {
+                cpu::CompareOperand::Register(register) => reg(register),
+                cpu::CompareOperand::Immediate(value) => Immediate {
+                    value: u64::from(value),
+                },
+            },
+            condition: CONDITIONS[usize::from(compare.condition)],
+            else_nzcv: compare.else_nzcv,
+        }),
         ValueOp::Logic { src, op, value, .. } => {
             let dst = if dst == 31 && op != 3 && matches!(value, LogicOperand::Immediate(_)) {
                 SP
@@ -1082,6 +1103,23 @@ impl fmt::Display for Arm64Effect {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Nop => out.write_str("nop"),
+            Self::ConditionalCompare {
+                width,
+                subtract,
+                left,
+                right,
+                condition,
+                else_nzcv,
+            } => {
+                let operator = if *subtract { "sub" } else { "add" };
+                if matches!(*condition, "al" | "nv") {
+                    return write!(out, "nzcv = {operator}_flags.{width} {left}, {right}");
+                }
+                write!(
+                    out,
+                    "nzcv = {condition}(nzcv) ? {operator}_flags.{width} {left}, {right} : nzcv({else_nzcv:#x})"
+                )
+            }
             Self::Compute {
                 destination,
                 width,

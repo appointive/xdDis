@@ -389,6 +389,7 @@ impl State {
             return;
         }
         match &operation.arm64_effect {
+            Some(Arm64Effect::ConditionalCompare { .. }) => {}
             Some(Arm64Effect::Compute {
                 destination,
                 width,
@@ -1451,6 +1452,10 @@ impl Observations {
                 for operand in operands {
                     self.operand(state, operand, address);
                 }
+            }
+            Some(Arm64Effect::ConditionalCompare { left, right, .. }) => {
+                self.operand(state, left, address);
+                self.operand(state, right, address);
             }
             Some(Arm64Effect::Load {
                 address: location, ..

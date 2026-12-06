@@ -240,6 +240,7 @@ impl Arm64AddressTracker {
         } else {
             match word {
                 0xd503_201f | 0xd503_245f | 0xd503_249f | 0xd503_24df => {}
+                _ if super::arm64_values::ConditionalCompare::decode(word).is_some() => {}
                 AUTIA1716 => {
                     self.written |= 1 << 17;
                     if !matches!((get(16), get(17)), (Some(Origin::Address(a)), Some(Origin::Load(b))) if a == b)

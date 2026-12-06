@@ -3,7 +3,8 @@ use crate::{
     decode::{
         Flow, Instruction,
         arm64_values::{
-            CALL_CLOBBERS, FLAGS, Offset, ValueOp, extend, register_mask, value_op, word,
+            CALL_CLOBBERS, CompareOperand, FLAGS, Offset, ValueOp, condition_holds, extend,
+            register_mask, value_op, word,
         },
     },
     image::Image,
@@ -137,35 +138,29 @@ impl State {
                 sub,
                 flags,
             } => {
-                let operands = self.get(left).zip(self.offset(right));
-                let value = operands.map(|(left, right)| {
-                    let left = truncate(left, wide);
-                    let right = truncate(right, wide);
-                    let value = truncate(
-                        if sub {
-                            left.wrapping_sub(right)
-                        } else {
-                            left.wrapping_add(right)
-                        },
-                        wide,
-                    );
-                    let sign = if wide { 1 << 63 } else { 1 << 31 };
-                    let carry = if sub { left >= right } else { value < left };
-                    let overflow = if sub {
-                        (left ^ right) & (left ^ value) & sign != 0
-                    } else {
-                        !(left ^ right) & (left ^ value) & sign != 0
-                    };
-                    let nzcv = (u8::from(value & sign != 0) << 3)
-                        | (u8::from(value == 0) << 2)
-                        | (u8::from(carry) << 1)
-                        | u8::from(overflow);
-                    (value, nzcv)
-                });
+                let value = self
+                    .get(left)
+                    .zip(self.offset(right))
+                    .map(|(left, right)| add_sub(left, right, wide, sub));
                 if flags {
                     self.nzcv = value.map(|(_, flags)| flags);
                 }
                 self.set(dst, value.map(|(value, _)| value));
+            }
+            ValueOp::ConditionalCompare(compare) => {
+                let evaluate = || {
+                    let left = self.get(compare.left)?;
+                    let right = match compare.right {
+                        CompareOperand::Register(register) => self.get(register)?,
+                        CompareOperand::Immediate(value) => u64::from(value),
+                    };
+                    Some(add_sub(left, right, compare.wide, compare.subtract).1)
+                };
+                self.nzcv = match self.test(compare.condition) {
+                    Some(true) => evaluate(),
+                    Some(false) => Some(compare.else_nzcv),
+                    None => evaluate().filter(|&flags| flags == compare.else_nzcv),
+                };
             }
             ValueOp::Load {
                 dst,
@@ -223,25 +218,45 @@ impl State {
         if word & 0xff00_0000 != 0x5400_0000 {
             return None;
         }
-        let nzcv = self.nzcv?;
-        let (n, z, c, v) = (nzcv & 8 != 0, nzcv & 4 != 0, nzcv & 2 != 0, nzcv & 1 != 0);
-        let condition = word & 15;
-        let matched = match condition >> 1 {
-            0 => z,
-            1 => c,
-            2 => n,
-            3 => v,
-            4 => c && !z,
-            5 => n == v,
-            6 => !z && n == v,
-            _ => return Some(true),
-        };
-        Some(matched ^ (condition & 1 != 0))
+        self.test((word & 15) as u8)
+    }
+
+    fn test(&self, condition: u8) -> Option<bool> {
+        Some(condition >= 14 || condition_holds(condition, self.nzcv?))
     }
 }
 
 fn truncate(value: u64, wide: bool) -> u64 {
     if wide { value } else { u64::from(value as u32) }
+}
+
+fn add_sub(left: u64, right: u64, wide: bool, subtract: bool) -> (u64, u8) {
+    let left = truncate(left, wide);
+    let right = truncate(right, wide);
+    let value = truncate(
+        if subtract {
+            left.wrapping_sub(right)
+        } else {
+            left.wrapping_add(right)
+        },
+        wide,
+    );
+    let sign = if wide { 1 << 63 } else { 1 << 31 };
+    let carry = if subtract {
+        left >= right
+    } else {
+        value < left
+    };
+    let overflow = if subtract {
+        (left ^ right) & (left ^ value) & sign != 0
+    } else {
+        !(left ^ right) & (left ^ value) & sign != 0
+    };
+    let nzcv = (u8::from(value & sign != 0) << 3)
+        | (u8::from(value == 0) << 2)
+        | (u8::from(carry) << 1)
+        | u8::from(overflow);
+    (value, nzcv)
 }
 
 // Keep distinct proven constants at loop joins. Unknown branch conditions
@@ -354,5 +369,34 @@ fn liveness(
         if !changed {
             return Some(live);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{analysis::Options, image::Mode};
+
+    #[test]
+    fn conditional_compare_selects_the_proven_constant_return() {
+        let mut words = [
+            0x5280_0120u32, // mov w0, #9
+            0x7100_281f,    // cmp w0, #10
+            0x7a49_3800,    // ccmp w0, #9, #0, lo
+            0x5400_0060,    // b.eq pass
+            0x5280_02e0,    // mov w0, #23
+            0xd65f_03c0,    // ret
+            0x5280_0220,    // mov w0, #17
+            0xd65f_03c0,    // ret
+        ];
+        let render = |words: [u32; 8]| {
+            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+            let report = super::super::analyze(&image, &[], Options::default()).unwrap();
+            values(&image, &report, 0x1000)
+        };
+        assert_eq!(render(words), Some(BTreeSet::from([17])));
+        words[1] = 0x7100_201f; // cmp w0, #8
+        assert_eq!(render(words), Some(BTreeSet::from([23])));
     }
 }

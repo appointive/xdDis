@@ -205,9 +205,12 @@ pub(super) fn advance_comparison(
             previous.filter(|_| !changes_operand)
         }
         None => match operation.arm64_effect {
-            Some(Arm64Effect::Compute {
-                sets_flags: true, ..
-            })
+            Some(
+                Arm64Effect::Compute {
+                    sets_flags: true, ..
+                }
+                | Arm64Effect::ConditionalCompare { .. },
+            )
             | None => None,
             _ => previous,
         },

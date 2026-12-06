@@ -171,10 +171,12 @@ fn known(op: &IrOperation) -> bool {
 fn writes_flags(op: &IrOperation) -> bool {
     matches!(
         op.arm64_effect,
-        Some(Arm64Effect::Compute {
-            sets_flags: true,
-            ..
-        })
+        Some(
+            Arm64Effect::Compute {
+                sets_flags: true,
+                ..
+            } | Arm64Effect::ConditionalCompare { .. }
+        )
     ) || matches!(
         op.arm64_float,
         Some(Arm64FloatEffect::Compare { .. } | Arm64FloatEffect::ConditionalCompare { .. })

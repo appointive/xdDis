@@ -220,7 +220,7 @@ impl Frame {
                         &mut required_saves,
                     )?;
                 }
-                Some(Arm64Effect::Nop) => {}
+                Some(Arm64Effect::Nop | Arm64Effect::ConditionalCompare { .. }) => {}
                 Some(_) => return None,
                 None if special_hint(&report.instructions[&operation.address]) => {}
                 None if link_authentication(&report.instructions[&operation.address]) => {
