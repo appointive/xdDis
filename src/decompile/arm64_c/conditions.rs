@@ -127,6 +127,42 @@ impl Search<'_, '_, '_> {
                 }
                 Arm64Effect::Compute {
                     destination,
+                    width,
+                    operator: operator @ ("add" | "sub"),
+                    operands,
+                    sets_flags: true,
+                } if matches!(condition, "hs" | "lo") => {
+                    let [left, right] = operands.as_slice() else {
+                        return None;
+                    };
+                    let changed = overwritten | register_mask(*destination);
+                    let expression = if *operator == "sub" {
+                        if (operand_mask(left) | operand_mask(right)) & changed != 0 {
+                            return None;
+                        }
+                        self.printer
+                            .comparison_test(*width, "sub", left, right, condition)
+                    } else {
+                        if register_mask(*destination) & overwritten != 0 {
+                            return None;
+                        }
+                        // Unsigned addition carries when the wrapped sum is below either input.
+                        let operand = [left, right]
+                            .into_iter()
+                            .find(|op| operand_mask(op) & changed == 0)?;
+                        let sum = self.printer.register(*destination, *width);
+                        let input = self.printer.operand(operand, *width);
+                        let relation = if condition == "hs" { "<" } else { ">=" };
+                        format!("{sum} {relation} {input}")
+                    };
+                    base = Some(Predicate {
+                        expression,
+                        sources: BTreeSet::from([operation.address]),
+                    });
+                    break;
+                }
+                Arm64Effect::Compute {
+                    destination,
                     sets_flags: false,
                     ..
                 } => {
@@ -189,6 +225,36 @@ impl Search<'_, '_, '_> {
 }
 
 impl Printer<'_> {
+    pub(super) fn carry_value(
+        &mut self,
+        graph: &Conditions<'_>,
+        block: &IrBlock,
+        index: usize,
+    ) -> Option<String> {
+        let Arm64Effect::Compute {
+            operator: operator @ ("adc" | "sbc"),
+            operands,
+            width,
+            sets_flags: false,
+            ..
+        } = block.operations[index].arm64_effect.as_ref()?
+        else {
+            return None;
+        };
+        let [left, right, _] = operands.as_slice() else {
+            return None;
+        };
+        let condition = if *operator == "adc" { "hs" } else { "lo" };
+        let predicate = graph.recover(self, block, index, condition)?;
+        self.folded_assignments.extend(predicate.sources);
+        Some(super::carry_expression(
+            operator,
+            &self.operand(left, *width),
+            &self.operand(right, *width),
+            &format!("({})", predicate.expression),
+        ))
+    }
+
     pub(super) fn conditional_value(
         &mut self,
         graph: &Conditions<'_>,

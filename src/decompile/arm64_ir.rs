@@ -247,7 +247,7 @@ fn width(word: u32) -> u8 {
 }
 
 pub(super) fn lift(instruction: &Instruction) -> Option<Arm64Effect> {
-    use Arm64Operand::Immediate;
+    use Arm64Operand::{Condition, Immediate};
 
     if instruction.flow != Flow::Next {
         return None;
@@ -383,6 +383,13 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Arm64Effect> {
             };
             Some(add_sub(dst, left, right, width, word))
         }
+        ValueOp::Carry(op) => Some(Arm64Effect::Compute {
+            destination: Arm64Register::general(op.dst),
+            width,
+            operator: if op.subtract { "sbc" } else { "adc" },
+            operands: vec![reg(op.left), reg(op.right), Condition { condition: "hs" }],
+            sets_flags: op.flags,
+        }),
         ValueOp::ConditionalCompare(compare) => Some(Arm64Effect::ConditionalCompare {
             width,
             subtract: compare.subtract,

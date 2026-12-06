@@ -174,6 +174,19 @@ impl State {
                 }
                 self.set(dst, value.map(|(value, _)| value));
             }
+            ValueOp::Carry(op) => {
+                let value = self
+                    .get(op.left)
+                    .zip(self.get(op.right))
+                    .zip(self.nzcv)
+                    .map(|((left, right), flags)| {
+                        add_with_carry(left, right, op.wide, op.subtract, flags & 2 != 0)
+                    });
+                if op.flags {
+                    self.nzcv = value.map(|(_, flags)| flags);
+                }
+                self.set(op.dst, value.map(|(value, _)| value));
+            }
             ValueOp::ConditionalCompare(compare) => {
                 let evaluate = || {
                     let left = self.get(compare.left)?;
@@ -258,27 +271,18 @@ fn truncate(value: u64, wide: bool) -> u64 {
 }
 
 fn add_sub(left: u64, right: u64, wide: bool, subtract: bool) -> (u64, u8) {
+    add_with_carry(left, right, wide, subtract, subtract)
+}
+
+fn add_with_carry(left: u64, right: u64, wide: bool, subtract: bool, carry: bool) -> (u64, u8) {
     let left = truncate(left, wide);
-    let right = truncate(right, wide);
-    let value = truncate(
-        if subtract {
-            left.wrapping_sub(right)
-        } else {
-            left.wrapping_add(right)
-        },
-        wide,
-    );
-    let sign = if wide { 1 << 63 } else { 1 << 31 };
-    let carry = if subtract {
-        left >= right
-    } else {
-        value < left
-    };
-    let overflow = if subtract {
-        (left ^ right) & (left ^ value) & sign != 0
-    } else {
-        !(left ^ right) & (left ^ value) & sign != 0
-    };
+    let right = truncate(if subtract { !right } else { right }, wide);
+    let sum = u128::from(left) + u128::from(right) + u128::from(carry);
+    let value = truncate(sum as u64, wide);
+    let width = if wide { 64 } else { 32 };
+    let sign = 1 << (width - 1);
+    let carry = sum >> width != 0;
+    let overflow = !(left ^ right) & (left ^ value) & sign != 0;
     let nzcv = (u8::from(value & sign != 0) << 3)
         | (u8::from(value == 0) << 2)
         | (u8::from(carry) << 1)
@@ -426,6 +430,26 @@ mod tests {
         assert_eq!(proven_returns(&words), Some(BTreeSet::from([17])));
         words[1] = 0x7100_201f; // cmp w0, #8
         assert_eq!(proven_returns(&words), Some(BTreeSet::from([23])));
+    }
+
+    #[test]
+    fn carry_arithmetic_follows_incoming_and_outgoing_flags() {
+        let mut words = [
+            0x1280_0000, // mov w0, #-1
+            0x6b00_001f, // cmp w0, w0 (C = 1)
+            0x3a1f_0000, // adcs w0, w0, wzr (result = 0, C = 1)
+            0x1a1f_0000, // adc w0, w0, wzr (result = 1)
+            0xd65f_03c0, // ret
+        ];
+        assert_eq!(proven_returns(&words), Some(BTreeSet::from([1])));
+        words[1] = 0x3100_001f; // cmn w0, #0 (C = 0)
+        assert_eq!(proven_returns(&words), Some(BTreeSet::from([u32::MAX])));
+        words[2] = 0x7a00_03e0; // ngcs w0, w0 (result = 0, C = 0)
+        assert_eq!(proven_returns(&words), Some(BTreeSet::from([0])));
+        words[1] = 0x6b00_001f; // cmp w0, w0 (C = 1, so ngcs gives 1)
+        assert_eq!(proven_returns(&words), Some(BTreeSet::from([1])));
+        words[1] = 0xd503_201f; // nop leaves the incoming C unknown
+        assert_eq!(proven_returns(&words), None);
     }
 
     #[test]

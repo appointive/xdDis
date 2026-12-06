@@ -104,6 +104,90 @@ fn aarch64_c_fuses_boolean_sign_extraction_into_a_mask() {
 }
 
 #[test]
+fn aarch64_carries_are_explicit_in_disassembly_ir_and_c() {
+    let words = [
+        0x6b05_009f, // cmp w4, w5
+        0x3a01_0000, // adcs w0, w0, w1
+        0x1a1f_0000, // adc w0, w0, wzr
+        0xda02_0023, // sbc x3, x1, x2
+        0x7a02_03e3, // ngcs w3, w2
+        0xda02_03e0, // ngc x0, x2
+        0xd65f_03c0, // ret
+    ];
+    with_arm64(&words, |report| {
+        for (index, expected) in [
+            "adcs w0, w0, w1",
+            "adc w0, w0, wzr",
+            "sbc x3, x1, x2",
+            "ngcs w3, w2",
+            "ngc x0, x2",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                report.instructions[&(BASE + 4 + 4 * index as u64)].text,
+                expected
+            );
+        }
+    });
+    let ir = arm64_ir(&words);
+    let adcs = &ir.blocks[0].operations[1];
+    assert!(matches!(
+        &adcs.arm64_effect,
+        Some(Arm64Effect::Compute { width: 32, operator: "adc", sets_flags: true, operands, .. })
+            if matches!(operands[2], Arm64Operand::Condition { condition: "hs" })
+    ));
+    assert_eq!(adcs.text, "w0, nzcv = adc_flags.32 w0, w1, nzcv.hs");
+    let c = arm64_c(&words).to_string();
+    let snapshot = c.find("uint32_t carry_4004 = __nzcv_hs(nzcv);").unwrap();
+    let flags = c.find("nzcv = __adc_flags32(").unwrap();
+    let result = c.find("+ carry_4004)").unwrap();
+    assert!(snapshot < flags && flags < result, "{c}");
+    assert!(
+        !c.contains("__arm64_read_nzcv()") && !c.contains("__asm"),
+        "{c}"
+    );
+
+    let c = arm64_c(&[0x9a01_0000, 0xd65f_03c0]).to_string(); // adc x0, x0, x1; ret
+    assert!(c.contains("uint32_t nzcv = __arm64_read_nzcv();"), "{c}");
+    assert!(
+        c.contains("return (result + arg_1 + __nzcv_hs(nzcv));"),
+        "{c}"
+    );
+}
+
+#[test]
+fn aarch64_c_folds_carry_and_borrow_only_when_inputs_survive() {
+    let c = arm64_c(&[
+        0xab01_0042, // adds x2, x2, x1
+        0x9a04_0060, // adc x0, x3, x4
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(c.contains("+ (x2 < arg_1)"), "{c}");
+    assert!(!c.contains("nzcv"), "{c}");
+
+    let c = arm64_c(&[
+        0xeb01_0048, // subs x8, x2, x1
+        0xda04_0060, // sbc x0, x3, x4
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(c.contains("- (arg_2 < arg_1)"), "{c}");
+    assert!(!c.contains("nzcv"), "{c}");
+
+    let c = arm64_c(&[
+        0xeb01_0042, // subs x2, x2, x1
+        0xda04_0060, // sbc x0, x3, x4
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(c.contains("nzcv = __sub_flags64(x2, arg_1);"), "{c}");
+    assert!(c.contains("- !__nzcv_hs(nzcv)"), "{c}");
+}
+
+#[test]
 fn aarch64_conditional_compares_decode_and_fold_integer_guards() {
     let both = [
         0xeb01_001f, // cmp x0, x1

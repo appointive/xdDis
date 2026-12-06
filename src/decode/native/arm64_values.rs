@@ -463,6 +463,29 @@ impl Unary {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct CarryArithmetic {
+    pub(crate) dst: u8,
+    pub(crate) left: u8,
+    pub(crate) right: u8,
+    pub(crate) wide: bool,
+    pub(crate) subtract: bool,
+    pub(crate) flags: bool,
+}
+
+impl CarryArithmetic {
+    pub(crate) fn decode(word: u32) -> Option<Self> {
+        (word & 0x1fe0_fc00 == 0x1a00_0000).then(|| Self {
+            dst: bits(word, 0, 5) as u8,
+            left: bits(word, 5, 5) as u8,
+            right: bits(word, 16, 5) as u8,
+            wide: word >> 31 != 0,
+            subtract: bits(word, 30, 1) != 0,
+            flags: bits(word, 29, 1) != 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum ValueOp {
     Preserve,
     Clobber(u32),
@@ -489,6 +512,7 @@ pub(crate) enum ValueOp {
         sub: bool,
         flags: bool,
     },
+    Carry(CarryArithmetic),
     ConditionalCompare(ConditionalCompare),
     ShiftRight {
         dst: u8,
@@ -567,6 +591,7 @@ impl ValueOp {
             | Self::Extract { dst, .. }
             | Self::Unary { dst, .. } => register_mask(dst),
             Self::AddSub { dst, flags, .. } => register_mask(dst) | if flags { FLAGS } else { 0 },
+            Self::Carry(op) => register_mask(op.dst) | if op.flags { FLAGS } else { 0 },
             Self::ConditionalCompare(_) => FLAGS,
             Self::Logic { dst, op, .. } => register_mask(dst) | if op == 3 { FLAGS } else { 0 },
             Self::Multiply(multiply) => register_mask(multiply.dst),
@@ -621,6 +646,7 @@ impl ValueOp {
                 left, right, shift, ..
             } => register_mask(right) | if shift == 0 { 0 } else { register_mask(left) },
             Self::AddSub { left, right, .. } => register_mask(left) | offset_mask(right),
+            Self::Carry(op) => FLAGS | register_mask(op.left) | register_mask(op.right),
             Self::ConditionalCompare(compare) => {
                 let right = match compare.right {
                     CompareOperand::Register(register) => register_mask(register),
@@ -649,6 +675,9 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
     };
     if let Some(compare) = self::ConditionalCompare::decode(word) {
         return ConditionalCompare(compare);
+    }
+    if let Some(op) = CarryArithmetic::decode(word) {
+        return Carry(op);
     }
     let dst = bits(word, 0, 5) as u8;
     let src = bits(word, 5, 5) as u8;

@@ -237,6 +237,12 @@ impl Arm64AddressTracker {
             }
         } else if word & 0x1f80_0000 == 0x1280_0000 {
             None
+        } else if let Some(op) = super::arm64_values::CarryArithmetic::decode(word) {
+            if let Some(value) = self.registers.get_mut(usize::from(op.dst)) {
+                *value = None;
+                self.written |= 1 << op.dst;
+            }
+            None
         } else {
             match word {
                 0xd503_201f | 0xd503_245f | 0xd503_249f | 0xd503_24df => {}

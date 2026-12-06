@@ -103,8 +103,25 @@ pub(super) fn decompile(
     let mut disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
     disposable.append(&mut printer.folded_assignments);
     let track_loops = recovered.is_empty() && ir.blocks.iter().any(loops::may_have_loops);
+    let has_carry = ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            matches!(
+                op.arm64_effect,
+                Some(Arm64Effect::Compute {
+                    operator: "adc" | "sbc",
+                    ..
+                })
+            )
+        });
     let (incoming_reads, live_in) =
-        printer.prune_machine_reads(&mut blocks, &disposable, entry, track_loops);
+        printer.prune_machine_reads(&mut blocks, &disposable, entry, track_loops || has_carry);
+    let entry_flags = has_carry
+        && live_in
+            .get(&entry)
+            .is_some_and(|bits| bits & machine_reads::FLAGS != 0);
     printer.prune_machine_reads(&mut recovered, &disposable, entry, false);
     let incoming_reads = if recovered.is_empty() {
         incoming_reads
@@ -170,6 +187,7 @@ pub(super) fn decompile(
         &mut text,
         blocks.values().chain(recovered.values()),
         incoming_reads,
+        entry_flags,
     );
     let (recovered_lines, uses_goto) = text.native_body(entry, &blocks, &recovered);
     text.line(None, "}");
@@ -667,6 +685,7 @@ impl<'a> Printer<'a> {
         text: &mut Writer,
         blocks: impl Iterator<Item = &'b Block> + Clone,
         incoming_reads: u128,
+        entry_flags: bool,
     ) -> Vec<Variable> {
         let uses = |name: &str| {
             blocks.clone().any(|block| {
@@ -715,7 +734,12 @@ impl<'a> Printer<'a> {
             }
         }
         if self.keep_flags && uses("nzcv") {
-            text.indented(1, None, "uint32_t nzcv;");
+            let initializer = if entry_flags {
+                " = __arm64_read_nzcv()"
+            } else {
+                ""
+            };
+            text.indented(1, None, format!("uint32_t nzcv{initializer};"));
         }
         for (offset, width) in &self.frame.local_slots {
             let name = self.frame.slots[&(*offset, *width)].clone();
@@ -775,6 +799,7 @@ impl<'a> Printer<'a> {
             }
             let folded_value = self
                 .conditional_value(conditions, block, index)
+                .or_else(|| self.carry_value(conditions, block, index))
                 .or_else(|| {
                     let preceding = &block.operations[index.checked_sub(1)?];
                     self.fold_boolean_mask(preceding, operation, &mut body)
@@ -934,11 +959,20 @@ impl<'a> Printer<'a> {
                 if *destination == Register::StackPointer && self.frame.hide_sp {
                     return;
                 }
-                let args: Vec<_> = operands
+                let mut args: Vec<_> = operands
                     .iter()
                     .map(|operand| self.operand(operand, *width))
                     .collect();
                 if *sets_flags && self.keep_flags {
+                    // Both outputs read the incoming carry, even when NZCV is overwritten.
+                    if *destination != Register::Zero
+                        && matches!(*operator, "adc" | "sbc")
+                        && let [_, _, carry] = args.as_mut_slice()
+                    {
+                        let name = format!("carry_{address:x}");
+                        push(body, address, format!("uint32_t {name} = {carry};"));
+                        *carry = name;
+                    }
                     push(
                         body,
                         address,
@@ -1729,6 +1763,8 @@ fn compute(operator: &str, width: u8, args: &[String]) -> String {
             };
             format!("{left} {op} {right}")
         }
+        ("adc", [left, right, carry]) => carry_expression("adc", left, right, carry),
+        ("sbc", [left, right, carry]) => carry_expression("sbc", left, right, &format!("!{carry}")),
         ("lsl" | "lsr" | "asr" | "ror", [left, right]) => {
             let shift = if bits::immediate(right).is_some() {
                 right.clone()
@@ -1760,6 +1796,15 @@ fn compute(operator: &str, width: u8, args: &[String]) -> String {
             format!("{condition} ? {left} : {other}")
         }
         _ => format!("__{operator}{width}({})", args.join(", ")),
+    }
+}
+
+fn carry_expression(operator: &str, left: &str, right: &str, bit: &str) -> String {
+    let op = if operator == "adc" { '+' } else { '-' };
+    if right == "0" {
+        format!("({left} {op} {bit})")
+    } else {
+        format!("({left} {op} {right} {op} {bit})")
     }
 }
 
@@ -1811,6 +1856,7 @@ fn reserved_name(name: &str) -> bool {
         || name.starts_with("vec_arg_")
         || name.starts_with("local_")
         || name.starts_with("switch_")
+        || name.starts_with("carry_")
         || name.starts_with("pair_")
         || name.starts_with("__")
         || name

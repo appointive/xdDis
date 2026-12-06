@@ -599,6 +599,7 @@ impl Dispatch<'_, '_, '_> {
 fn zero_extending_write(operation: ValueOp, index: u8) -> bool {
     match operation {
         ValueOp::Constant { value, .. } => value <= u64::from(u32::MAX),
+        ValueOp::Carry(op) => !op.wide,
         ValueOp::Copy { wide, .. }
         | ValueOp::MovePart { wide, .. }
         | ValueOp::ShiftRight { wide, .. }

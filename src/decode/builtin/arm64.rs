@@ -2,8 +2,8 @@ use super::{Decoded, bits, immediate, signed, signed_immediate};
 use crate::decode::{
     Flow,
     arm64_values::{
-        CONDITIONS, CompareOperand, ConditionalCompare, Multiply, Product, Shift, Unary,
-        logical_register, multiply, register_binary, shifted_add_sub,
+        CONDITIONS, CarryArithmetic, CompareOperand, ConditionalCompare, Multiply, Product, Shift,
+        Unary, logical_register, multiply, register_binary, shifted_add_sub,
     },
     native::arm64 as semantics,
     render::arm64::system,
@@ -213,6 +213,19 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
             reg(rd, wide, false),
             reg(rn, wide, false),
             reg(rm, wide, false)
+        )));
+    }
+    if let Some(op) = CarryArithmetic::decode(word) {
+        let destination = reg(u32::from(op.dst), op.wide, false);
+        let right = reg(u32::from(op.right), op.wide, false);
+        let suffix = if op.flags { "s" } else { "" };
+        if op.subtract && op.left == 31 {
+            return Some(next(format!("ngc{suffix} {destination}, {right}")));
+        }
+        let name = if op.subtract { "sbc" } else { "adc" };
+        let left = reg(u32::from(op.left), op.wide, false);
+        return Some(next(format!(
+            "{name}{suffix} {destination}, {left}, {right}"
         )));
     }
     if let Some(compare) = ConditionalCompare::decode(word) {
