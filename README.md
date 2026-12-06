@@ -195,6 +195,8 @@ The AArch64 C view expands signed and unsigned bitfield moves, insertions, and r
 
 AArch64 disassembly and IR cover 32-bit and 64-bit `ADC`, `ADCS`, `SBC`, and `SBCS`, including the `NGC` and `NGCS` aliases. The C view renders additions and subtractions across multiple registers as arithmetic. It folds a carry or borrow into an unsigned comparison when the required values are still available and preserves NZCV when later instructions need it.
 
+AArch64 ordering comparisons across multiple registers can also appear directly in C. For example, a 128-bit unsigned comparison can become `a_hi < b_hi || (a_hi == b_hi && a_lo < b_lo)`. Signed comparisons apply the sign to the high word and compare lower words as unsigned. This recovery works for Boolean results and branches.
+
 For fixed AArch64 call frames, the C view can omit verified register saves, frame setup, and stack adjustments. It can place outgoing constants in the call expression and represent independently written outgoing arguments as C variables. The renderer keeps explicit memory when an alias may escape or when code reads a stack area that a callee may overwrite. The disassembly and IR retain the underlying instructions.
 
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.

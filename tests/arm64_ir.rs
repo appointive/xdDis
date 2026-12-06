@@ -188,6 +188,105 @@ fn aarch64_c_folds_carry_and_borrow_only_when_inputs_survive() {
 }
 
 #[test]
+fn aarch64_recovers_wide_ordering_from_borrow_chains() {
+    for (select, high, low) in [
+        (0x1a9f_27e0, "arg_1 < arg_3", "result < arg_2"), // cset w0, lo
+        (0x1a9f_37e0, "arg_1 > arg_3", "result >= arg_2"), // cset w0, hs
+        (
+            0x1a9f_a7e0,
+            "(int64_t)(arg_1) < (int64_t)(arg_3)",
+            "result < arg_2",
+        ), // cset w0, lt
+        (
+            0x1a9f_b7e0,
+            "(int64_t)(arg_1) > (int64_t)(arg_3)",
+            "result >= arg_2",
+        ), // cset w0, ge
+    ] {
+        let c = arm64_c(&[
+            0xeb02_001f, // cmp x0, x2
+            0xfa03_003f, // sbcs xzr, x1, x3
+            select,
+            0xd65f_03c0, // ret
+        ])
+        .to_string();
+        let condition = format!("({high}) || ((arg_1 == arg_3) && ({low}))");
+        assert!(c.contains(&condition) && !c.contains("nzcv"), "{c}");
+    }
+
+    let c = arm64_c(&[
+        0x6b02_001f, // cmp w0, w2
+        0x7a03_003f, // sbcs wzr, w1, w3
+        0x5400_006b, // b.lt less
+        0x5280_0000, // mov w0, #0
+        0xd65f_03c0, // ret
+        0x5280_0020, // mov w0, #1
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(c.contains("(int32_t)(arg_1) < (int32_t)(arg_3)"), "{c}");
+    assert!(c.contains("(arg_1 == arg_3) && (result < arg_2)"), "{c}");
+    assert!(!c.contains("nzcv"), "{c}");
+}
+
+#[test]
+fn aarch64_wide_ordering_preserves_live_flags_and_overwritten_inputs() {
+    let c = arm64_c(&[
+        0xeb02_001f, // cmp x0, x2
+        0xfa03_003f, // sbcs xzr, x1, x3
+        0x1a9f_27e4, // cset w4, lo
+        0x1a9f_17e0, // cset w0, eq: tests Z of the high subtraction only
+        0x2a04_0400, // orr w0, w0, w4, lsl #1
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(c.contains("((arg_1 == arg_3) && (result < arg_2))"), "{c}");
+    assert!(
+        c.contains("__sbc_flags64") && c.contains("__nzcv_eq(nzcv)"),
+        "{c}"
+    );
+
+    for changed in [
+        [0xeb02_001f, 0x91000400, 0xfa03_003f], // cmp; add x0, x0, #1; sbcs
+        [0xeb02_001f, 0xfa03_003f, 0x91000421], // cmp; sbcs; add x1, x1, #1
+        [0xeb02_001f, 0xfa03_0021, 0xd503201f], // cmp; sbcs x1, x1, x3; nop
+    ] {
+        let c =
+            arm64_c(&[changed[0], changed[1], changed[2], 0x1a9f_a7e0, 0xd65f_03c0]).to_string();
+        assert!(
+            c.contains("__sbc_flags64") && c.contains("__nzcv_lt(nzcv)"),
+            "{c}"
+        );
+    }
+}
+
+#[test]
+fn aarch64_wide_ordering_requires_the_same_borrow_at_control_flow_joins() {
+    let mut words = [
+        0xeb02_001f, // cmp x0, x2
+        0x3400_0064, // cbz w4, join
+        0x9100_04a5, // add x5, x5, #1
+        0x1400_0001, // b join
+        0xfa03_003f, // sbcs xzr, x1, x3
+        0x1a9f_27e0, // cset w0, lo
+        0xd65f_03c0, // ret
+    ];
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains("(arg_1 < arg_3) || ((arg_1 == arg_3) && (result < arg_2))"),
+        "{c}"
+    );
+    assert!(!c.contains("nzcv"), "{c}");
+
+    words[2] = 0x9100_0400; // add x0, x0, #1, so only one path retains the low input
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains("__sbc_flags64") && c.contains("__nzcv_lo(nzcv)"),
+        "{c}"
+    );
+}
+
+#[test]
 fn aarch64_conditional_compares_decode_and_fold_integer_guards() {
     let both = [
         0xeb01_001f, // cmp x0, x1

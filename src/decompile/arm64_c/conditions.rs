@@ -74,7 +74,7 @@ impl Search<'_, '_, '_> {
         self.remaining = self.remaining.checked_sub(1)?;
         let mut comparisons = Vec::new();
         let mut base = None;
-        for operation in operations.iter().rev() {
+        for (index, operation) in operations.iter().enumerate().rev() {
             self.remaining = self.remaining.checked_sub(1)?;
             match operation.arm64_effect.as_ref()? {
                 Arm64Effect::ConditionalCompare {
@@ -123,6 +123,42 @@ impl Search<'_, '_, '_> {
                             .comparison_test(*width, operator, left, right, condition),
                         sources: BTreeSet::from([operation.address]),
                     });
+                    break;
+                }
+                Arm64Effect::Compute {
+                    destination,
+                    width,
+                    operator: "sbc",
+                    operands,
+                    sets_flags: true,
+                } => {
+                    // SBCS describes the ordering of the high words with the incoming
+                    // borrow as a tiebreaker. Z only describes this instruction's result.
+                    let (relation, signed, low_condition) = match condition {
+                        "lo" => ("<", false, "lo"),
+                        "hs" => (">", false, "hs"),
+                        "lt" => ("<", true, "lo"),
+                        "ge" => (">", true, "hs"),
+                        _ => return None,
+                    };
+                    let [left, right, Arm64Operand::Condition { condition: "hs" }] =
+                        operands.as_slice()
+                    else {
+                        return None;
+                    };
+                    let changed = overwritten | register_mask(*destination);
+                    if (operand_mask(left) | operand_mask(right)) & changed != 0 {
+                        return None;
+                    }
+                    let mut low =
+                        self.before(block, &operations[..index], low_condition, changed)?;
+                    let high = self
+                        .printer
+                        .subtract_test(*width, left, right, relation, signed);
+                    let equal = self.printer.subtract_test(*width, left, right, "==", false);
+                    low.expression = format!("({high}) || (({equal}) && ({}))", low.expression);
+                    low.sources.insert(operation.address);
+                    base = Some(low);
                     break;
                 }
                 Arm64Effect::Compute {
