@@ -158,15 +158,110 @@ pub(crate) fn register_binary(word: u32) -> Option<&'static str> {
 }
 
 pub(crate) enum Bitfield {
-    Extract {
-        right: u8,
-        shift: u32,
-    },
-    Move {
-        operation: u32,
-        rotate: u32,
-        end: u32,
-    },
+    Extract { right: u8, shift: u32 },
+    Move(BitfieldMove),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BitfieldKind {
+    Signed,
+    Insert,
+    Unsigned,
+}
+
+impl BitfieldKind {
+    pub(crate) fn from_operator(operator: &str) -> Option<Self> {
+        Some(match operator {
+            "sbfm" => Self::Signed,
+            "bfm" => Self::Insert,
+            "ubfm" => Self::Unsigned,
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn operator(self) -> &'static str {
+        match self {
+            Self::Signed => "sbfm",
+            Self::Insert => "bfm",
+            Self::Unsigned => "ubfm",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct BitfieldMove {
+    pub(crate) kind: BitfieldKind,
+    pub(crate) width: u8,
+    pub(crate) rotate: u8,
+    pub(crate) end: u8,
+}
+
+pub(crate) struct BitfieldRange {
+    pub(crate) source_lsb: u8,
+    pub(crate) destination_lsb: u8,
+    pub(crate) count: u8,
+}
+
+impl BitfieldMove {
+    pub(crate) fn new(kind: BitfieldKind, width: u8, rotate: u8, end: u8) -> Option<Self> {
+        (matches!(width, 32 | 64) && rotate < width && end < width).then_some(Self {
+            kind,
+            width,
+            rotate,
+            end,
+        })
+    }
+
+    pub(crate) fn range(self) -> BitfieldRange {
+        if self.rotate <= self.end {
+            BitfieldRange {
+                source_lsb: self.rotate,
+                destination_lsb: 0,
+                count: self.end - self.rotate + 1,
+            }
+        } else {
+            BitfieldRange {
+                source_lsb: 0,
+                destination_lsb: self.width - self.rotate,
+                count: self.end + 1,
+            }
+        }
+    }
+
+    pub(crate) fn reads_destination(self) -> bool {
+        self.kind == BitfieldKind::Insert && self.range().count != self.width
+    }
+
+    pub(crate) fn evaluate(self, old_destination: u64, source: u64) -> u64 {
+        let range = self.range();
+        let mask = low_bits(range.count);
+        let bits = (source >> range.source_lsb) & mask;
+        let result = match self.kind {
+            BitfieldKind::Signed => {
+                let sign = 1 << (range.count - 1);
+                (bits ^ sign).wrapping_sub(sign) << range.destination_lsb
+            }
+            BitfieldKind::Unsigned => bits << range.destination_lsb,
+            BitfieldKind::Insert => {
+                (old_destination & !(mask << range.destination_lsb))
+                    | (bits << range.destination_lsb)
+            }
+        };
+        result & low_bits(self.width)
+    }
+}
+
+pub(crate) fn low_bits(count: u8) -> u64 {
+    u64::MAX >> (64 - count)
+}
+
+pub(crate) fn extract_pair(width: u8, shift: u8, left: u64, right: u64) -> u64 {
+    let mask = low_bits(width);
+    if shift == 0 {
+        right & mask
+    } else {
+        (((right & mask) >> shift) | (left << (width - shift))) & mask
+    }
 }
 
 pub(crate) fn bitfield(word: u32) -> Option<Bitfield> {
@@ -178,9 +273,9 @@ pub(crate) fn bitfield(word: u32) -> Option<Bitfield> {
     if bits(word, 22, 1) != wide {
         return None;
     }
-    let width = 32 << wide;
+    let width = 32u8 << wide;
     let end = bits(word, 10, 6);
-    if end >= width {
+    if end >= u32::from(width) {
         return None;
     }
     if extract {
@@ -189,13 +284,13 @@ pub(crate) fn bitfield(word: u32) -> Option<Bitfield> {
             shift: end,
         });
     }
-    let rotate = bits(word, 16, 6);
-    let operation = bits(word, 29, 2);
-    (rotate < width && operation < 3).then_some(Bitfield::Move {
-        operation,
-        rotate,
-        end,
-    })
+    let kind = match bits(word, 29, 2) {
+        0 => BitfieldKind::Signed,
+        1 => BitfieldKind::Insert,
+        2 => BitfieldKind::Unsigned,
+        _ => return None,
+    };
+    BitfieldMove::new(kind, width, bits(word, 16, 6) as u8, end as u8).map(Bitfield::Move)
 }
 
 #[derive(Clone, Copy)]
@@ -401,6 +496,18 @@ pub(crate) enum ValueOp {
         shift: u8,
         wide: bool,
     },
+    Bitfield {
+        dst: u8,
+        src: u8,
+        field: BitfieldMove,
+    },
+    Extract {
+        dst: u8,
+        left: u8,
+        right: u8,
+        shift: u8,
+        wide: bool,
+    },
     Logic {
         dst: u8,
         src: u8,
@@ -456,6 +563,8 @@ impl ValueOp {
             | Self::Copy { dst, .. }
             | Self::MovePart { dst, .. }
             | Self::ShiftRight { dst, .. }
+            | Self::Bitfield { dst, .. }
+            | Self::Extract { dst, .. }
             | Self::Unary { dst, .. } => register_mask(dst),
             Self::AddSub { dst, flags, .. } => register_mask(dst) | if flags { FLAGS } else { 0 },
             Self::ConditionalCompare(_) => FLAGS,
@@ -500,6 +609,17 @@ impl ValueOp {
                     | multiply.accumulator.map_or(0, register_mask)
             }
             Self::MovePart { dst, .. } => register_mask(dst),
+            Self::Bitfield { dst, src, field } => {
+                register_mask(src)
+                    | if field.reads_destination() {
+                        register_mask(dst)
+                    } else {
+                        0
+                    }
+            }
+            Self::Extract {
+                left, right, shift, ..
+            } => register_mask(right) | if shift == 0 { 0 } else { register_mask(left) },
             Self::AddSub { left, right, .. } => register_mask(left) | offset_mask(right),
             Self::ConditionalCompare(compare) => {
                 let right = match compare.right {
@@ -628,16 +748,26 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
             flags,
         };
     }
-    if word & 0x7f80_0000 == 0x5300_0000
-        && bits(word, 22, 1) == u32::from(wide)
-        && bits(word, 10, 6) == if wide { 63 } else { 31 }
-        && (wide || bits(word, 16, 6) < 32)
-    {
-        return ShiftRight {
-            dst,
-            src,
-            shift: bits(word, 16, 6) as u8,
-            wide,
+    if let Some(field) = bitfield(word) {
+        return match field {
+            self::Bitfield::Move(field)
+                if field.kind == BitfieldKind::Unsigned && field.end == field.width - 1 =>
+            {
+                ShiftRight {
+                    dst,
+                    src,
+                    shift: field.rotate,
+                    wide,
+                }
+            }
+            self::Bitfield::Move(field) => Bitfield { dst, src, field },
+            self::Bitfield::Extract { right, shift } => Extract {
+                dst,
+                left: src,
+                right,
+                shift: shift as u8,
+                wide,
+            },
         };
     }
     let bytes = 1 << bits(word, 30, 2);
@@ -672,8 +802,7 @@ pub(crate) fn value_op(instruction: &Instruction) -> ValueOp {
         }
         return Clobber(writes);
     }
-    if word & 0x1f80_0000 == 0x1300_0000
-        || word & 0x3fe0_0800 == 0x1a80_0000
+    if word & 0x3fe0_0800 == 0x1a80_0000
         || matches!(
             word & 0x7fe0_fc00,
             0x1ac0_0800 | 0x1ac0_0c00 | 0x1ac0_2000 | 0x1ac0_2400 | 0x1ac0_2800 | 0x1ac0_2c00

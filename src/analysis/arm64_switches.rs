@@ -602,9 +602,11 @@ fn zero_extending_write(operation: ValueOp, index: u8) -> bool {
         ValueOp::Copy { wide, .. }
         | ValueOp::MovePart { wide, .. }
         | ValueOp::ShiftRight { wide, .. }
+        | ValueOp::Extract { wide, .. }
         | ValueOp::AddSub { wide, .. }
         | ValueOp::Logic { wide, .. }
         | ValueOp::Unary { wide, .. } => !wide,
+        ValueOp::Bitfield { field, .. } => field.width == 32,
         ValueOp::Multiply(operation) => operation.product == Product::Word,
         ValueOp::Load {
             dst,

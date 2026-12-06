@@ -1,3 +1,4 @@
+mod bits;
 mod call;
 mod conditions;
 mod float;
@@ -100,7 +101,7 @@ pub(super) fn decompile(
         );
     }
     let mut disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
-    disposable.append(&mut printer.folded_flags);
+    disposable.append(&mut printer.folded_assignments);
     let track_loops = recovered.is_empty() && ir.blocks.iter().any(loops::may_have_loops);
     let (incoming_reads, live_in) =
         printer.prune_machine_reads(&mut blocks, &disposable, entry, track_loops);
@@ -283,7 +284,7 @@ struct Printer<'a> {
     opaque: usize,
     unresolved: usize,
     keep_flags: bool,
-    folded_flags: BTreeSet<u64>,
+    folded_assignments: BTreeSet<u64>,
 }
 
 impl<'a> Printer<'a> {
@@ -424,7 +425,7 @@ impl<'a> Printer<'a> {
             opaque: 0,
             unresolved: 0,
             keep_flags,
-            folded_flags: BTreeSet::new(),
+            folded_assignments: BTreeSet::new(),
         };
         if let Some((signature, layout)) = signature {
             for (parameter, argument) in signature.parameters.iter().zip(layout) {
@@ -772,8 +773,13 @@ impl<'a> Printer<'a> {
                     );
                 }
             }
-            let select = self.conditional_value(conditions, block, index);
-            self.statement(operation, &mut body, previous, select);
+            let folded_value = self
+                .conditional_value(conditions, block, index)
+                .or_else(|| {
+                    let preceding = &block.operations[index.checked_sub(1)?];
+                    self.fold_boolean_mask(preceding, operation, &mut body)
+                });
+            self.statement(operation, &mut body, previous, folded_value);
             previous = float::advance_comparison(previous, operation);
         }
         let mut exit = if let Some(call) = &block.terminator.arm64_call {
@@ -789,7 +795,7 @@ impl<'a> Printer<'a> {
             && let Some(predicate) = conditions.recover(self, block, block.operations.len(), tested)
         {
             *condition = predicate.expression;
-            self.folded_flags.extend(predicate.sources);
+            self.folded_assignments.extend(predicate.sources);
         }
         if self.frame.hide_sp {
             self.fold_scratch_updates(&mut body);
@@ -878,7 +884,7 @@ impl<'a> Printer<'a> {
         operation: &IrOperation,
         body: &mut Vec<Line>,
         previous: Option<super::Arm64FloatEffect>,
-        conditional_value: Option<String>,
+        folded_value: Option<String>,
     ) {
         let address = operation.address;
         if self.frame.omit_instructions.contains(&address) {
@@ -940,8 +946,7 @@ impl<'a> Printer<'a> {
                     );
                 }
                 if *destination != Register::Zero {
-                    let expr =
-                        conditional_value.unwrap_or_else(|| compute(operator, *width, &args));
+                    let expr = folded_value.unwrap_or_else(|| compute(operator, *width, &args));
                     self.assign(body, address, *destination, *width, expr);
                 }
             }
@@ -1702,6 +1707,15 @@ fn flag_test(condition: &str) -> String {
 }
 
 fn compute(operator: &str, width: u8, args: &[String]) -> String {
+    if let Some(value) = bits::bitfield(operator, width, args) {
+        return value;
+    }
+    if operator == "extr"
+        && let [left, right, shift] = args
+        && let Some(value) = bits::extract_pair(width, left, right, shift)
+    {
+        return value;
+    }
     match (operator, args) {
         ("copy" | "const", [value]) => value.clone(),
         ("addr", [value]) => format!("__image_address({value})"),
@@ -1716,7 +1730,7 @@ fn compute(operator: &str, width: u8, args: &[String]) -> String {
             format!("{left} {op} {right}")
         }
         ("lsl" | "lsr" | "asr" | "ror", [left, right]) => {
-            let shift = if right.bytes().all(|byte| byte.is_ascii_digit()) {
+            let shift = if bits::immediate(right).is_some() {
                 right.clone()
             } else {
                 format!("({right} & {})", width - 1)
@@ -1761,7 +1775,8 @@ fn shifted(operation: &str, width: u8, value: &str, amount: &str) -> String {
             false,
             &format!("{} >> {amount}", cast(width, true, value)),
         ),
-        _ => format!("__ror{width}({value}, {amount})"),
+        _ => bits::extract_pair(width, value, value, amount)
+            .unwrap_or_else(|| format!("__ror{width}({value}, {amount})")),
     }
 }
 

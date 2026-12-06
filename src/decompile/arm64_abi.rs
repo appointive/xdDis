@@ -1014,6 +1014,10 @@ impl State {
         use Arm64Operand::Immediate;
         use Value::{Constant, ImageAddress, Stack};
 
+        let constant = |operand| match self.register(plain_register(operand)?)? {
+            Constant(value) => Some(value),
+            _ => None,
+        };
         let value = match (operator, operands) {
             ("const", [Immediate { value }]) => Constant(*value),
             ("addr", [Immediate { value }]) => ImageAddress(*value),
@@ -1025,6 +1029,60 @@ impl State {
                 Constant((old & !mask) | value)
             }
             ("xor" | "sub", _) if zero_idiom(operator, operands) => Constant(0),
+            (
+                "bfm",
+                [
+                    destination,
+                    source,
+                    Immediate { value: rotate },
+                    Immediate { value: end },
+                ],
+            ) => {
+                let field = cpu::BitfieldMove::new(
+                    cpu::BitfieldKind::Insert,
+                    width,
+                    (*rotate).try_into().ok()?,
+                    (*end).try_into().ok()?,
+                )?;
+                Constant(field.evaluate(constant(destination)?, constant(source)?))
+            }
+            (
+                "sbfm" | "ubfm",
+                [
+                    source,
+                    Immediate { value: rotate },
+                    Immediate { value: end },
+                ],
+            ) => {
+                let field = cpu::BitfieldMove::new(
+                    cpu::BitfieldKind::from_operator(operator)?,
+                    width,
+                    (*rotate).try_into().ok()?,
+                    (*end).try_into().ok()?,
+                )?;
+                Constant(field.evaluate(0, constant(source)?))
+            }
+            ("extr", [left, right, Immediate { value: shift }]) if *shift < u64::from(width) => {
+                Constant(cpu::extract_pair(
+                    width,
+                    *shift as u8,
+                    constant(left)?,
+                    constant(right)?,
+                ))
+            }
+            ("lsl" | "lsr" | "asr" | "ror", [source, Immediate { value: shift }])
+                if *shift < u64::from(width) =>
+            {
+                let shift = *shift as u8;
+                let source = constant(source)? & cpu::low_bits(width);
+                Constant(match operator {
+                    "lsl" => source << shift,
+                    "lsr" => source >> shift,
+                    "asr" if width == 32 => ((source as i32) >> shift) as u32 as u64,
+                    "asr" => ((source as i64) >> shift) as u64,
+                    _ => cpu::extract_pair(width, shift, source, source),
+                })
+            }
             ("add" | "sub", [source, Immediate { value }]) => {
                 let offset = i64::try_from(*value).ok()?;
                 let offset = if operator == "sub" { -offset } else { offset };

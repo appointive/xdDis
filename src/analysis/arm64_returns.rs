@@ -4,7 +4,7 @@ use crate::{
         Flow, Instruction,
         arm64_values::{
             CALL_CLOBBERS, CompareOperand, FLAGS, Offset, ValueOp, condition_holds, extend,
-            register_mask, value_op, word,
+            extract_pair, register_mask, value_op, word,
         },
     },
     image::Image,
@@ -91,6 +91,33 @@ impl State {
                 self.set(
                     dst,
                     self.get(src).map(|value| truncate(value, wide) >> shift),
+                );
+            }
+            ValueOp::Bitfield { dst, src, field } => {
+                let old = if field.reads_destination() {
+                    self.get(dst)
+                } else {
+                    Some(0)
+                };
+                self.set(
+                    dst,
+                    old.zip(self.get(src))
+                        .map(|(old, src)| field.evaluate(old, src)),
+                );
+            }
+            ValueOp::Extract {
+                dst,
+                left,
+                right,
+                shift,
+                wide,
+            } => {
+                let left = if shift == 0 { Some(0) } else { self.get(left) };
+                let width = if wide { 64 } else { 32 };
+                self.set(
+                    dst,
+                    left.zip(self.get(right))
+                        .map(|(left, right)| extract_pair(width, shift, left, right)),
                 );
             }
             ValueOp::Logic {
@@ -377,6 +404,13 @@ mod tests {
     use super::*;
     use crate::{analysis::Options, image::Mode};
 
+    fn proven_returns(words: &[u32]) -> Option<BTreeSet<u32>> {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+        let report = super::super::analyze(&image, &[], Options::default()).unwrap();
+        values(&image, &report, 0x1000)
+    }
+
     #[test]
     fn conditional_compare_selects_the_proven_constant_return() {
         let mut words = [
@@ -389,14 +423,23 @@ mod tests {
             0x5280_0220,    // mov w0, #17
             0xd65f_03c0,    // ret
         ];
-        let render = |words: [u32; 8]| {
-            let bytes: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
-            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
-            let report = super::super::analyze(&image, &[], Options::default()).unwrap();
-            values(&image, &report, 0x1000)
-        };
-        assert_eq!(render(words), Some(BTreeSet::from([17])));
+        assert_eq!(proven_returns(&words), Some(BTreeSet::from([17])));
         words[1] = 0x7100_201f; // cmp w0, #8
-        assert_eq!(render(words), Some(BTreeSet::from([23])));
+        assert_eq!(proven_returns(&words), Some(BTreeSet::from([23])));
+    }
+
+    #[test]
+    fn bitfields_preserve_destination_bits_and_extract_zero_ignores_the_left_input() {
+        assert_eq!(
+            proven_returns(&[
+                0x5280_0aa0, // mov w0, #0x55
+                0x5280_1c01, // mov w1, #0xe0
+                0x1305_1c21, // sbfx w1, w1, #5, #3
+                0x3318_1c20, // bfi w0, w1, #8, #8
+                0x1380_0040, // extr w0, w2, w0, #0
+                0xd65f_03c0, // ret
+            ]),
+            Some(BTreeSet::from([0xff55]))
+        );
     }
 }

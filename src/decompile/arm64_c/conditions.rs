@@ -225,7 +225,7 @@ impl Printer<'_> {
         let expression = graph.recover(self, block, index, condition).map_or_else(
             || flag_test(condition),
             |predicate| {
-                self.folded_flags.extend(predicate.sources);
+                self.folded_assignments.extend(predicate.sources);
                 predicate.expression
             },
         );

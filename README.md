@@ -191,6 +191,8 @@ AArch64 disassembly and IR cover register and immediate `CCMP` and `CCMN` at bot
 
 The disassembly uses the standard `CSET`, `CSETM`, `CINC`, `CINV`, and `CNEG` aliases where applicable. The C view reuses proven integer comparisons for branches and conditional selections across flag-preserving instructions and matching control-flow joins. If an operand has changed or the incoming conditions differ, it keeps the saved NZCV value.
 
+The AArch64 C view expands signed and unsigned bitfield moves, insertions, and register-pair extracts into shifts and masks. It preserves untouched destination bits and recognizes the `CSET` followed by a one-bit signed extract that some compilers use to produce a full-width Boolean mask.
+
 For fixed AArch64 call frames, the C view can omit verified register saves, frame setup, and stack adjustments. It can place outgoing constants in the call expression and represent independently written outgoing arguments as C variables. The renderer keeps explicit memory when an alias may escape or when code reads a stack area that a callee may overwrite. The disassembly and IR retain the underlying instructions.
 
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.

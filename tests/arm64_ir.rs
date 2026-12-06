@@ -29,6 +29,81 @@ fn with_arm64<T>(words: &[u32], render: impl FnOnce(&Analysis) -> T) -> T {
 }
 
 #[test]
+fn aarch64_c_lowers_bitfield_moves_and_extract_pairs() {
+    for (word, expected) in [
+        (0xd368_cc00, "((result >> 40) & 0xfff)"), // ubfx x0, x0, #40, #12
+        (0x9368_bc00, "(((result >> 40) & 0xff) ^ 0x80) - 0x80"), // sbfx x0, x0, #40, #8
+        (0x1310_1000, "(((result & 0x1f) ^ 0x10) - 0x10) << 16"), // sbfiz w0, w0, #16, #5
+        (
+            0xb352_1c20,
+            "(result & 0xffc03fffffffffff) | ((arg_1 & 0xff) << 46)",
+        ), // bfi x0, x1, #46, #8
+        (0x3318_7c20, "(result & 0xffffff00) | (arg_1 >> 24)"), // bfxil w0, w1, #24, #8
+        (
+            0x93c2_ac20,
+            "((uint64_t)(arg_1) << 21) | ((uint64_t)(arg_2) >> 43)",
+        ), // extr x0, x1, x2, #43
+        (
+            0x93c0_ac00,
+            "((uint64_t)(result) << 21) | ((uint64_t)(result) >> 43)",
+        ), // ror x0, x0, #43
+    ] {
+        let c = arm64_c(&[word, 0xd65f_03c0]).to_string();
+        assert!(c.contains(expected), "{word:#010x}\n{c}");
+    }
+
+    let words = [
+        0x1382_0020, // extr w0, w1, w2, #0
+        0xd65f_03c0, // ret
+    ];
+    let ir = arm64_ir(&words);
+    assert_eq!(
+        ir.arm64_inputs,
+        [Arm64Input::Register {
+            register: 2,
+            width: 32,
+            first_use: BASE
+        }]
+    );
+    assert!(arm64_c(&words).to_string().contains("return arg_2;"));
+}
+
+#[test]
+fn aarch64_c_fuses_boolean_sign_extraction_into_a_mask() {
+    for (select, extract) in [
+        (0x1a9f_17e0, 0x9340_0000), // cset w0, eq; sbfx x0, x0, #0, #1
+        (0x1a9f_17e8, 0x9340_0100), // cset w8, eq; sbfx x0, x8, #0, #1
+    ] {
+        let c = arm64_c(&[
+            0x6b01_001f, // cmp w0, w1
+            0x7a47_1844, // ccmp w2, #7, #4, ne
+            select,
+            extract,
+            0xd65f_03c0, // ret
+        ])
+        .to_string();
+        assert!(
+            c.contains("|| (arg_2 == 7) ? 0xffffffffffffffff : 0"),
+            "{c}"
+        );
+        assert!(
+            !c.contains("& 0x1") && !c.contains("nzcv") && !c.contains("w8 ="),
+            "{c}"
+        );
+    }
+
+    let c = arm64_c(&[
+        0x6b01_001f, // cmp w0, w1
+        0x1a9f_17e0, // cset w0, eq
+        0x9340_0003, // sbfx x3, x0, #0, #1
+        0x8b00_0060, // add x0, x3, x0
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(c.contains("& 0x1") && !c.contains("nzcv"), "{c}");
+}
+
+#[test]
 fn aarch64_conditional_compares_decode_and_fold_integer_guards() {
     let both = [
         0xeb01_001f, // cmp x0, x1

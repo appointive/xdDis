@@ -285,7 +285,9 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Arm64Effect> {
         ));
     }
     if let Some(field) = cpu::bitfield(word) {
+        use cpu::BitfieldKind::{Insert, Signed, Unsigned};
         return Some(match field {
+            Bitfield::Extract { right, shift: 0 } => compute("copy", vec![reg(right)]),
             Bitfield::Extract { right, shift } if right == src => compute(
                 "ror",
                 vec![
@@ -305,50 +307,43 @@ pub(super) fn lift(instruction: &Instruction) -> Option<Arm64Effect> {
                     },
                 ],
             ),
-            Bitfield::Move {
-                operation: operation @ (0 | 2),
-                rotate,
-                end,
-            } if end + 1 == u32::from(width) => compute(
-                if operation == 0 { "asr" } else { "lsr" },
+            Bitfield::Move(field) if field.rotate == 0 && field.end == width - 1 => {
+                compute("copy", vec![reg(src)])
+            }
+            Bitfield::Move(field) if field.kind != Insert && field.end == width - 1 => compute(
+                if field.kind == Signed { "asr" } else { "lsr" },
                 vec![
                     reg(src),
                     Immediate {
-                        value: u64::from(rotate),
+                        value: u64::from(field.rotate),
                     },
                 ],
             ),
-            Bitfield::Move {
-                operation: 2,
-                rotate,
-                end,
-            } if end + 1 == rotate => compute(
-                "lsl",
-                vec![
-                    reg(src),
-                    Immediate {
-                        value: u64::from(width) - u64::from(rotate),
-                    },
-                ],
-            ),
-            Bitfield::Move {
-                operation,
-                rotate,
-                end,
-            } => {
+            Bitfield::Move(field) if field.kind == Unsigned && field.end + 1 == field.rotate => {
+                compute(
+                    "lsl",
+                    vec![
+                        reg(src),
+                        Immediate {
+                            value: u64::from(width - field.rotate),
+                        },
+                    ],
+                )
+            }
+            Bitfield::Move(field) => {
                 let mut operands = vec![
                     reg(src),
                     Immediate {
-                        value: u64::from(rotate),
+                        value: u64::from(field.rotate),
                     },
                     Immediate {
-                        value: u64::from(end),
+                        value: u64::from(field.end),
                     },
                 ];
-                if operation == 1 {
+                if field.reads_destination() {
                     operands.insert(0, reg(dst));
                 }
-                compute(["sbfm", "bfm", "ubfm"][operation as usize], operands)
+                compute(field.kind.operator(), operands)
             }
         });
     }
