@@ -176,7 +176,10 @@ pub(super) fn annotate(
             let instruction = &report.instructions[&operation.address];
             operation.arm64_sp_offset = state.sp_offset();
             operation.arm64_stack_access = state.stack_access(operation);
-            operation.arm64_argument_address = state.argument_address(operation);
+            (
+                operation.arm64_argument_address,
+                operation.arm64_argument_index,
+            ) = state.argument_address(operation);
             operation.arm64_frame_registers = state.frame_registers(operation);
             operation.arm64_redundant_float_store = operation
                 .arm64_float
@@ -249,12 +252,63 @@ pub(super) fn annotate(
 pub(super) struct ArgumentAddress {
     pub(super) register: u8,
     pub(super) offset: i64,
+    pub(super) index: Option<ScaledArgument>,
 }
 
 impl ArgumentAddress {
     fn displaced(self, offset: i64) -> Option<Self> {
         Some(Self {
             offset: self.offset.checked_add(offset)?,
+            ..self
+        })
+    }
+
+    pub(super) fn indexed(mut self, index: ScaledArgument) -> Option<Self> {
+        self.index = Some(match self.index {
+            None => index,
+            Some(existing) => existing.add(index)?,
+        });
+        Some(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum IndexWidth {
+    Full,
+    Signed(u8),
+    Unsigned(u8),
+}
+
+impl IndexWidth {
+    fn bits(self) -> u8 {
+        match self {
+            Self::Full => 64,
+            Self::Signed(bits) | Self::Unsigned(bits) => bits,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ScaledArgument {
+    pub(super) register: u8,
+    pub(super) width: IndexWidth,
+    pub(super) scale: u64,
+}
+
+impl ScaledArgument {
+    fn add(self, other: Self) -> Option<Self> {
+        if self.register != other.register || self.width != other.width {
+            return None;
+        }
+        Some(Self {
+            scale: self.scale.checked_add(other.scale)?,
+            ..self
+        })
+    }
+
+    fn scaled(self, factor: u64) -> Option<Self> {
+        Some(Self {
+            scale: self.scale.checked_mul(factor)?,
             ..self
         })
     }
@@ -265,6 +319,7 @@ enum Value {
     Constant(u64),
     ImageAddress(u64),
     Argument(ArgumentAddress),
+    Index(ScaledArgument),
     Stack(i64),
     EntrySaved(u8),
     EntryLink,
@@ -324,6 +379,7 @@ impl State {
             state.values[usize::from(register)] = Some(Value::Argument(ArgumentAddress {
                 register,
                 offset: 0,
+                index: None,
             }));
         }
         for index in 19..30 {
@@ -876,6 +932,7 @@ impl State {
             Some(
                 value @ (Value::Stack(_)
                 | Value::Argument(_)
+                | Value::Index(_)
                 | Value::EntrySaved(_)
                 | Value::EntryLink
                 | Value::SignedLink { .. }),
@@ -1038,6 +1095,11 @@ impl State {
         use Arm64Operand::Immediate;
         use Value::{Constant, ImageAddress, Stack};
 
+        if width == 64
+            && let Some(value) = self.indexed_arithmetic(operator, operands)
+        {
+            return Some(value);
+        }
         let constant = |operand| match self.register(plain_register(operand)?)? {
             Constant(value) => Some(value),
             _ => None,
@@ -1045,7 +1107,15 @@ impl State {
         let value = match (operator, operands) {
             ("const", [Immediate { value }]) => Constant(*value),
             ("addr", [Immediate { value }]) => ImageAddress(*value),
-            ("copy", [source]) => self.register(plain_register(source)?)?,
+            ("copy", [source]) => {
+                let register = plain_register(source)?;
+                if width == 32
+                    && let Some(index) = self.entry_index(register, IndexWidth::Unsigned(32))
+                {
+                    return Some(Value::Index(index));
+                }
+                self.register(register)?
+            }
             ("insert_mask", [source, Immediate { value: mask }, Immediate { value }]) => {
                 let Constant(old) = self.register(plain_register(source)?)? else {
                     return None;
@@ -1133,6 +1203,129 @@ impl State {
         }
     }
 
+    fn entry_index(&self, register: Arm64Register, width: IndexWidth) -> Option<ScaledArgument> {
+        match self.register(register)? {
+            Value::Argument(ArgumentAddress {
+                register,
+                offset: 0,
+                index: None,
+            }) => Some(ScaledArgument {
+                register,
+                width,
+                scale: 1,
+            }),
+            Value::Index(index) if width == IndexWidth::Full => Some(index),
+            Value::Index(index) if index.scale == 1 && index.width.bits() >= width.bits() => {
+                Some(ScaledArgument { width, ..index })
+            }
+            _ => None,
+        }
+    }
+
+    fn index_operand(&self, operand: &Arm64Operand) -> Option<ScaledArgument> {
+        let Arm64Operand::Register {
+            register,
+            width,
+            extension,
+            shift,
+            inverted: false,
+        } = *operand
+        else {
+            return None;
+        };
+        let width = match extension {
+            Some(extension) if extension.signed => IndexWidth::Signed(extension.from_width),
+            Some(extension) => IndexWidth::Unsigned(extension.from_width),
+            None if width == 64 => IndexWidth::Full,
+            _ => return None,
+        };
+        let factor = match shift {
+            None => 1,
+            Some(shift) if shift.operation == "lsl" => 1u64.checked_shl(u32::from(shift.amount))?,
+            _ => return None,
+        };
+        self.entry_index(register, width)?.scaled(factor)
+    }
+
+    fn indexed_arithmetic(&self, operator: &str, operands: &[Arm64Operand]) -> Option<Value> {
+        use Arm64Operand::Immediate;
+        match (operator, operands) {
+            ("add", [left, right]) => {
+                if let Some(sum) = self
+                    .index_operand(left)
+                    .and_then(|left| left.add(self.index_operand(right)?))
+                {
+                    return Some(Value::Index(sum));
+                }
+                [(left, right), (right, left)]
+                    .into_iter()
+                    .find_map(|(base, index)| {
+                        let Value::Argument(base) = self.register(plain_register(base)?)? else {
+                            return None;
+                        };
+                        Some(Value::Argument(base.indexed(self.index_operand(index)?)?))
+                    })
+            }
+            ("lsl", [source, Immediate { value: shift }]) => {
+                let factor = 1u64.checked_shl((*shift).try_into().ok()?)?;
+                Some(Value::Index(self.index_operand(source)?.scaled(factor)?))
+            }
+            (
+                "sbfm" | "ubfm",
+                [
+                    source,
+                    Immediate { value: rotate },
+                    Immediate { value: end },
+                ],
+            ) if *rotate < 64 && *end < 64 && (*rotate == 0 || end < rotate) => {
+                // Sign/zero extension, optionally shifted left (SBFIZ/UBFIZ).
+                let bits = u8::try_from(end + 1).ok()?;
+                let width = if bits == 64 {
+                    IndexWidth::Full
+                } else if operator == "sbfm" {
+                    IndexWidth::Signed(bits)
+                } else {
+                    IndexWidth::Unsigned(bits)
+                };
+                let shift = (64 - rotate) % 64;
+                let factor = 1u64 << shift;
+                Some(Value::Index(
+                    self.entry_index(plain_register(source)?, width)?
+                        .scaled(factor)?,
+                ))
+            }
+            ("madd" | "smaddl" | "umaddl", [left, right, addend]) => {
+                let width = match operator {
+                    "smaddl" => IndexWidth::Signed(32),
+                    "umaddl" => IndexWidth::Unsigned(32),
+                    _ => IndexWidth::Full,
+                };
+                let index =
+                    [(left, right), (right, left)]
+                        .into_iter()
+                        .find_map(|(index, factor)| {
+                            let Value::Constant(factor) = self.register(plain_register(factor)?)?
+                            else {
+                                return None;
+                            };
+                            let factor = match width {
+                                IndexWidth::Signed(_) => u64::try_from(factor as i32).ok()?,
+                                IndexWidth::Unsigned(_) => u64::from(factor as u32),
+                                IndexWidth::Full => factor,
+                            };
+                            self.entry_index(plain_register(index)?, width)?
+                                .scaled(factor)
+                        })?;
+                match self.register(plain_register(addend)?)? {
+                    Value::Argument(base) => Some(Value::Argument(base.indexed(index)?)),
+                    Value::Constant(0) => Some(Value::Index(index)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn stack_access(&self, operation: &IrOperation) -> Option<Arm64StackAccess> {
         match operation.arm64_float {
             Some(Arm64FloatEffect::Load {
@@ -1175,46 +1368,62 @@ impl State {
         self.stack_location(address, width, pair)
     }
 
-    fn argument_address(&self, operation: &IrOperation) -> Option<ArgumentAddress> {
+    fn argument_address(
+        &self,
+        operation: &IrOperation,
+    ) -> (Option<ArgumentAddress>, Option<ScaledArgument>) {
         let value = match (&operation.arm64_effect, operation.arm64_float) {
             (Some(Arm64Effect::Load { address, .. } | Arm64Effect::Store { address, .. }), _) => {
-                self.argument_memory(address)?
+                return self.argument_memory(address);
             }
             (
                 Some(Arm64Effect::Compute {
-                    width: 64,
+                    width,
                     sets_flags: false,
-                    operator: operator @ ("add" | "sub" | "copy"),
+                    operator:
+                        operator @ ("add" | "sub" | "copy" | "lsl" | "sbfm" | "ubfm" | "madd" | "smaddl"
+                        | "umaddl"),
                     operands,
                     ..
                 }),
                 _,
-            ) => self.compute(operator, 64, operands)?,
+            ) => self.compute(operator, *width, operands),
             (
                 _,
                 Some(
                     Arm64FloatEffect::Load { address, .. }
                     | Arm64FloatEffect::Store { address, .. },
                 ),
-            ) => self.argument_memory(&address.into())?,
-            _ => return None,
+            ) => return self.argument_memory(&address.into()),
+            _ => None,
         };
-        let Value::Argument(argument) = value else {
-            return None;
-        };
-        Some(argument)
+        match value {
+            Some(Value::Argument(argument)) => (Some(argument), None),
+            Some(Value::Index(index)) => (None, Some(index)),
+            _ => (None, None),
+        }
     }
 
-    fn argument_memory(&self, address: &Arm64Address) -> Option<Value> {
+    fn argument_memory(
+        &self,
+        address: &Arm64Address,
+    ) -> (Option<ArgumentAddress>, Option<ScaledArgument>) {
         let Arm64Address::Base {
             base,
+            index,
             writeback: None,
             ..
         } = address
         else {
-            return None;
+            return (None, None);
         };
-        self.register(*base)
+        let Some(Value::Argument(base)) = self.register(*base) else {
+            return (None, None);
+        };
+        (
+            Some(base),
+            index.as_ref().and_then(|index| self.index_operand(index)),
+        )
     }
 
     fn stack_location(
@@ -1655,5 +1864,108 @@ impl Observations {
                 }
             }))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        analysis::Options,
+        decompile::{Abi, lift_ir},
+        image::{Image, Mode},
+    };
+
+    fn address_at(words: &[u32], index: u64) -> (Option<ArgumentAddress>, Option<ScaledArgument>) {
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+        let report = crate::analysis::analyze(&image, &[], Options::default()).unwrap();
+        let ir = lift_ir(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, None).unwrap();
+        let operation = ir
+            .blocks
+            .iter()
+            .flat_map(|block| &block.operations)
+            .find(|operation| operation.address == 0x1000 + 4 * index)
+            .unwrap();
+        (
+            operation.arm64_argument_address,
+            operation.arm64_argument_index,
+        )
+    }
+
+    #[test]
+    fn keeps_index_scale_sign_and_source_through_address_calculations() {
+        let signed = ScaledArgument {
+            register: 1,
+            width: IndexWidth::Signed(32),
+            scale: 24,
+        };
+        let (address, _) = address_at(
+            &[
+                0x5280_0308, // mov w8, #24
+                0x9b28_0028, // smaddl x8, w1, w8, x0
+                0x5280_0001, // mov w1, #0, after the address captured its incoming value
+                0xfd00_0500, // str d0, [x8, #8]
+                0xd65f_03c0, // ret
+            ],
+            3,
+        );
+        assert_eq!(
+            address,
+            Some(ArgumentAddress {
+                register: 0,
+                offset: 0,
+                index: Some(signed)
+            })
+        );
+
+        let (_, index) = address_at(
+            &[
+                0x937c_7c28, // sbfiz x8, x1, #4, #32
+                0xf868_6800, // ldr x0, [x0, x8]
+                0xd65f_03c0, // ret
+            ],
+            1,
+        );
+        assert_eq!(
+            index,
+            Some(ScaledArgument {
+                scale: 16,
+                ..signed
+            })
+        );
+
+        let (address, _) = address_at(
+            &[
+                0x8b01_0828, // add x8, x1, x1, lsl #2 (5 * i)
+                0x8b08_0c08, // add x8, x0, x8, lsl #3 (40 * i)
+                0xf940_0100, // ldr x0, [x8]
+                0xd65f_03c0, // ret
+            ],
+            2,
+        );
+        assert_eq!(
+            address.unwrap().index,
+            Some(ScaledArgument {
+                register: 1,
+                width: IndexWidth::Full,
+                scale: 40
+            })
+        );
+    }
+
+    #[test]
+    fn drops_index_provenance_at_a_join_when_the_strides_differ() {
+        let mut words = [
+            0x3400_0062, // cbz w2, second
+            0x8b01_1008, // add x8, x0, x1, lsl #4
+            0x1400_0002, // b join
+            0x8b01_0c08, // second: add x8, x0, x1, lsl #3
+            0xf940_0100, // join: ldr x0, [x8]
+            0xd65f_03c0, // ret
+        ];
+        assert_eq!(address_at(&words, 4), (None, None));
+        words[3] = words[1];
+        assert_eq!(address_at(&words, 4).0.unwrap().index.unwrap().scale, 16);
     }
 }

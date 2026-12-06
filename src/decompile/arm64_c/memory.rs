@@ -1,5 +1,6 @@
 use super::{Arm64Address, Arm64Operand, IrOperation, Printer, ValueType, cast, register_index};
 use crate::debug::{ScalarKind, ScalarPointee};
+use crate::decompile::arm64_abi::{IndexWidth, ScaledArgument};
 
 #[derive(Clone, Copy)]
 pub(super) enum Access {
@@ -74,16 +75,31 @@ impl Printer<'_> {
         let offset = origin.offset.checked_add(*offset)?;
         let size = i64::from(bits / 8);
         let name = &parameter.name;
-        let (first, second) = if let Some(record) = ty
-            .pointed_record(access.store())
-            .filter(|_| index.is_none())
-        {
+        let proven_index = match (index, operation.arm64_argument_index) {
+            (Some(_), Some(index)) => origin.indexed(index)?.index,
+            (Some(_), None) if origin.index.is_some() => return None,
+            _ => origin.index,
+        };
+        let (first, second) = if let Some(record) = ty.pointed_record(access.store()) {
             let stride = i64::try_from(record.size).ok()?;
+            let dynamic = if let Some(term) = proven_index {
+                Some(self.argument_index(term, record.size)?)
+            } else if let Some(index) = index {
+                if !record.size.is_power_of_two() {
+                    return None;
+                }
+                Some(self.element_index(index, record.size.trailing_zeros() as u8)?)
+            } else {
+                None
+            };
             let field = |offset: i64| {
                 let element = offset.div_euclid(stride);
                 let (member, pointee) =
                     record.scalar_field(offset.rem_euclid(stride) as u64, bits, access.store())?;
-                let expression = if element == 0 {
+                let expression = if let Some(index) = &dynamic {
+                    let index = biased_index(index, element);
+                    format!("{name}[{index}].{member}")
+                } else if element == 0 {
                     format!("{name}->{member}")
                 } else {
                     format!("{name}[{element}].{member}")
@@ -100,11 +116,20 @@ impl Printer<'_> {
             )
         } else {
             let pointee = ty.scalar_pointee?;
-            let index = match index {
-                None if offset % size == 0 => Index::Fixed(offset / size),
-                Some(index) if offset == 0 => {
-                    Index::Register(self.element_index(index, size.trailing_zeros() as u8)?)
+            let index = match (index, proven_index) {
+                (Some(index), _)
+                    if origin.index.is_none()
+                        && offset == 0
+                        && let Some(index) =
+                            self.element_index(index, size.trailing_zeros() as u8) =>
+                {
+                    Index::Register(index)
                 }
+                (_, Some(term)) if offset % size == 0 => {
+                    let index = self.argument_index(term, size as u64)?;
+                    Index::Register(biased_index(&index, offset / size))
+                }
+                (None, None) if offset % size == 0 => Index::Fixed(offset / size),
                 _ => return None,
             };
             (
@@ -117,6 +142,33 @@ impl Printer<'_> {
             )
         };
         Some(std::iter::once(first).chain(second))
+    }
+
+    fn argument_index(&self, term: ScaledArgument, stride: u64) -> Option<String> {
+        if term.scale != stride {
+            return None;
+        }
+        let parameter = self.parameter(usize::from(term.register))?;
+        let (width, signed) = match parameter.value_type {
+            ValueType::Signed(bits) => (bits, true),
+            ValueType::Unsigned(bits) => (bits, false),
+            _ => return None,
+        };
+        let name = &parameter.name;
+        let (bits, sign) = match term.width {
+            IndexWidth::Full if width == 64 => return Some(name.clone()),
+            IndexWidth::Full => return None,
+            IndexWidth::Signed(bits) => (bits, true),
+            IndexWidth::Unsigned(bits) => (bits, false),
+        };
+        if !matches!(bits, 8 | 16 | 32 | 64) || width < u32::from(bits) {
+            return None;
+        }
+        Some(if width == u32::from(bits) && signed == sign {
+            name.clone()
+        } else {
+            cast(bits, sign, name)
+        })
     }
 
     fn element_index(&self, operand: &Arm64Operand, scale: u8) -> Option<String> {
@@ -158,5 +210,18 @@ impl Printer<'_> {
         } else {
             value
         })
+    }
+}
+
+fn biased_index(index: &str, elements: i64) -> String {
+    if elements == 0 {
+        index.to_owned()
+    } else {
+        let operator = if elements < 0 { '-' } else { '+' };
+        format!(
+            "{} {operator} {}",
+            cast(64, true, index),
+            elements.unsigned_abs()
+        )
     }
 }

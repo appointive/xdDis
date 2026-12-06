@@ -103,6 +103,39 @@ pub(super) fn decompile(
     }
     let mut disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
     disposable.append(&mut printer.folded_assignments);
+    // A materialized stride may become dead when an indexed access uses its source argument.
+    if ir
+        .blocks
+        .iter()
+        .flat_map(|block| &block.operations)
+        .any(|op| {
+            op.arm64_argument_address.is_some_and(|origin| {
+                let dynamic = origin.index.is_some() || op.arm64_argument_index.is_some();
+                dynamic
+                    && printer
+                        .parameter(usize::from(origin.register))
+                        .and_then(|parameter| parameter.source_type.as_ref()?.pointed_record(false))
+                        .is_some()
+            })
+        })
+    {
+        disposable.extend(
+            ir.blocks
+                .iter()
+                .flat_map(|block| &block.operations)
+                .filter_map(|op| {
+                    matches!(
+                        op.arm64_effect,
+                        Some(Arm64Effect::Compute {
+                            operator: "const",
+                            sets_flags: false,
+                            ..
+                        })
+                    )
+                    .then_some(op.address)
+                }),
+        );
+    }
     let track_loops = recovered.is_empty() && ir.blocks.iter().any(loops::may_have_loops);
     let has_carry = ir
         .blocks
@@ -960,13 +993,15 @@ impl<'a> Printer<'a> {
                 if *destination == Register::StackPointer && self.frame.hide_sp {
                     return;
                 }
-                if operation.arm64_argument_address.is_some_and(|origin| {
-                    self.parameter(usize::from(origin.register))
-                        .and_then(|parameter| parameter.source_type.as_ref())
-                        .is_some_and(|ty| {
-                            ty.scalar_pointee.is_some() || ty.pointed_record(false).is_some()
-                        })
-                }) {
+                if operation.arm64_argument_index.is_some()
+                    || operation.arm64_argument_address.is_some_and(|origin| {
+                        self.parameter(usize::from(origin.register))
+                            .and_then(|parameter| parameter.source_type.as_ref())
+                            .is_some_and(|ty| {
+                                ty.scalar_pointee.is_some() || ty.pointed_record(false).is_some()
+                            })
+                    })
+                {
                     self.folded_assignments.insert(address);
                 }
                 let mut args: Vec<_> = operands
