@@ -531,7 +531,7 @@ impl Printer<'_> {
         self.parameter(usize::from(pointer.register))?
             .source_type
             .as_ref()?
-            .bitfield_record(true)?;
+            .nonvolatile_record(true)?;
         let FieldStore {
             load,
             sequence,

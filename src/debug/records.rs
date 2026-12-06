@@ -2,6 +2,13 @@ use super::{DebugType, ScalarKind, ScalarPointee};
 use crate::decompile::is_c_identifier;
 use std::{ops::Range, sync::Arc};
 
+pub(super) fn supports_layouts(architecture: object::Architecture) -> bool {
+    matches!(
+        architecture,
+        object::Architecture::X86_64 | object::Architecture::Aarch64
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecordTypes {
     All,
@@ -266,6 +273,81 @@ mod tests {
         )
         .unwrap();
         assert!(overlap.scalar_field(0, 32, false).is_none());
+    }
+
+    #[test]
+    fn x64_recovers_record_members_across_scaled_indices_and_matching_joins() {
+        let integer = DebugType::named("int", Some(ValueType::Signed(32)), Some(4));
+        let mut reading = DebugType::named("struct Reading", None, Some(8));
+        reading.record_layout = RecordLayout::new(
+            8,
+            vec![
+                RecordField::new("rax".into(), 0, &integer).unwrap(),
+                RecordField::new("status".into(), 4, &integer).unwrap(),
+            ],
+        );
+        let mut record = DebugType::named("struct Record", None, Some(12));
+        record.record_layout = RecordLayout::new(
+            12,
+            vec![
+                RecordField::new("header".into(), 0, &integer).unwrap(),
+                RecordField::new("data".into(), 4, &reading).unwrap(),
+            ],
+        );
+        let symbols = DebugSymbols {
+            format: DebugFormat::Pdb,
+            path: "records.pdb".into(),
+            functions: BTreeMap::from([(
+                0x1000,
+                DebugEntry {
+                    function: DebugFunction {
+                        name: "access".into(),
+                        return_type: Some(integer),
+                        parameters: [
+                            ("p", record.pointer(8, "*")),
+                            (
+                                "i",
+                                DebugType::named("long long", Some(ValueType::Signed(64)), Some(8)),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(name, ty)| DebugVariable {
+                            name: name.into(),
+                            value_type: Some(ty),
+                            locations: Vec::new(),
+                        })
+                        .collect(),
+                        locals: Vec::new(),
+                        variadic: false,
+                        parameters_known: true,
+                    },
+                    default_calling_convention: true,
+                },
+            )]),
+        };
+        let render = |bytes: &[u8]| {
+            let image = Image::raw(bytes, Mode::X64, 0x1000).unwrap();
+            let report = analyze(&image, &[], Options::default()).unwrap();
+            decompile_with_debug(&report, Mode::X64, 0x1000, Abi::WindowsX64, Some(&symbols))
+                .unwrap()
+                .to_string()
+        };
+        // lea r8, [rdx + rdx*2]; mov eax, [rcx + r8*4 + 4]; ret
+        let c = render(&[0x4c, 0x8d, 0x04, 0x52, 0x42, 0x8b, 0x44, 0x81, 4, 0xc3]);
+        assert!(c.contains("p[i].data.rax") && !c.contains("r8 ="), "{c}");
+        let mut join = [
+            0x85, 0xd2, 0x74, 6, // test edx, edx; je alternate
+            0x48, 0x8d, 0x41, 4, 0xeb, 4, // lea rax, [rcx + 4]; jmp joined
+            0x48, 0x8d, 0x41, 4, // alternate: lea rax, [rcx + 4]
+            0x8b, 0, 0xc3, // joined: mov eax, [rax]; ret
+        ];
+        let c = render(&join);
+        assert!(c.contains("p->data.rax"), "{c}");
+        join[13] = 8;
+        let c = render(&join);
+        assert!(c.contains("*(uint32_t *)") && !c.contains("p->"), "{c}");
+        let c = render(&[0x0f, 0xb6, 0x41, 4, 0xc3]); // movzx eax, byte ptr [rcx + 4]; ret
+        assert!(c.contains("*(uint8_t *)") && !c.contains("p->"), "{c}");
     }
 
     fn flags_record() -> DebugType {

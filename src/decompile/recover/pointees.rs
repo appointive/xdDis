@@ -6,11 +6,30 @@ use crate::{
 };
 use std::collections::{BTreeMap, VecDeque};
 
-// Ignore constant offsets. This keeps an induction cursor on the same root
-// across a back edge and also recognises p + (q - p) as an address based on q.
 type Coefficients = [i8; 6];
-type State = [Option<Coefficients>; 16];
+type State = [Option<Address>; 16];
 const OFFSET: Coefficients = [0; 6];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Address {
+    arguments: Coefficients,
+    displacement: Option<i64>,
+}
+
+impl Address {
+    fn constant(displacement: Option<i64>) -> Self {
+        Self {
+            arguments: OFFSET,
+            displacement,
+        }
+    }
+}
+
+pub(super) struct MemoryOrigin {
+    pub(super) arguments: Coefficients,
+    pub(super) displacement: i64,
+    pub(super) store: bool,
+}
 
 pub(super) fn register_index(register: Register) -> Option<usize> {
     let id = register.full_register() as usize;
@@ -26,23 +45,29 @@ pub(super) fn recover(
     arguments: &[Register],
     machine: &BTreeMap<u64, Vec<Fact>>,
     evidence: &mut [Evidence; 6],
-) {
+    trace_layouts: bool,
+) -> BTreeMap<u64, MemoryOrigin> {
+    let mut origins = BTreeMap::new();
     if arguments.is_empty()
-        || !machine.values().any(|facts| {
-            facts.iter().enumerate().any(|(i, fact)| {
-                fact.instruction.memory_size().size() != 0
-                    && memory_pointee(fact, facts.get(i + 1)).is_some()
-            })
-        })
+        || (!trace_layouts
+            && !machine.values().any(|facts| {
+                facts.iter().enumerate().any(|(i, fact)| {
+                    fact.instruction.memory_size().size() != 0
+                        && memory_pointee(fact, facts.get(i + 1)).is_some()
+                })
+            }))
     {
-        return;
+        return origins;
     }
     let mut initial = [None; 16];
     for (argument, &register) in arguments.iter().enumerate() {
         if let Some(register) = register_index(register) {
             let mut coefficients = OFFSET;
             coefficients[argument] = 1;
-            initial[register] = Some(coefficients);
+            initial[register] = Some(Address {
+                arguments: coefficients,
+                displacement: trace_layouts.then_some(0),
+            });
         }
     }
     let mut states = BTreeMap::from([(entry, initial)]);
@@ -66,8 +91,18 @@ pub(super) fn recover(
                     let previous = entry.get_mut();
                     let mut changed = false;
                     for (old, new) in previous.iter_mut().zip(state) {
-                        if old.is_some() && *old != new {
-                            *old = None;
+                        // Keep the coarse root when offsets diverge, such as on a loop back edge.
+                        let joined = (*old).zip(new).and_then(|(mut left, right)| {
+                            if left.arguments != right.arguments {
+                                return None;
+                            }
+                            if left.displacement != right.displacement {
+                                left.displacement = None;
+                            }
+                            Some(left)
+                        });
+                        if *old != joined {
+                            *old = joined;
                             changed = true;
                         }
                     }
@@ -89,7 +124,28 @@ pub(super) fn recover(
                 && !matches!(instruction.memory_segment(), Register::FS | Register::GS)
             {
                 let operand = memory_address(&state, instruction, mode);
-                if let Some(argument) = operand.and_then(single_argument) {
+                if trace_layouts
+                    && let Some(Address {
+                        arguments,
+                        displacement: Some(displacement),
+                    }) = operand
+                    && arguments != OFFSET
+                    && !instruction.has_lock_prefix()
+                    && !instruction.has_rep_prefix()
+                    && !instruction.has_repne_prefix()
+                {
+                    origins.insert(
+                        instruction.ip(),
+                        MemoryOrigin {
+                            arguments,
+                            displacement,
+                            store: fact.memory_written,
+                        },
+                    );
+                }
+                if let Some(argument) =
+                    operand.and_then(|address| single_argument(address.arguments))
+                {
                     let hint = &mut evidence[argument];
                     hint.memory(instruction, memory_pointee(fact, facts.get(index + 1)));
                     if hint.pointee.is_some() {
@@ -113,6 +169,7 @@ pub(super) fn recover(
             hint.memory_written = true;
         }
     }
+    origins
 }
 
 fn single_argument(coefficients: Coefficients) -> Option<usize> {
@@ -140,42 +197,51 @@ fn step(state: &mut State, fact: &Fact, mode: Mode) {
             return None;
         }
         let destination = state[position];
-        let other = || match instruction.op1_kind() {
-            OpKind::Register => state[register_index(instruction.op1_register())?],
-            OpKind::Immediate8
-            | OpKind::Immediate16
-            | OpKind::Immediate32
-            | OpKind::Immediate64
-            | OpKind::Immediate8to16
-            | OpKind::Immediate8to32
-            | OpKind::Immediate8to64
-            | OpKind::Immediate32to64 => Some(OFFSET),
-            _ => None,
-        };
+        let other = || operand_value(state, instruction, 1);
         use Mnemonic::*;
         let native = register.size() as u32 * 8 == mode.bitness();
         let zeroed = matches!(instruction.mnemonic(), Xor | Sub)
             && register == instruction.op1_register()
             && register.size() >= 4;
         if zeroed {
-            return Some(OFFSET);
+            return Some(Address::constant(Some(0)));
         }
         if !native {
             return (register.is_gpr32()
                 && matches!(instruction.mnemonic(), Movzx | Movsx)
                 && instruction.op1_kind() == OpKind::Memory)
-                .then_some(OFFSET);
+                .then_some(Address::constant(None));
         }
         match instruction.mnemonic() {
             Mov => other(),
             Lea => memory_address(state, instruction, mode),
             Add => combine(destination?, other()?, 1),
             Sub => combine(destination?, other()?, -1),
-            Inc | Dec => destination,
+            Inc | Dec => combine(
+                destination?,
+                Address::constant(Some(1)),
+                if instruction.mnemonic() == Inc { 1 } else { -1 },
+            ),
+            Shl if instruction.op1_kind() == OpKind::Immediate8 => {
+                let count = instruction.immediate(1) & (u64::from(mode.bitness()) - 1);
+                combine(
+                    Address::constant(Some(0)),
+                    destination?,
+                    1i64.checked_shl(count as u32)?,
+                )
+            }
+            Imul if instruction.op_count() == 3 && instruction.op1_kind() == OpKind::Register => {
+                let multiplier = operand_value(state, instruction, 2)?;
+                combine(
+                    Address::constant(Some(0)),
+                    other()?,
+                    multiplier.displacement?,
+                )
+            }
             Shr if instruction.op1_kind() == OpKind::Immediate8
                 && (1..u64::from(mode.bitness())).contains(&instruction.immediate(1)) =>
             {
-                Some(OFFSET)
+                Some(Address::constant(None))
             }
             _ => None,
         }
@@ -187,26 +253,50 @@ fn step(state: &mut State, fact: &Fact, mode: Mode) {
     }
 }
 
-fn memory_address(state: &State, instruction: &Instruction, mode: Mode) -> Option<Coefficients> {
+fn operand_value(state: &State, instruction: &Instruction, index: u32) -> Option<Address> {
+    match instruction.op_kind(index) {
+        OpKind::Register => state[register_index(instruction.op_register(index))?],
+        OpKind::Immediate8
+        | OpKind::Immediate16
+        | OpKind::Immediate32
+        | OpKind::Immediate64
+        | OpKind::Immediate8to16
+        | OpKind::Immediate8to32
+        | OpKind::Immediate8to64
+        | OpKind::Immediate32to64 => {
+            Some(Address::constant(Some(instruction.immediate(index) as i64)))
+        }
+        _ => None,
+    }
+}
+
+fn memory_address(state: &State, instruction: &Instruction, mode: Mode) -> Option<Address> {
     let root = |register: Register| {
         if register == Register::None {
-            Some(OFFSET)
+            Some(Address::constant(Some(0)))
         } else if register.size() as u32 * 8 == mode.bitness() {
             state[register_index(register)?]
         } else {
             None
         }
     };
-    combine(
+    let mut address = combine(
         root(instruction.memory_base())?,
         root(instruction.memory_index())?,
-        instruction.memory_index_scale() as i8,
-    )
+        i64::from(instruction.memory_index_scale()),
+    )?;
+    address.displacement = address
+        .displacement
+        .and_then(|offset| offset.checked_add(instruction.memory_displacement64() as i64));
+    Some(address)
 }
 
-fn combine(mut left: Coefficients, right: Coefficients, scale: i8) -> Option<Coefficients> {
-    for (left, right) in left.iter_mut().zip(right) {
-        *left = left.checked_add(right.checked_mul(scale)?)?;
+fn combine(mut left: Address, right: Address, scale: i64) -> Option<Address> {
+    for (left, right) in left.arguments.iter_mut().zip(right.arguments) {
+        *left = left.checked_add(i8::try_from(i64::from(right).checked_mul(scale)?).ok()?)?;
     }
+    left.displacement = left
+        .displacement
+        .and_then(|value| value.checked_add(right.displacement?.checked_mul(scale)?));
     Some(left)
 }

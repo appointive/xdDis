@@ -371,7 +371,7 @@ impl DebugType {
         self.record_layout.as_deref()
     }
 
-    pub(crate) fn bitfield_record(&self, store: bool) -> Option<&RecordLayout> {
+    pub(crate) fn nonvolatile_record(&self, store: bool) -> Option<&RecordLayout> {
         (!self.pointee_volatile)
             .then(|| self.pointed_record(store))
             .flatten()

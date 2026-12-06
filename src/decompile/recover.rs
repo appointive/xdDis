@@ -12,7 +12,7 @@ use super::{
     Abi, X86Mode as Mode,
     calls::{CallSites, Signature},
 };
-use crate::debug::DebugType;
+use crate::debug::{DebugType, ScalarKind};
 
 mod debug_bind;
 mod pointees;
@@ -251,6 +251,7 @@ pub(super) struct Recovery {
     pub calls: CallSites,
     slots: BTreeMap<i64, (bool, usize)>,
     sites: BTreeMap<u64, SiteFacts>,
+    memory_origins: BTreeMap<u64, pointees::MemoryOrigin>,
     reg_params: [Option<usize>; 6],
     reg_copies: u8,
     abi: Abi,
@@ -297,6 +298,67 @@ impl<'a> Site<'a> {
         }
     }
 
+    pub fn integer_field(self, address: u64, bits: u32) -> Option<(String, bool)> {
+        let origin = self.recovery.memory_origins.get(&address)?;
+        let mut pointer = None;
+        let mut index = None;
+        for (slot, stride) in origin
+            .arguments
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, stride)| stride != 0)
+        {
+            let parameter = &self.recovery.params[self.recovery.reg_params[slot]?];
+            let ty = parameter.source_type.as_ref()?;
+            if let Some(layout) = ty.nonvolatile_record(origin.store) {
+                if stride != 1 || pointer.is_some() {
+                    return None;
+                }
+                pointer = Some((&parameter.name, layout));
+            } else if matches!(
+                ty.representation,
+                Some(ValueType::Signed(64) | ValueType::Unsigned(64))
+            ) && index.is_none()
+            {
+                index = Some((parameter, i64::from(stride)));
+            } else {
+                return None;
+            }
+        }
+        let (base, layout) = pointer?;
+        let stride = i64::try_from(layout.size).ok()?;
+        let offset = origin.displacement.rem_euclid(stride) as u64;
+        let element = origin.displacement.div_euclid(stride);
+        let (field, scalar) =
+            layout.scalar_field(offset, u8::try_from(bits).ok()?, origin.store)?;
+        let ScalarKind::Integer { signed } = scalar.kind else {
+            return None;
+        };
+        if layout.overlaps_volatile(offset * 8..offset * 8 + u64::from(bits)) {
+            return None;
+        }
+        let expression = if let Some((index, scale)) = index {
+            if scale != stride {
+                return None;
+            }
+            if element == 0 {
+                format!("{base}[{}].{field}", index.name)
+            } else {
+                let operator = if element < 0 { '-' } else { '+' };
+                format!(
+                    "{base}[(intptr_t){} {operator} {}].{field}",
+                    index.name,
+                    element.unsigned_abs()
+                )
+            }
+        } else if element == 0 {
+            format!("{base}->{field}")
+        } else {
+            format!("{base}[{element}].{field}")
+        };
+        Some((expression, signed))
+    }
+
     pub fn frame_operation(self) -> bool {
         self.recovery.hide_frame && self.facts.is_some_and(|facts| facts.frame_operation)
     }
@@ -338,6 +400,7 @@ impl Recovery {
         entry: u64,
         blocks: &BTreeSet<u64>,
         calls: CallSites,
+        trace_layouts: bool,
     ) -> Self {
         let mut result = Self {
             params: Vec::new(),
@@ -349,13 +412,14 @@ impl Recovery {
             calls,
             slots: BTreeMap::new(),
             sites: BTreeMap::new(),
+            memory_origins: BTreeMap::new(),
             reg_params: [None; 6],
             reg_copies: 0,
             abi,
             hide_frame: false,
         };
         if result.enabled {
-            result.infer(report, mode, entry, blocks);
+            result.infer(report, mode, entry, blocks, trace_layouts);
         }
         result
     }
@@ -379,7 +443,14 @@ impl Recovery {
             })
     }
 
-    fn infer(&mut self, report: &Analysis, mode: Mode, entry: u64, blocks: &BTreeSet<u64>) {
+    fn infer(
+        &mut self,
+        report: &Analysis,
+        mode: Mode,
+        entry: u64,
+        blocks: &BTreeSet<u64>,
+        trace_layouts: bool,
+    ) {
         let word = i64::from(mode.bitness() / 8);
         let regs = self.abi.registers();
         let mut factory = InstructionInfoFactory::new();
@@ -633,7 +704,15 @@ impl Recovery {
             }
         }
 
-        pointees::recover(report, mode, entry, regs, &machine, &mut reg_evidence);
+        self.memory_origins = pointees::recover(
+            report,
+            mode,
+            entry,
+            regs,
+            &machine,
+            &mut reg_evidence,
+            trace_layouts,
+        );
         for (offset, index) in spills {
             let slot = &slots[&offset];
             if slot.writes == 1
@@ -970,6 +1049,7 @@ struct Fact {
     writes: u8,
     maybe_writes: u8,
     gpr_writes: u16,
+    memory_written: bool,
     vector_reads: u32,
     vector_writes: u32,
     simd_move_lane: Option<SimdLane>,
@@ -1104,6 +1184,10 @@ impl Fact {
             writes,
             maybe_writes,
             gpr_writes,
+            memory_written: info
+                .used_memory()
+                .iter()
+                .any(|memory| is_write(memory.access())),
             vector_reads,
             vector_writes,
             simd_move_lane: None,

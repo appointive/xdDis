@@ -455,12 +455,19 @@ fn widen_setcc(
     Operand::Register(destination, None).write(mode, condition, returned, false)
 }
 
+#[derive(Clone, Copy)]
+struct TailAssignment {
+    register: &'static str,
+    address_calculation: bool,
+    named_load: bool,
+}
+
 fn inlineable_assignment(
     instruction: &Instruction,
     mode: Mode,
     site: Site<'_>,
     statement: &str,
-) -> Option<&'static str> {
+) -> Option<TailAssignment> {
     use Mnemonic::*;
     if !site.recovered()
         || instruction.op0_kind() != OpKind::Register
@@ -485,17 +492,29 @@ fn inlineable_assignment(
     {
         return None;
     }
-    if instruction
+    let has_memory = instruction
         .op_kinds()
-        .any(|operand| operand == OpKind::Memory)
-        && instruction.mnemonic() != Lea
-        && site.stack().is_none()
-    {
+        .any(|operand| operand == OpKind::Memory);
+    let address_calculation = instruction.mnemonic() == Lea;
+    let named_load = has_memory
+        && !address_calculation
+        && site
+            .integer_field(
+                instruction.ip(),
+                instruction.memory_size().size() as u32 * 8,
+            )
+            .is_some();
+    if has_memory && !address_calculation && !named_load && site.stack().is_none() {
         return None;
     }
     let (register, _) = register_view(instruction.op0_register(), mode);
     let name = site.temporary(register)?;
-    assignment_value(statement, name).map(|_| name)
+    assignment_value(statement, name)?;
+    Some(TailAssignment {
+        register: name,
+        address_calculation,
+        named_load,
+    })
 }
 
 fn assignment_value<'a>(statement: &'a str, register: &str) -> Option<&'a str> {
@@ -505,14 +524,25 @@ fn assignment_value<'a>(statement: &'a str, register: &str) -> Option<&'a str> {
         .strip_suffix(';')
 }
 
-fn fold_return(body: &[Line], tail: &VecDeque<&str>, mut expression: String) -> (String, usize) {
+fn fold_return(
+    body: &[Line],
+    tail: &VecDeque<TailAssignment>,
+    mut expression: String,
+) -> (String, usize) {
     let mut used = 0;
-    for (line, &register) in body.iter().rev().zip(tail.iter().rev()) {
+    let mut folded_named_load = false;
+    for (line, assignment) in body.iter().rev().zip(tail.iter().rev()) {
+        let register = assignment.register;
         let Some(value) = assignment_value(&line.text, register) else {
             break;
         };
-        if super::word_offsets(&expression, register).count() != 1 {
-            break;
+        match super::word_offsets(&expression, register).count() {
+            1 => {}
+            0 if folded_named_load && assignment.address_calculation => {
+                used += 1;
+                continue;
+            }
+            _ => break,
         }
         let narrowed = format!("(uint32_t){register}");
         let word = if expression.contains(&narrowed) && value.starts_with("(uint32_t)") {
@@ -527,6 +557,7 @@ fn fold_return(body: &[Line], tail: &VecDeque<&str>, mut expression: String) -> 
             break;
         }
         expression = inlined;
+        folded_named_load |= assignment.named_load;
         used += 1;
     }
     (expression, used)
@@ -743,16 +774,15 @@ fn lower(
                 mode == Mode::X64 && src.is_unsigned_word(mode),
             );
         }
-        Movsx | Movsxd | Movzx => {
+        Movsx | Movsxd => {
             let src = source(1)?;
-            cast(
-                if mnemonic == Movzx {
-                    unsigned(src.bits()?)
-                } else {
-                    signed(src.bits()?)
-                },
-                &src.read(mode),
-            )
+            let width = src.bits()?;
+            src.signed_name()
+                .unwrap_or_else(|| cast(signed(width), &src.read(mode)))
+        }
+        Movzx => {
+            let src = source(1)?;
+            cast(unsigned(src.bits()?), &src.read(mode))
         }
         Lea if instruction.op1_kind() == OpKind::Memory => memory_address(instruction, mode, site),
         Add | Sub | And | Or | Xor => {
@@ -1020,6 +1050,11 @@ fn condition(
 enum Operand<'a> {
     Register(Register, Option<&'a super::Variable>),
     Memory(u32, String),
+    Field {
+        bits: u32,
+        name: String,
+        signed: bool,
+    },
     Stack(u32, &'a super::Variable),
     Immediate(u64, Option<u32>),
 }
@@ -1036,6 +1071,9 @@ impl Operand<'_> {
                 (*variable, reg.size() as u32 * 8)
             }
             Self::Stack(bits, variable) => (*variable, *bits),
+            Self::Field {
+                name, signed: true, ..
+            } => return Some(name.clone()),
             _ => return None,
         };
         (variable.value_type == ValueType::Signed(bits)).then(|| variable.name.clone())
@@ -1045,6 +1083,7 @@ impl Operand<'_> {
         match self {
             Self::Register(register, _) => Some(register.size() as u32 * 8),
             Self::Memory(size, _) | Self::Stack(size, _) => Some(*size),
+            Self::Field { bits, .. } => Some(*bits),
             Self::Immediate(_, stack_size) => *stack_size,
         }
     }
@@ -1069,6 +1108,13 @@ impl Operand<'_> {
                 }
             }
             Self::Memory(bits, addr) => format!("*({} *)({addr})", unsigned(*bits)),
+            Self::Field { bits, name, signed } => {
+                if *signed {
+                    cast(unsigned(*bits), name)
+                } else {
+                    name.clone()
+                }
+            }
             Self::Stack(bits, variable) => match variable.value_type {
                 ValueType::Pointer | ValueType::TypedPointer { .. } => {
                     cast("uintptr_t", &variable.name)
@@ -1096,6 +1142,7 @@ impl Operand<'_> {
             }
             Self::Stack(bits, variable) => *bits == width && is_unsigned(variable),
             Self::Memory(bits, _) => *bits == width,
+            Self::Field { bits, signed, .. } => *bits == width && !signed,
             Self::Immediate(..) => false,
         }
     }
@@ -1139,6 +1186,7 @@ impl Operand<'_> {
                 Some(format!("{name} = ({name} & ~{preserved}) | {field};"))
             }
             Self::Memory(..) => Some(format!("{} = {expr};", self.read(mode))),
+            Self::Field { name, .. } => Some(format!("{name} = {expr};")),
             Self::Stack(_, variable) => {
                 if variable.value_type.is_pointer() {
                     Some(format!(
@@ -1176,6 +1224,8 @@ fn operand<'a>(
             matches!(bits, 8 | 16 | 32 | 64).then(|| {
                 if let Some(variable) = site.stack() {
                     Operand::Stack(bits, variable)
+                } else if let Some((name, signed)) = site.integer_field(instruction.ip(), bits) {
+                    Operand::Field { bits, name, signed }
                 } else {
                     Operand::Memory(bits, memory_address(instruction, mode, site))
                 }

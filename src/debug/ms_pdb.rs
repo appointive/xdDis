@@ -53,7 +53,7 @@ pub(super) fn read(
     let mut record_definitions = BTreeMap::new();
     while let Some(entry) = entries.next()? {
         finder.update(&entries);
-        if architecture == Architecture::Aarch64
+        if super::records::supports_layouts(architecture)
             && CLASS_RECORDS.contains(&entry.raw_kind())
             && let Ok(TypeData::Class(class)) = entry.parse()
             && !class.properties.forward_reference()
@@ -643,7 +643,9 @@ impl Reader<'_, '_, '_, '_> {
                     None,
                     (class.size > 0).then_some(class.size),
                 );
-                if self.architecture == Architecture::Aarch64 && records != RecordTypes::NamesOnly {
+                if super::records::supports_layouts(self.architecture)
+                    && records != RecordTypes::NamesOnly
+                {
                     ty.record_layout = self.record_layout(index, class, depth);
                     ty.size = ty
                         .record_layout

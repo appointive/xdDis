@@ -134,7 +134,7 @@ impl Printer<'_> {
     ) -> Option<(String, bool)> {
         let store = matches!(access, BitfieldAccess::Write);
         let argument = self.argument_memory(load, address)?;
-        let record = argument.ty.bitfield_record(store)?;
+        let record = argument.ty.nonvolatile_record(store)?;
         let index = self.record_index(&argument, record.size)?;
         let stride = i64::try_from(record.size).ok()?;
         let offset = argument.offset.rem_euclid(stride) as u64;

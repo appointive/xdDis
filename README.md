@@ -207,6 +207,8 @@ For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, bra
 
 Instruction coverage varies by extension. Analysis reports overlapping instruction boundaries and decode issues. When there is enough evidence to resume after an unknown encoding, the recovered code is shown separately with a resume marker. Register and flag inference stops at the gap. Indirect targets may remain unresolved.
 
+On x86-64, the C view uses DWARF and PDB to name exact integer accesses to structure members. It follows register copies, constant offsets, and native-width index calculations, including non-power-of-two record sizes. An indexed load can appear as `records[i].reading.count`. Partial fields, volatile members, and addresses that disagree across incoming paths keep their explicit memory form.
+
 Without matching debug information, the C view infers common integer and pointer types from Windows x64, System V x64, and x86 stack calling conventions. Unsupported operations may appear as `__asm(...)`, and control flow that cannot be structured may retain labels and jumps.
 
 </details>

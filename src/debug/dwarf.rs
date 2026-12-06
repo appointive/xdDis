@@ -49,6 +49,7 @@ pub(super) fn read(image: &object::File<'_>) -> Result<Option<BTreeMap<u64, Debu
         units,
         x64: image.is_64(),
         arm64: image.architecture() == object::Architecture::Aarch64,
+        record_layouts: super::records::supports_layouts(image.architecture()),
         records: RefCell::default(),
     };
     Ok(Some(reader.functions()?))
@@ -59,6 +60,7 @@ struct Reader<'a, 'd> {
     units: Vec<Unit<Data<'a>>>,
     x64: bool,
     arm64: bool,
+    record_layouts: bool,
     records: RefCell<BTreeMap<Reference, Option<Arc<RecordLayout>>>>,
 }
 
@@ -632,7 +634,7 @@ impl<'a> Reader<'a, '_> {
                     None
                 };
                 let mut ty = DebugType::named(&format!("{keyword} {name}"), repr, size);
-                if self.arm64
+                if self.record_layouts
                     && records != RecordTypes::NamesOnly
                     && matches!(
                         entry.tag(),

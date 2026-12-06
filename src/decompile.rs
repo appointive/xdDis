@@ -431,8 +431,20 @@ fn lift_x86(
     } else {
         Default::default()
     };
-    let mut recovered = recover::Recovery::new(report, mode, abi, entry, &reachable, calls);
-    if let Some(debug) = symbols.and_then(|symbols| symbols.function(entry)) {
+    let debug = symbols.and_then(|symbols| symbols.function(entry));
+    let trace_layouts = view == lift::View::Pseudocode
+        && mode == X86Mode::X64
+        && debug.is_some_and(|debug| {
+            debug.parameters.iter().any(|parameter| {
+                parameter
+                    .value_type
+                    .as_ref()
+                    .is_some_and(|ty| ty.nonvolatile_record(false).is_some())
+            })
+        });
+    let mut recovered =
+        recover::Recovery::new(report, mode, abi, entry, &reachable, calls, trace_layouts);
+    if let Some(debug) = debug {
         recovered.apply_debug(debug, mode, entry);
     }
     let mut count = lift::Coverage::default();
@@ -472,6 +484,7 @@ fn lift_x86(
             entry,
             &after_gaps,
             Default::default(),
+            false,
         );
         unknown.return_void = symbols
             .and_then(|symbols| symbols.function(entry))
@@ -525,11 +538,12 @@ fn word_offsets<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize>
     let identifier = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
     text.match_indices(word).filter_map(move |(index, _)| {
         let starts_word = index == 0 || !identifier(&text.as_bytes()[index - 1]);
+        let is_member = text[..index].ends_with('.') || text[..index].ends_with("->");
         let ends_word = text
             .as_bytes()
             .get(index + word.len())
             .is_none_or(|byte| !identifier(byte));
-        (starts_word && ends_word).then_some(index)
+        (starts_word && ends_word && !is_member).then_some(index)
     })
 }
 
