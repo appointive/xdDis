@@ -1,6 +1,6 @@
 use super::{DebugType, ScalarKind, ScalarPointee};
 use crate::decompile::is_c_identifier;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RecordTypes {
@@ -39,8 +39,18 @@ pub(super) struct RecordField {
 enum FieldKind {
     Scalar(ScalarPointee),
     Record(Arc<RecordLayout>),
-    Bitfield { start: u8, width: u8, signed: bool },
+    Bitfield {
+        start: u8,
+        width: u8,
+        signed: Option<bool>,
+    },
     Opaque,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum BitfieldAccess {
+    Read { signed: bool },
+    Write,
 }
 
 impl RecordField {
@@ -73,13 +83,14 @@ impl RecordField {
         bits: u64,
         ty: &DebugType,
     ) -> Option<Self> {
-        let scalar = ty.scalar_storage()?;
-        let ScalarKind::Integer { signed } = scalar.kind else {
-            return None;
-        };
+        let storage = ty.size?.checked_mul(8)?;
         let width = u8::try_from(bits)
             .ok()
-            .filter(|&bits| bits > 0 && bits <= scalar.bits)?;
+            .filter(|&bits| bits > 0 && u64::from(bits) <= storage)?;
+        let signed = match ty.scalar_storage().map(|scalar| scalar.kind) {
+            Some(ScalarKind::Integer { signed }) => Some(signed),
+            _ => None,
+        };
         let start = (bit_offset % 8) as u8;
         Some(Self {
             name,
@@ -95,7 +106,7 @@ impl RecordField {
         })
     }
 
-    fn bit_range(&self) -> std::ops::Range<u64> {
+    fn bit_range(&self) -> Range<u64> {
         let start = self.offset * 8;
         match self.kind {
             FieldKind::Bitfield {
@@ -127,29 +138,54 @@ impl RecordLayout {
             .then(|| Arc::new(Self { size, fields }))
     }
 
-    pub(crate) fn bitfield(&self, start: u64, width: u8, signed: bool) -> Option<String> {
+    pub(crate) fn bitfield(
+        &self,
+        start: u64,
+        width: u8,
+        access: BitfieldAccess,
+    ) -> Option<(String, bool)> {
         let end = start.checked_add(u64::from(width))?;
         let mut overlaps = self.fields.iter().filter(|field| {
             let range = field.bit_range();
             range.start < end && start < range.end
         });
         let field = overlaps.next()?;
-        if overlaps.next().is_some() || field.volatile {
+        if overlaps.next().is_some()
+            || field.volatile
+            || (matches!(access, BitfieldAccess::Write) && field.read_only)
+        {
             return None;
         }
         let range = field.bit_range();
         match &field.kind {
-            FieldKind::Bitfield { signed: actual, .. }
-                if *actual == signed && range == (start..end) && is_c_identifier(&field.name) =>
+            FieldKind::Bitfield {
+                signed: Some(actual),
+                ..
+            } if range == (start..end)
+                && is_c_identifier(&field.name)
+                && !matches!(access, BitfieldAccess::Read { signed } if *actual != signed) =>
             {
-                Some(field.name.clone())
+                Some((field.name.clone(), *actual))
             }
             FieldKind::Record(record) => {
-                let name = record.bitfield(start.checked_sub(range.start)?, width, signed)?;
-                Some(format!("{}.{name}", field.name))
+                let (name, signed) =
+                    record.bitfield(start.checked_sub(range.start)?, width, access)?;
+                Some((format!("{}.{name}", field.name), signed))
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn overlaps_volatile(&self, access: Range<u64>) -> bool {
+        self.fields.iter().any(|field| {
+            let range = field.bit_range();
+            let start = access.start.max(range.start);
+            let end = access.end.min(range.end);
+            start < end
+                && (field.volatile
+                    || matches!(&field.kind, FieldKind::Record(record)
+                        if record.overlaps_volatile(start - range.start..end - range.start)))
+        })
     }
 
     pub(crate) fn scalar_field(
@@ -232,8 +268,7 @@ mod tests {
         assert!(overlap.scalar_field(0, 32, false).is_none());
     }
 
-    #[test]
-    fn aarch64_recovers_bitfield_reads_only_when_the_original_load_is_dead() {
+    fn flags_record() -> DebugType {
         let u32_type = DebugType::named("unsigned int", Some(ValueType::Unsigned(32)), Some(4));
         let i32_type = DebugType::named("int", Some(ValueType::Signed(32)), Some(4));
         let mut flags = DebugType::named("struct Flags", None, Some(4));
@@ -244,23 +279,24 @@ mod tests {
                 RecordField::bitfield("delta".into(), 3, 5, &i32_type).unwrap(),
             ],
         );
-        let render = |words: &[u32], ty: DebugType| {
-            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
-            let report = analyze(&image, &[], Options::default()).unwrap();
-            let symbols = DebugSymbols {
-                format: DebugFormat::Dwarf,
-                path: "flags.elf".into(),
-                functions: BTreeMap::from([(
-                    0x1000,
-                    DebugEntry {
-                        function: DebugFunction {
-                            name: "access".into(),
-                            return_type: Some(i32_type.clone()),
-                            parameters: [
-                                ("field", ty.pointer(8, "*")),
-                                ("branch", i32_type.clone()),
-                            ]
+        flags
+    }
+
+    fn render_bitfields(words: &[u32], ty: DebugType) -> String {
+        let i32_type = DebugType::named("int", Some(ValueType::Signed(32)), Some(4));
+        let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+        let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        let symbols = DebugSymbols {
+            format: DebugFormat::Dwarf,
+            path: "flags.elf".into(),
+            functions: BTreeMap::from([(
+                0x1000,
+                DebugEntry {
+                    function: DebugFunction {
+                        name: "access".into(),
+                        return_type: Some(i32_type.clone()),
+                        parameters: [("field", ty.pointer(8, "*")), ("branch", i32_type)]
                             .into_iter()
                             .map(|(name, ty)| DebugVariable {
                                 name: name.into(),
@@ -268,41 +304,104 @@ mod tests {
                                 locations: Vec::new(),
                             })
                             .collect(),
-                            locals: Vec::new(),
-                            variadic: false,
-                            parameters_known: true,
-                        },
-                        default_calling_convention: true,
+                        locals: Vec::new(),
+                        variadic: false,
+                        parameters_known: true,
                     },
-                )]),
-            };
-            decompile_with_debug(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&symbols))
-                .unwrap()
-                .to_string()
+                    default_calling_convention: true,
+                },
+            )]),
         };
+        decompile_with_debug(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&symbols))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn aarch64_recovers_bitfield_reads_only_when_the_original_load_is_dead() {
+        let flags = flags_record();
         let load = 0x3940_0008; // ldrb w8, [x0]
         let extract = 0x1200_0900; // and w0, w8, #7
         let ret = 0xd65f_03c0;
-        let c = render(&[load, extract, ret], flags.clone());
+        let c = render_bitfields(&[load, extract, ret], flags.clone());
         assert!(c.contains("field->enabled") && !c.contains("__read"), "{c}");
-        let c = render(&[load, 0x1303_1d00, ret], flags.clone()); // sbfx w0, w8, #3, #5
+        let c = render_bitfields(&[load, 0x1303_1d00, ret], flags.clone()); // sbfx w0, w8, #3, #5
         assert!(
             c.contains("(uint32_t)(field->delta)") && !c.contains("__read"),
             "{c}"
         );
 
-        let c = render(&[load, 0x1200_0100, ret], flags.clone()); // and w0, w8, #1
+        let c = render_bitfields(&[load, 0x1200_0100, ret], flags.clone()); // and w0, w8, #1
         assert!(c.contains("__read8") && !c.contains("field->"), "{c}");
-        let c = render(&[load, 0x5303_1d00, ret], flags.clone()); // ubfx w0, w8, #3, #5
+        let c = render_bitfields(&[load, 0x5303_1d00, ret], flags.clone()); // ubfx w0, w8, #3, #5
         assert!(c.contains("__read8") && !c.contains("field->"), "{c}");
-        let c = render(&[load, extract, ret], flags.clone().qualified("volatile"));
+        let c = render_bitfields(&[load, extract, ret], flags.clone().qualified("volatile"));
         assert!(c.contains("__read8") && !c.contains("field->"), "{c}");
 
         let mut branch = [load, extract, 0x3400_0061, 0x0b08_0000, ret, ret]; // cbz w1, ret; add w0, w0, w8
-        let c = render(&branch, flags.clone());
+        let c = render_bitfields(&branch, flags.clone());
         assert!(c.contains("__read8") && !c.contains("field->"), "{c}");
         branch[3] = 0x1100_0400; // add w0, w0, #1 (no further use of w8)
-        let c = render(&branch, flags);
+        let c = render_bitfields(&branch, flags);
         assert!(c.contains("field->enabled") && !c.contains("__read"), "{c}");
+    }
+
+    #[test]
+    fn aarch64_bitfield_stores_require_identical_storage_and_a_dead_temporary() {
+        let flags = flags_record();
+        let load = 0x3940_0008; // ldrb w8, [x0]
+        let insert = 0x331d_1028; // bfi w8, w1, #3, #5
+        let store = 0x3900_0008; // strb w8, [x0]
+        let ret = 0xd65f_03c0;
+        let words = [load, insert, store, ret];
+        let c = render_bitfields(&words, flags.clone());
+        assert!(
+            c.contains("field->delta = branch;") && !c.contains("__read"),
+            "{c}"
+        );
+
+        for (words, ty) in [
+            (vec![load, insert, 0x3900_0408, ret], flags.clone()), // strb w8, [x0, #1]
+            (vec![load, 0x331d_0c28, store, ret], flags.clone()),  // bfi w8, w1, #3, #4
+            (vec![load, insert, store, 0x0b08_0040, ret], flags.clone()), // add w0, w2, w8
+            (words.to_vec(), flags.clone().qualified("const")),
+            (words.to_vec(), flags.clone().qualified("volatile")),
+        ] {
+            let c = render_bitfields(&words, ty);
+            assert!(
+                c.contains("__read8") && c.contains("__write8") && !c.contains("field->"),
+                "{c}"
+            );
+        }
+    }
+
+    #[test]
+    fn aarch64_packed_bitfield_stores_match_the_clear_and_insert_ranges() {
+        let flags = flags_record();
+        let load = 0x7940_0008; // ldrh w8, [x0]
+        let insert = 0x531d_1029; // ubfiz w9, w1, #3, #5
+        let clear = 0x1218_6908; // and w8, w8, #0xffffff07
+        let merge = 0x2a09_0108; // orr w8, w8, w9
+        let store = 0x7900_0008; // strh w8, [x0]
+        let ret = 0xd65f_03c0;
+        for leading in [[load, insert], [insert, load]] {
+            let words = [leading[0], leading[1], clear, merge, store, ret];
+            let c = render_bitfields(&words, flags.clone());
+            assert!(
+                c.contains("field->delta = branch;") && !c.contains("__read"),
+                "{c}"
+            );
+        }
+
+        for words in [
+            vec![load, insert, clear, 0x2a09_0508, store, ret], // orr ..., w9, lsl #1
+            vec![load, insert, clear, merge, store, 0x0b09_0040, ret], // add w0, w2, w9
+        ] {
+            let c = render_bitfields(&words, flags.clone());
+            assert!(
+                c.contains("__read16") && c.contains("__write16") && !c.contains("field->"),
+                "{c}"
+            );
+        }
     }
 }

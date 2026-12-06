@@ -1,8 +1,9 @@
 use super::{
     Arm64Effect, Arm64Operand, Arm64Predicate, Flow, IrBlock, IrExit, IrOperation, Line, Printer,
-    Register, cast, cpu, ordinary_return, register_index, word_offsets,
+    Register, ValueType, cast, cpu, literal, ordinary_return, register_index, word_offsets,
 };
-use cpu::{BitfieldKind, BitfieldMove, low_bits};
+use crate::debug::BitfieldAccess;
+use cpu::{BitfieldKind, BitfieldMove, LogicOperand, ValueOp, low_bits};
 use std::collections::BTreeSet;
 
 pub(super) fn bitfield(operator: &str, width: u8, operands: &[String]) -> Option<String> {
@@ -85,6 +86,151 @@ pub(super) fn immediate(text: &str) -> Option<u8> {
     }
 }
 
+enum FieldValue {
+    Register { index: u8, width: u8, shift: u8 },
+    Constant(u64),
+}
+
+struct FieldStore<'a> {
+    load: &'a IrOperation,
+    sequence: &'a [IrOperation],
+    field: (u8, u8, FieldValue),
+    scratch: Option<u8>,
+}
+
+fn field_update(
+    operation: ValueOp,
+    storage: u8,
+    access_width: u8,
+    constant: Option<(u8, u64)>,
+) -> Option<(u8, u8, FieldValue)> {
+    match operation {
+        ValueOp::Bitfield { dst, src, field }
+            if dst == storage
+                && src != storage
+                && field.kind == BitfieldKind::Insert
+                && field.width >= access_width =>
+        {
+            let range = field.range();
+            if range.destination_lsb + range.count > access_width {
+                return None;
+            }
+            let value = match constant {
+                Some((reg, value)) if reg == src => {
+                    FieldValue::Constant((value >> range.source_lsb) & low_bits(range.count))
+                }
+                None if src == 31 => FieldValue::Constant(0),
+                None => FieldValue::Register {
+                    index: src,
+                    width: field.width,
+                    shift: range.source_lsb,
+                },
+                _ => return None,
+            };
+            Some((range.destination_lsb, range.count, value))
+        }
+        ValueOp::Logic {
+            dst,
+            src,
+            op,
+            value: LogicOperand::Immediate(immediate),
+            wide,
+        } if dst == storage
+            && src == storage
+            && (wide || access_width <= 32)
+            && constant.is_none() =>
+        {
+            let mask = low_bits(access_width);
+            let (changed, value) = match op {
+                0 => (mask & !immediate, 0),               // AND clears bits.
+                1 => (mask & immediate, mask & immediate), // ORR sets bits.
+                _ => return None,
+            };
+            if changed == 0 {
+                return None;
+            }
+            let start = changed.trailing_zeros() as u8;
+            let bits = changed >> start;
+            let width = bits.trailing_ones() as u8;
+            (bits == low_bits(width)).then_some((
+                start,
+                width,
+                FieldValue::Constant(value >> start),
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn masked_field_update(
+    prepare: ValueOp,
+    clear: ValueOp,
+    merge: ValueOp,
+    storage: u8,
+    access_width: u8,
+) -> Option<((u8, u8, FieldValue), u8)> {
+    let ValueOp::Bitfield {
+        dst: scratch,
+        src,
+        field,
+    } = prepare
+    else {
+        return None;
+    };
+    if field.kind != BitfieldKind::Unsigned || scratch == storage || src == storage || scratch == 31
+    {
+        return None;
+    }
+    let ValueOp::Logic {
+        dst,
+        src: preserve,
+        op: 0,
+        value: LogicOperand::Immediate(mask),
+        wide,
+    } = clear
+    else {
+        return None;
+    };
+    let range = field.range();
+    if dst != storage
+        || preserve != storage
+        || (!wide && access_width > 32)
+        || range.destination_lsb + range.count > access_width
+        || (!mask & low_bits(access_width)) != (low_bits(range.count) << range.destination_lsb)
+    {
+        return None;
+    }
+    let ValueOp::Logic {
+        dst,
+        src: left,
+        op: 1,
+        value: LogicOperand::Register(right),
+        wide,
+    } = merge
+    else {
+        return None;
+    };
+    let inputs = (left, right.register);
+    if dst != storage
+        || right.invert
+        || right.amount != 0
+        || (!wide && access_width > 32)
+        || (inputs != (storage, scratch) && inputs != (scratch, storage))
+    {
+        return None;
+    }
+    let value = if src == 31 {
+        FieldValue::Constant(0)
+    } else {
+        FieldValue::Register {
+            index: src,
+            width: field.width,
+            shift: range.source_lsb,
+        }
+    };
+    Some(((range.destination_lsb, range.count, value), scratch))
+}
+
 impl Printer<'_> {
     pub(super) fn fold_bitfield_read(
         &self,
@@ -159,10 +305,16 @@ impl Printer<'_> {
         if lsb + bits > available {
             return None;
         }
-        let member =
-            self.bitfield_memory(load, address, *access_width, lsb as u8, bits as u8, signed)?;
+        let (member, _) = self.bitfield_memory(
+            load,
+            address,
+            *access_width,
+            lsb as u8,
+            bits as u8,
+            BitfieldAccess::Read { signed },
+        )?;
         if source != destination
-            && !self.bitfield_source_dead(blocks, block, index + 1, *source_index)
+            && !self.bitfield_register_dead(blocks, block, index + 1, *source_index)
         {
             return None;
         }
@@ -174,7 +326,170 @@ impl Printer<'_> {
         })
     }
 
-    fn bitfield_source_dead(
+    pub(super) fn fold_bitfield_store(
+        &self,
+        blocks: &[IrBlock],
+        block: &IrBlock,
+        index: usize,
+        body: &mut Vec<Line>,
+    ) -> Option<String> {
+        let Arm64Effect::Store {
+            source: storage_register @ Register::General { index: storage },
+            second: None,
+            address,
+            access_width,
+            unprivileged: false,
+        } = block.operations[index].arm64_effect.as_ref()?
+        else {
+            return None;
+        };
+        let FieldStore {
+            load,
+            sequence,
+            field: (lsb, width, value),
+            scratch,
+        } = self.bitfield_store_ops(&block.operations[..index], *storage, *access_width)?;
+        let Arm64Effect::Load {
+            destination,
+            second: None,
+            address: original_address,
+            access_width: original_width,
+            signed: false,
+            unprivileged: false,
+            ..
+        } = load.arm64_effect.as_ref()?
+        else {
+            return None;
+        };
+        if destination != storage_register
+            || original_address != address
+            || original_width != access_width
+        {
+            return None;
+        }
+        let mut removed_registers = cpu::register_mask(*storage);
+        if let Some(register) = scratch {
+            removed_registers |= cpu::register_mask(register);
+        }
+        if cpu::value_op(&self.report.instructions[&load.address]).reads_mask() & removed_registers
+            != 0
+        {
+            return None;
+        }
+        let (member, signed) = self.bitfield_memory(
+            load,
+            address,
+            *access_width,
+            lsb,
+            width,
+            BitfieldAccess::Write,
+        )?;
+        let line_start = body.len().checked_sub(sequence.len())?;
+        if body[line_start..]
+            .iter()
+            .zip(sequence)
+            .any(|(line, operation)| line.address != Some(operation.address))
+            || !self.bitfield_register_dead(blocks, block, index + 1, *storage)
+            || scratch.is_some_and(|register| {
+                !self.bitfield_register_dead(blocks, block, index + 1, register)
+            })
+        {
+            return None;
+        }
+        let value = self.bitfield_value(value, width, signed);
+        body.truncate(line_start);
+        Some(format!("{member} = {value};"))
+    }
+
+    fn bitfield_store_ops<'a>(
+        &self,
+        operations: &'a [IrOperation],
+        storage: u8,
+        width: u8,
+    ) -> Option<FieldStore<'a>> {
+        let [.., preceding, update] = operations else {
+            return None;
+        };
+        let decoded =
+            |operation: &IrOperation| cpu::value_op(&self.report.instructions[&operation.address]);
+        let (sequence, constant) = match decoded(preceding) {
+            ValueOp::Constant { dst, value } if dst != storage => (
+                operations.get(operations.len().checked_sub(3)?..)?,
+                Some((dst, value)),
+            ),
+            _ => (&operations[operations.len() - 2..], None),
+        };
+        if let Some(field) = field_update(decoded(update), storage, width, constant) {
+            return Some(FieldStore {
+                load: &sequence[0],
+                sequence,
+                field,
+                scratch: constant.map(|(register, _)| register),
+            });
+        }
+
+        // A narrow packed transfer may clear and merge an independently prepared field.
+        let [.., first, second, clear, merge] = operations else {
+            return None;
+        };
+        let (load, prepare) = if matches!(first.arm64_effect, Some(Arm64Effect::Load { .. })) {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let (field, scratch) = masked_field_update(
+            decoded(prepare),
+            decoded(clear),
+            decoded(merge),
+            storage,
+            width,
+        )?;
+        Some(FieldStore {
+            load,
+            sequence: &operations[operations.len() - 4..],
+            field,
+            scratch: Some(scratch),
+        })
+    }
+
+    fn bitfield_value(&self, value: FieldValue, bits: u8, signed: bool) -> String {
+        match value {
+            FieldValue::Register {
+                index,
+                width,
+                shift,
+            } => {
+                if shift == 0
+                    && self.registers.written & cpu::register_mask(index) == 0
+                    && let Some(parameter) = self.parameter(usize::from(index))
+                    && matches!(
+                        parameter.value_type,
+                        ValueType::Signed(_) | ValueType::Unsigned(_)
+                    )
+                    && parameter.value_type.bits(64) >= u32::from(bits)
+                {
+                    return parameter.name.clone();
+                }
+                let value = self.register(Register::General { index }, width);
+                if shift == 0 {
+                    value
+                } else {
+                    format!("({value}) >> {shift}")
+                }
+            }
+            FieldValue::Constant(value) => {
+                let shift = 64 - bits;
+                let extended = ((value << shift) as i64) >> shift;
+                if signed && extended < 0 {
+                    extended.to_string()
+                } else {
+                    literal(value)
+                }
+            }
+        }
+    }
+
+    fn bitfield_register_dead(
         &self,
         blocks: &[IrBlock],
         block: &IrBlock,

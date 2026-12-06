@@ -828,6 +828,11 @@ impl<'a> Printer<'a> {
                     );
                 }
             }
+            if let Some(statement) = self.fold_bitfield_store(blocks, block, index, &mut body) {
+                push(&mut body, operation.address, statement);
+                previous = float::advance_comparison(previous, operation);
+                continue;
+            }
             let folded_value = self
                 .conditional_value(conditions, block, index)
                 .or_else(|| self.carry_value(conditions, block, index))

@@ -1,5 +1,5 @@
 use super::{Arm64Address, Arm64Operand, IrOperation, Printer, ValueType, cast, register_index};
-use crate::debug::{DebugType, ScalarKind, ScalarPointee};
+use crate::debug::{BitfieldAccess, DebugType, ScalarKind, ScalarPointee};
 use crate::decompile::arm64_abi::{IndexWidth, ScaledArgument};
 
 #[derive(Clone, Copy)]
@@ -130,22 +130,25 @@ impl Printer<'_> {
         access_width: u8,
         lsb: u8,
         width: u8,
-        signed: bool,
-    ) -> Option<String> {
+        access: BitfieldAccess,
+    ) -> Option<(String, bool)> {
+        let store = matches!(access, BitfieldAccess::Write);
         let argument = self.argument_memory(load, address)?;
-        let record = argument.ty.bitfield_record()?;
+        let record = argument.ty.bitfield_record(store)?;
         let index = self.record_index(&argument, record.size)?;
         let stride = i64::try_from(record.size).ok()?;
         let offset = argument.offset.rem_euclid(stride) as u64;
-        if offset.checked_add(u64::from(access_width / 8))? > record.size {
+        let end = offset.checked_add(u64::from(access_width / 8))?;
+        if end > record.size || (store && record.overlaps_volatile(offset * 8..end * 8)) {
             return None;
         }
-        let member = record.bitfield(offset * 8 + u64::from(lsb), width, signed)?;
-        Some(argument.member(
+        let (member, signed) = record.bitfield(offset * 8 + u64::from(lsb), width, access)?;
+        let expression = argument.member(
             index.as_deref(),
             argument.offset.div_euclid(stride),
             &member,
-        ))
+        );
+        Some((expression, signed))
     }
 
     pub(super) fn typed_memory(
