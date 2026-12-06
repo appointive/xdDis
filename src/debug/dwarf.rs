@@ -419,6 +419,10 @@ impl<'a> Reader<'a, '_> {
                     _ => None,
                 };
                 let mut ty = DebugType::named(&name, repr, size);
+                ty.is_bool = matches!(
+                    encoding,
+                    Some(AttributeValue::Encoding(gimli::DW_ATE_boolean))
+                );
                 if matches!(
                     encoding,
                     Some(AttributeValue::Encoding(gimli::DW_ATE_float))
@@ -474,6 +478,10 @@ impl<'a> Reader<'a, '_> {
                 );
                 typedef.float_bits = target.as_ref().and_then(|ty| ty.float_bits);
                 typedef.neon_vector = target.as_ref().is_some_and(|ty| ty.neon_vector);
+                typedef.is_bool = target.as_ref().is_some_and(|ty| ty.is_bool);
+                typedef.is_const = target.as_ref().is_some_and(|ty| ty.is_const);
+                typedef.pointee_size = target.as_ref().and_then(|ty| ty.pointee_size);
+                typedef.scalar_pointee = target.as_ref().and_then(|ty| ty.scalar_pointee);
                 typedef.is_void = target.is_some_and(|ty| ty.is_void);
                 typedef
             }

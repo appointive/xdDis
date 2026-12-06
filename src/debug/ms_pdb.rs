@@ -637,12 +637,7 @@ impl Reader<'_, '_, '_, '_> {
                     declarator: result
                         .declarator
                         .replace('$', &format!("$({})", arguments.join(", "))),
-                    representation: None,
-                    size: None,
-                    pointee_size: None,
-                    is_void: false,
-                    float_bits: None,
-                    neon_vector: false,
+                    ..DebugType::named("", None, None)
                 }
             }
             _ => return None,
@@ -684,6 +679,7 @@ fn primitive_type(primitive: pdb::PrimitiveType) -> Option<DebugType> {
         _ => return None,
     };
     let mut ty = DebugType::named(name, sign.and_then(|sign| integer(size, sign)), Some(size));
+    ty.is_bool = matches!(primitive.kind, Bool8 | Bool16 | Bool32 | Bool64);
     ty.float_bits = match primitive.kind {
         F16 => Some(16),
         F32 | F32PP => Some(32),

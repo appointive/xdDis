@@ -106,6 +106,9 @@ pub struct IrOperation {
     pub arm64_stack_access: Option<Arm64StackAccess>,
     #[serde(skip)]
     pub(super) arm64_sp_offset: Option<i64>,
+    /// Entry argument underlying this transfer or pure address calculation.
+    #[serde(skip)]
+    pub(super) arm64_argument_address: Option<super::arm64_abi::ArgumentAddress>,
     #[serde(skip)]
     pub(super) arm64_frame_registers: u32,
     #[serde(skip)]
@@ -300,6 +303,7 @@ pub fn lift_ir(
                             arm64_vector: None,
                             arm64_stack_access: None,
                             arm64_sp_offset: None,
+                            arm64_argument_address: None,
                             arm64_frame_registers: 0,
                             arm64_redundant_float_store: false,
                             arm64_call: None,
@@ -592,6 +596,7 @@ fn control_flow_block(report: &Analysis, mode: Mode, address: u64, recovered: bo
             arm64_vector,
             arm64_stack_access: None,
             arm64_sp_offset: None,
+            arm64_argument_address: None,
             arm64_frame_registers: 0,
             arm64_redundant_float_store: false,
             arm64_call: None,

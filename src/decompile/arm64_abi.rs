@@ -176,6 +176,7 @@ pub(super) fn annotate(
             let instruction = &report.instructions[&operation.address];
             operation.arm64_sp_offset = state.sp_offset();
             operation.arm64_stack_access = state.stack_access(operation);
+            operation.arm64_argument_address = state.argument_address(operation);
             operation.arm64_frame_registers = state.frame_registers(operation);
             operation.arm64_redundant_float_store = operation
                 .arm64_float
@@ -244,10 +245,26 @@ pub(super) fn annotate(
     observed.into_inputs()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ArgumentAddress {
+    pub(super) register: u8,
+    pub(super) offset: i64,
+}
+
+impl ArgumentAddress {
+    fn displaced(self, offset: i64) -> Option<Self> {
+        Some(Self {
+            offset: self.offset.checked_add(offset)?,
+            ..self
+        })
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Value {
     Constant(u64),
     ImageAddress(u64),
+    Argument(ArgumentAddress),
     Stack(i64),
     EntrySaved(u8),
     EntryLink,
@@ -303,6 +320,12 @@ impl State {
             ..Self::default()
         };
         state.values[STACK_POINTER] = Some(Value::Stack(0));
+        for register in 0..8 {
+            state.values[usize::from(register)] = Some(Value::Argument(ArgumentAddress {
+                register,
+                offset: 0,
+            }));
+        }
         for index in 19..30 {
             state.values[index] = Some(Value::EntrySaved(index as u8));
         }
@@ -852,6 +875,7 @@ impl State {
             Some(Value::Constant(value)) => Some(Value::Constant(low_bits(value, width))),
             Some(
                 value @ (Value::Stack(_)
+                | Value::Argument(_)
                 | Value::EntrySaved(_)
                 | Value::EntryLink
                 | Value::SignedLink { .. }),
@@ -1089,6 +1113,7 @@ impl State {
                 match self.register(plain_register(source)?)? {
                     Constant(base) => Constant(base.wrapping_add_signed(offset)),
                     ImageAddress(base) => ImageAddress(base.wrapping_add_signed(offset)),
+                    Value::Argument(base) => Value::Argument(base.displaced(offset)?),
                     Stack(base) => Stack(base.checked_add(offset)?),
                     saved
                     @ (Value::EntrySaved(_) | Value::EntryLink | Value::SignedLink { .. })
@@ -1150,6 +1175,48 @@ impl State {
         self.stack_location(address, width, pair)
     }
 
+    fn argument_address(&self, operation: &IrOperation) -> Option<ArgumentAddress> {
+        let value = match (&operation.arm64_effect, operation.arm64_float) {
+            (Some(Arm64Effect::Load { address, .. } | Arm64Effect::Store { address, .. }), _) => {
+                self.argument_memory(address)?
+            }
+            (
+                Some(Arm64Effect::Compute {
+                    width: 64,
+                    sets_flags: false,
+                    operator: operator @ ("add" | "sub" | "copy"),
+                    operands,
+                    ..
+                }),
+                _,
+            ) => self.compute(operator, 64, operands)?,
+            (
+                _,
+                Some(
+                    Arm64FloatEffect::Load { address, .. }
+                    | Arm64FloatEffect::Store { address, .. },
+                ),
+            ) => self.argument_memory(&address.into())?,
+            _ => return None,
+        };
+        let Value::Argument(argument) = value else {
+            return None;
+        };
+        Some(argument)
+    }
+
+    fn argument_memory(&self, address: &Arm64Address) -> Option<Value> {
+        let Arm64Address::Base {
+            base,
+            writeback: None,
+            ..
+        } = address
+        else {
+            return None;
+        };
+        self.register(*base)
+    }
+
     fn stack_location(
         &self,
         address: &Arm64Address,
@@ -1184,6 +1251,7 @@ impl State {
         {
             let value = match self.register(*base) {
                 Some(Value::Stack(base)) => base.checked_add(*offset).map(Value::Stack),
+                Some(Value::Argument(base)) => base.displaced(*offset).map(Value::Argument),
                 Some(Value::Constant(base)) => {
                     Some(Value::Constant(base.wrapping_add_signed(*offset)))
                 }

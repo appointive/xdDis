@@ -784,8 +784,14 @@ impl Printer<'_> {
                 }
                 let location = location.into();
                 let bits = destination.width.bits();
-                let memory = self.memory(&location);
-                if let Some(second) = second {
+                if let Some(access) =
+                    self.typed_memory(operation, &location, bits, super::memory::Access::FloatLoad)
+                {
+                    for (lane, register) in std::iter::once(destination).chain(second).enumerate() {
+                        self.assign_float(body, address, register, &access.element(lane));
+                    }
+                } else if let Some(second) = second {
+                    let memory = self.memory(&location);
                     let pair = format!("pair_{address:x}");
                     push(
                         body,
@@ -795,6 +801,7 @@ impl Printer<'_> {
                     self.assign_float(body, address, destination, &format!("{pair}.first"));
                     self.assign_float(body, address, second, &format!("{pair}.second"));
                 } else {
+                    let memory = self.memory(&location);
                     self.assign_float(
                         body,
                         address,
@@ -821,6 +828,21 @@ impl Printer<'_> {
                 }
                 let location = location.into();
                 let bits = source.width.bits();
+                if let Some(access) = self.typed_memory(
+                    operation,
+                    &location,
+                    bits,
+                    super::memory::Access::FloatStore,
+                ) {
+                    for (lane, register) in std::iter::once(source).chain(second).enumerate() {
+                        push(
+                            body,
+                            address,
+                            format!("{} = {};", access.element(lane), read(register)),
+                        );
+                    }
+                    return;
+                }
                 let value = read(source);
                 let memory = self.memory(&location);
                 let statement = if let Some(second) = second {

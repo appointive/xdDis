@@ -273,9 +273,25 @@ pub struct DebugType {
     pub(crate) representation: Option<ValueType>,
     pub(crate) size: Option<u64>,
     pub(crate) pointee_size: Option<u64>,
+    pub(crate) scalar_pointee: Option<ScalarPointee>,
     pub(crate) is_void: bool,
     pub(crate) float_bits: Option<u8>,
     pub(crate) neon_vector: bool,
+    is_bool: bool,
+    is_const: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarKind {
+    Integer { signed: bool },
+    Float,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ScalarPointee {
+    pub(crate) kind: ScalarKind,
+    pub(crate) bits: u8,
+    pub(crate) read_only: bool,
 }
 
 impl DebugType {
@@ -312,13 +328,36 @@ impl DebugType {
             representation,
             size,
             pointee_size: None,
+            scalar_pointee: None,
             is_void: name == "void",
             float_bits: None,
             neon_vector: false,
+            is_bool: false,
+            is_const: false,
         }
     }
 
     fn pointer(mut self, size: u64, operator: &str) -> Self {
+        self.scalar_pointee = if operator == "*" && !self.is_bool && !self.is_void {
+            let layout = match self.representation {
+                Some(ValueType::Signed(bits)) => Some((ScalarKind::Integer { signed: true }, bits)),
+                Some(ValueType::Unsigned(bits)) => {
+                    Some((ScalarKind::Integer { signed: false }, bits))
+                }
+                _ => self
+                    .float_bits
+                    .map(|bits| (ScalarKind::Float, u32::from(bits))),
+            };
+            layout.and_then(|(kind, bits)| {
+                (Some(u64::from(bits)) == self.size?.checked_mul(8)).then_some(ScalarPointee {
+                    kind,
+                    bits: u8::try_from(bits).ok()?,
+                    read_only: self.is_const,
+                })
+            })
+        } else {
+            None
+        };
         self.pointee_size = if operator == "*" && !self.is_void {
             self.size
         } else {
@@ -339,6 +378,8 @@ impl DebugType {
         self.is_void = false;
         self.float_bits = None;
         self.neon_vector = false;
+        self.is_bool = false;
+        self.is_const = false;
         self
     }
 
@@ -349,6 +390,7 @@ impl DebugType {
         );
         self.representation = None;
         self.pointee_size = None;
+        self.scalar_pointee = None;
         self.float_bits = None;
         self.neon_vector = false;
         self.size = self
@@ -359,6 +401,7 @@ impl DebugType {
     }
 
     fn qualified(mut self, qualifier: &str) -> Self {
+        self.is_const |= qualifier == "const";
         if self.declarator.contains("*$") {
             self.declarator = self.declarator.replace("*$", &format!("* {qualifier} $"));
         } else {
@@ -385,6 +428,119 @@ mod tests {
         decompile::{Abi, Arm64CallLocation, decompile_with_debug, lift_ir},
         image::Mode,
     };
+
+    #[test]
+    fn aarch64_renders_typed_scalar_memory_when_the_pointer_origin_is_known() {
+        let u64_type = || DebugType::named("uint64_t", integer(8, false), Some(8));
+        let parameters = [
+            ("dst", u64_type().pointer(8, "*")),
+            ("src", u64_type().qualified("const").pointer(8, "*")),
+            ("slot", DebugType::named("int", integer(4, true), Some(4))),
+            ("value", u64_type()),
+            ("fout", DebugType::floating(64).pointer(8, "*")),
+            (
+                "fin",
+                DebugType::floating(64).qualified("const").pointer(8, "*"),
+            ),
+        ];
+        let debug = DebugSymbols {
+            format: DebugFormat::Dwarf,
+            path: "typed.elf".into(),
+            functions: BTreeMap::from([(
+                0x1000,
+                DebugEntry {
+                    function: DebugFunction {
+                        name: "access".into(),
+                        return_type: Some(DebugType::named("void", None, None)),
+                        parameters: parameters
+                            .into_iter()
+                            .map(|(name, ty)| DebugVariable {
+                                name: name.into(),
+                                value_type: Some(ty),
+                                locations: Vec::new(),
+                            })
+                            .collect(),
+                        locals: Vec::new(),
+                        variadic: false,
+                        parameters_known: true,
+                    },
+                    default_calling_convention: true,
+                },
+            )]),
+        };
+        let render = |words: &[u32]| {
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let image = Image::raw(&bytes, Mode::Arm64, 0x1000).unwrap();
+            let report = analyze(&image, &[], Options::default()).unwrap();
+            decompile_with_debug(&report, Mode::Arm64, 0x1000, Abi::Aapcs64, Some(&debug))
+                .unwrap()
+                .to_string()
+        };
+        let fixed = render(&[
+            0xaa00_03e8, // mov x8, x0
+            0xa941_2829, // ldp x9, x10, [x1, #16]
+            0xa900_a909, // stp x9, x10, [x8, #8]
+            0xd65f_03c0, // ret
+        ]);
+        assert!(
+            fixed.contains("x9 = src[2];") && fixed.contains("x10 = src[3];"),
+            "{fixed}"
+        );
+        assert!(
+            fixed.contains("dst[1] = x9;") && fixed.contains("dst[2] = x10;"),
+            "{fixed}"
+        );
+        assert!(
+            !fixed.contains("x8") && !fixed.contains("uintptr_t"),
+            "{fixed}"
+        );
+
+        let indexed = render(&[
+            0xf822_d803, // str x3, [x0, w2, sxtw #3]
+            0xfc62_d8a0, // ldr d0, [x5, w2, sxtw #3]
+            0xfd00_0480, // str d0, [x4, #8]
+            0xd65f_03c0, // ret
+        ]);
+        assert!(indexed.contains("dst[slot] = value;"), "{indexed}");
+        assert!(
+            indexed.contains("d0 = fin[slot];") && indexed.contains("fout[1] = d0;"),
+            "{indexed}"
+        );
+
+        let fallback = render(&[
+            0x3940_0429, // ldrb w9, [x1, #1]
+            0xf840_082a, // ldtr x10, [x1]
+            0xf900_0023, // str x3, [x1] (declared pointer to const)
+            0xd65f_03c0, // ret
+        ]);
+        assert!(
+            fallback.contains("__read8(") && fallback.contains("__read_unprivileged64("),
+            "{fallback}"
+        );
+        assert!(
+            fallback.contains("__write64(") && !fallback.contains("src["),
+            "{fallback}"
+        );
+
+        let mut branch = [
+            0x9100_4008, // add x8, x0, #16
+            0x3400_0042, // cbz w2, join
+            0x9100_6008, // add x8, x0, #24
+            0xf900_0103, // join: str x3, [x8]
+            0xd65f_03c0, // ret
+        ];
+        let disagree = render(&branch);
+        assert!(
+            disagree.contains("__write64(x8, value);") && !disagree.contains("dst["),
+            "{disagree}"
+        );
+        branch[2] = branch[0];
+        let agree = render(&branch);
+        assert!(
+            agree.contains("dst[2] = value;") && !agree.contains("x8"),
+            "{agree}"
+        );
+    }
 
     #[test]
     fn aarch64_scaled_countdowns_recover_typed_streams_on_unchanged_entry_paths() {

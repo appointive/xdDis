@@ -5,6 +5,7 @@ mod float;
 mod frame;
 mod loops;
 mod machine_reads;
+mod memory;
 mod vector;
 
 use super::{
@@ -959,6 +960,13 @@ impl<'a> Printer<'a> {
                 if *destination == Register::StackPointer && self.frame.hide_sp {
                     return;
                 }
+                if operation.arm64_argument_address.is_some_and(|origin| {
+                    self.parameter(usize::from(origin.register))
+                        .and_then(|parameter| parameter.source_type.as_ref()?.scalar_pointee)
+                        .is_some()
+                }) {
+                    self.folded_assignments.insert(address);
+                }
                 let mut args: Vec<_> = operands
                     .iter()
                     .map(|operand| self.operand(operand, *width))
@@ -1006,6 +1014,28 @@ impl<'a> Printer<'a> {
                         if let Some(slot) = self.frame.variable(access, lane) {
                             self.assign(body, address, register, *width, extension(slot));
                         }
+                    }
+                } else if !*unprivileged
+                    && *destination != Register::Zero
+                    && *second != Some(Register::Zero)
+                    && let Some(access) = self.typed_memory(
+                        operation,
+                        location,
+                        *access_width,
+                        memory::Access::IntegerLoad,
+                    )
+                {
+                    for (lane, register) in std::iter::once(*destination).chain(*second).enumerate()
+                    {
+                        let element = access.element(lane);
+                        let value = if access.signed && *signed && access_width < width {
+                            cast(*width, false, &element)
+                        } else if access.signed {
+                            cast(*access_width, false, &element)
+                        } else {
+                            extension(&element)
+                        };
+                        self.assign(body, address, register, *width, value);
                     }
                 } else if let Some(second) = second {
                     push(
@@ -1070,6 +1100,19 @@ impl<'a> Printer<'a> {
                                 format!("{slot} = {};", self.register(*second, *access_width)),
                             );
                         }
+                    }
+                } else if !*unprivileged
+                    && let Some(access) = self.typed_memory(
+                        operation,
+                        location,
+                        *access_width,
+                        memory::Access::IntegerStore,
+                    )
+                {
+                    push(body, address, format!("{} = {value};", access.element(0)));
+                    if let Some(second) = second {
+                        let value = self.register(*second, *access_width);
+                        push(body, address, format!("{} = {value};", access.element(1)));
                     }
                 } else if let Some(second) = second {
                     push(
