@@ -746,14 +746,45 @@ impl Reader<'_, '_, '_, '_> {
                 let TypeData::Member(member) = entry else {
                     continue;
                 };
-                if let Some(ty) =
+                let name = member.name.to_string().into_owned();
+                if let Some(TypeData::Bitfield(field)) = self
+                    .types
+                    .find(member.field_type)
+                    .ok()
+                    .and_then(|ty| ty.parse().ok())
+                {
+                    let Some(ty) = self.type_with_layout(
+                        field.underlying_type,
+                        depth + 1,
+                        RecordTypes::Embedded,
+                    ) else {
+                        continue;
+                    };
+                    let Some(offset) = member
+                        .offset
+                        .checked_mul(8)
+                        .and_then(|offset| offset.checked_add(u64::from(field.position)))
+                    else {
+                        continue;
+                    };
+                    if ty
+                        .size
+                        .and_then(|size| size.checked_mul(8))
+                        .is_some_and(|bits| {
+                            u64::from(field.position) + u64::from(field.length) <= bits
+                        })
+                    {
+                        fields.extend(RecordField::bitfield(
+                            name,
+                            offset,
+                            u64::from(field.length),
+                            &ty,
+                        ));
+                    }
+                } else if let Some(ty) =
                     self.type_with_layout(member.field_type, depth + 1, RecordTypes::Embedded)
                 {
-                    fields.extend(RecordField::new(
-                        member.name.to_string().into_owned(),
-                        member.offset,
-                        &ty,
-                    ));
+                    fields.extend(RecordField::new(name, member.offset, &ty));
                 }
             }
             let Some(next) = list.continuation else {

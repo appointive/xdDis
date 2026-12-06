@@ -96,10 +96,7 @@ pub(super) fn decompile(
         } else {
             &mut blocks
         };
-        destination.insert(
-            block.address,
-            printer.block(block, ir.blocks.len() == 1, &conditions),
-        );
+        destination.insert(block.address, printer.block(block, &ir.blocks, &conditions));
     }
     let mut disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
     disposable.append(&mut printer.folded_assignments);
@@ -810,7 +807,7 @@ impl<'a> Printer<'a> {
     fn block(
         &mut self,
         block: &IrBlock,
-        straight_line: bool,
+        blocks: &[IrBlock],
         conditions: &conditions::Conditions<'_>,
     ) -> Block {
         let mut body = Vec::new();
@@ -834,6 +831,7 @@ impl<'a> Printer<'a> {
             let folded_value = self
                 .conditional_value(conditions, block, index)
                 .or_else(|| self.carry_value(conditions, block, index))
+                .or_else(|| self.fold_bitfield_read(blocks, block, index, &mut body))
                 .or_else(|| {
                     let preceding = &block.operations[index.checked_sub(1)?];
                     self.fold_boolean_mask(preceding, operation, &mut body)
@@ -861,7 +859,7 @@ impl<'a> Printer<'a> {
         }
         if let Exit::Return(value) = &mut exit {
             self.fold_return(block, &mut body, value);
-            self.fold_float_return(&mut body, value, straight_line);
+            self.fold_float_return(&mut body, value, blocks.len() == 1);
             if self.frame.hide_sp {
                 while body
                     .last()

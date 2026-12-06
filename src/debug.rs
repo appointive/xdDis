@@ -278,11 +278,13 @@ pub struct DebugType {
     pub(crate) scalar_pointee: Option<ScalarPointee>,
     record_layout: Option<std::sync::Arc<RecordLayout>>,
     pointee_const: bool,
+    pointee_volatile: bool,
     pub(crate) is_void: bool,
     pub(crate) float_bits: Option<u8>,
     pub(crate) neon_vector: bool,
     is_bool: bool,
     is_const: bool,
+    is_volatile: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -335,11 +337,13 @@ impl DebugType {
             scalar_pointee: None,
             record_layout: None,
             pointee_const: false,
+            pointee_volatile: false,
             is_void: name == "void",
             float_bits: None,
             neon_vector: false,
             is_bool: false,
             is_const: false,
+            is_volatile: false,
         }
     }
 
@@ -366,12 +370,19 @@ impl DebugType {
         self.record_layout.as_deref()
     }
 
+    pub(crate) fn bitfield_record(&self) -> Option<&RecordLayout> {
+        (!self.pointee_volatile)
+            .then(|| self.pointed_record(false))
+            .flatten()
+    }
+
     fn pointer(mut self, size: u64, operator: &str) -> Self {
         self.scalar_pointee = (operator == "*").then(|| self.scalar_storage()).flatten();
         if operator != "*" || self.representation.is_some() {
             self.record_layout = None;
         }
         self.pointee_const = self.is_const;
+        self.pointee_volatile = self.is_volatile;
         self.pointee_size = if operator == "*" && !self.is_void {
             self.size
         } else {
@@ -394,6 +405,7 @@ impl DebugType {
         self.neon_vector = false;
         self.is_bool = false;
         self.is_const = false;
+        self.is_volatile = false;
         self
     }
 
@@ -407,6 +419,7 @@ impl DebugType {
         self.scalar_pointee = None;
         self.record_layout = None;
         self.pointee_const = false;
+        self.pointee_volatile = false;
         self.float_bits = None;
         self.neon_vector = false;
         self.size = self
@@ -418,6 +431,7 @@ impl DebugType {
 
     fn qualified(mut self, qualifier: &str) -> Self {
         self.is_const |= qualifier == "const";
+        self.is_volatile |= qualifier == "volatile";
         if self.declarator.contains("*$") {
             self.declarator = self.declarator.replace("*$", &format!("* {qualifier} $"));
         } else {

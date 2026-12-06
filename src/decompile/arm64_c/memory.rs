@@ -1,5 +1,5 @@
 use super::{Arm64Address, Arm64Operand, IrOperation, Printer, ValueType, cast, register_index};
-use crate::debug::{ScalarKind, ScalarPointee};
+use crate::debug::{DebugType, ScalarKind, ScalarPointee};
 use crate::decompile::arm64_abi::{IndexWidth, ScaledArgument};
 
 #[derive(Clone, Copy)]
@@ -18,6 +18,29 @@ enum Index {
 pub(super) struct Element {
     pub(super) expression: String,
     pub(super) signed: bool,
+}
+
+struct ArgumentMemory<'a> {
+    ty: &'a DebugType,
+    name: &'a str,
+    offset: i64,
+    index: Option<&'a Arm64Operand>,
+    proven_index: Option<ScaledArgument>,
+    dynamic_base: bool,
+}
+
+impl ArgumentMemory<'_> {
+    fn member(&self, index: Option<&str>, element: i64, member: &str) -> String {
+        let name = self.name;
+        if let Some(index) = index {
+            let index = biased_index(index, element);
+            format!("{name}[{index}].{member}")
+        } else if element == 0 {
+            format!("{name}->{member}")
+        } else {
+            format!("{name}[{element}].{member}")
+        }
+    }
 }
 
 impl Access {
@@ -52,14 +75,11 @@ impl Index {
 }
 
 impl Printer<'_> {
-    pub(super) fn typed_memory(
-        &self,
+    fn argument_memory<'a>(
+        &'a self,
         operation: &IrOperation,
-        address: &Arm64Address,
-        bits: u8,
-        access: Access,
-        paired: bool,
-    ) -> Option<impl Iterator<Item = Element>> {
+        address: &'a Arm64Address,
+    ) -> Option<ArgumentMemory<'a>> {
         let Arm64Address::Base {
             offset,
             index,
@@ -73,37 +93,87 @@ impl Printer<'_> {
         let parameter = self.parameter(usize::from(origin.register))?;
         let ty = parameter.source_type.as_ref()?;
         let offset = origin.offset.checked_add(*offset)?;
-        let size = i64::from(bits / 8);
-        let name = &parameter.name;
         let proven_index = match (index, operation.arm64_argument_index) {
             (Some(_), Some(index)) => origin.indexed(index)?.index,
             (Some(_), None) if origin.index.is_some() => return None,
             _ => origin.index,
         };
+        Some(ArgumentMemory {
+            ty,
+            name: &parameter.name,
+            offset,
+            index: index.as_ref(),
+            proven_index,
+            dynamic_base: origin.index.is_some(),
+        })
+    }
+
+    fn record_index(&self, argument: &ArgumentMemory<'_>, stride: u64) -> Option<Option<String>> {
+        if let Some(term) = argument.proven_index {
+            return Some(Some(self.argument_index(term, stride)?));
+        }
+        let Some(index) = argument.index else {
+            return Some(None);
+        };
+        if !stride.is_power_of_two() {
+            return None;
+        }
+        Some(Some(
+            self.element_index(index, stride.trailing_zeros() as u8)?,
+        ))
+    }
+
+    pub(super) fn bitfield_memory(
+        &self,
+        load: &IrOperation,
+        address: &Arm64Address,
+        access_width: u8,
+        lsb: u8,
+        width: u8,
+        signed: bool,
+    ) -> Option<String> {
+        let argument = self.argument_memory(load, address)?;
+        let record = argument.ty.bitfield_record()?;
+        let index = self.record_index(&argument, record.size)?;
+        let stride = i64::try_from(record.size).ok()?;
+        let offset = argument.offset.rem_euclid(stride) as u64;
+        if offset.checked_add(u64::from(access_width / 8))? > record.size {
+            return None;
+        }
+        let member = record.bitfield(offset * 8 + u64::from(lsb), width, signed)?;
+        Some(argument.member(
+            index.as_deref(),
+            argument.offset.div_euclid(stride),
+            &member,
+        ))
+    }
+
+    pub(super) fn typed_memory(
+        &self,
+        operation: &IrOperation,
+        address: &Arm64Address,
+        bits: u8,
+        access: Access,
+        paired: bool,
+    ) -> Option<impl Iterator<Item = Element>> {
+        let argument = self.argument_memory(operation, address)?;
+        let ArgumentMemory {
+            name,
+            ty,
+            offset,
+            index,
+            proven_index,
+            dynamic_base,
+        } = argument;
+        let size = i64::from(bits / 8);
         let (first, second) = if let Some(record) = ty.pointed_record(access.store()) {
             let stride = i64::try_from(record.size).ok()?;
-            let dynamic = if let Some(term) = proven_index {
-                Some(self.argument_index(term, record.size)?)
-            } else if let Some(index) = index {
-                if !record.size.is_power_of_two() {
-                    return None;
-                }
-                Some(self.element_index(index, record.size.trailing_zeros() as u8)?)
-            } else {
-                None
-            };
+            let dynamic = self.record_index(&argument, record.size)?;
             let field = |offset: i64| {
                 let element = offset.div_euclid(stride);
                 let (member, pointee) =
                     record.scalar_field(offset.rem_euclid(stride) as u64, bits, access.store())?;
-                let expression = if let Some(index) = &dynamic {
-                    let index = biased_index(index, element);
-                    format!("{name}[{index}].{member}")
-                } else if element == 0 {
-                    format!("{name}->{member}")
-                } else {
-                    format!("{name}[{element}].{member}")
-                };
+                let expression = argument.member(dynamic.as_deref(), element, &member);
                 access.element(expression, pointee, bits)
             };
             (
@@ -118,7 +188,7 @@ impl Printer<'_> {
             let pointee = ty.scalar_pointee?;
             let index = match (index, proven_index) {
                 (Some(index), _)
-                    if origin.index.is_none()
+                    if !dynamic_base
                         && offset == 0
                         && let Some(index) =
                             self.element_index(index, size.trailing_zeros() as u8) =>

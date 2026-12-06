@@ -426,8 +426,6 @@ impl<'a> Reader<'a, '_> {
         while let Some(node) = children.next()? {
             let member = node.entry();
             if member.tag() != gimli::DW_TAG_member
-                || member.attr_value(gimli::DW_AT_bit_size)?.is_some()
-                || member.attr_value(gimli::DW_AT_bit_offset)?.is_some()
                 || matches!(
                     member.attr_value(gimli::DW_AT_declaration)?,
                     Some(AttributeValue::Flag(true))
@@ -439,30 +437,54 @@ impl<'a> Reader<'a, '_> {
             {
                 continue;
             }
-            let offset = match member.attr_value(gimli::DW_AT_data_bit_offset)? {
+            let byte_offset = match member.attr_value(gimli::DW_AT_data_member_location)? {
+                Some(value) => self.member_offset(key.0, value),
+                None => Some(0),
+            };
+            let member_key = (key.0, member.offset());
+            let Some(ty) = self.underlying_type(member_key, depth, RecordTypes::Embedded)? else {
+                continue;
+            };
+            let byte_size = member
+                .attr_value(gimli::DW_AT_byte_size)?
+                .and_then(|attr| attr.udata_value());
+            let data_bits = member.attr_value(gimli::DW_AT_data_bit_offset)?;
+            let legacy_bits = member.attr_value(gimli::DW_AT_bit_offset)?;
+            let name = self.name(member_key)?.unwrap_or_default();
+            if let Some(width) = member.attr_value(gimli::DW_AT_bit_size)? {
+                let Some(width) = width.udata_value() else {
+                    continue;
+                };
+                let offset = if let Some(bits) = data_bits {
+                    bits.udata_value()
+                } else {
+                    // Legacy little-endian DWARF counts from the storage unit's MSB.
+                    let legacy_offset = || {
+                        let high = legacy_bits?.udata_value()?;
+                        let storage = byte_size.or(ty.size)?.checked_mul(8)?;
+                        let low = storage.checked_sub(high)?.checked_sub(width)?;
+                        byte_offset?.checked_mul(8)?.checked_add(low)
+                    };
+                    legacy_offset()
+                };
+                if let Some(offset) = offset {
+                    fields.extend(RecordField::bitfield(name, offset, width, &ty));
+                }
+                continue;
+            }
+            if legacy_bits.is_some() || byte_size.is_some_and(|size| Some(size) != ty.size) {
+                continue;
+            }
+            let offset = match data_bits {
                 Some(bits) => bits
                     .udata_value()
                     .filter(|bits| bits % 8 == 0)
                     .map(|bits| bits / 8),
-                None => match member.attr_value(gimli::DW_AT_data_member_location)? {
-                    Some(value) => self.member_offset(key.0, value),
-                    None => Some(0),
-                },
+                None => byte_offset,
             };
-            let member_key = (key.0, member.offset());
-            let Some(offset) = offset else { continue };
-            let Some(ty) = self.underlying_type(member_key, depth, RecordTypes::Embedded)? else {
-                continue;
-            };
-            if member
-                .attr_value(gimli::DW_AT_byte_size)?
-                .and_then(|attr| attr.udata_value())
-                .is_some_and(|size| Some(size) != ty.size)
-            {
-                continue;
+            if let Some(offset) = offset {
+                fields.extend(RecordField::new(name, offset, &ty));
             }
-            let name = self.name(member_key)?.unwrap_or_default();
-            fields.extend(RecordField::new(name, offset, &ty));
         }
         Ok(fields)
     }
@@ -580,10 +602,12 @@ impl<'a> Reader<'a, '_> {
                 typedef.neon_vector = target.as_ref().is_some_and(|ty| ty.neon_vector);
                 typedef.is_bool = target.as_ref().is_some_and(|ty| ty.is_bool);
                 typedef.is_const = target.as_ref().is_some_and(|ty| ty.is_const);
+                typedef.is_volatile = target.as_ref().is_some_and(|ty| ty.is_volatile);
                 typedef.pointee_size = target.as_ref().and_then(|ty| ty.pointee_size);
                 typedef.scalar_pointee = target.as_ref().and_then(|ty| ty.scalar_pointee);
                 typedef.record_layout = target.as_ref().and_then(|ty| ty.record_layout.clone());
                 typedef.pointee_const = target.as_ref().is_some_and(|ty| ty.pointee_const);
+                typedef.pointee_volatile = target.as_ref().is_some_and(|ty| ty.pointee_volatile);
                 typedef.is_void = target.is_some_and(|ty| ty.is_void);
                 typedef
             }
