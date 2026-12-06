@@ -33,16 +33,6 @@ impl LoopTest {
     }
 }
 
-pub(super) fn predecessors(blocks: &[IrBlock]) -> BTreeMap<u64, Vec<&IrBlock>> {
-    let mut incoming = BTreeMap::<u64, Vec<&IrBlock>>::new();
-    for block in blocks {
-        for target in targets(&block.terminator.exit).collect::<BTreeSet<_>>() {
-            incoming.entry(target).or_default().push(block);
-        }
-    }
-    incoming
-}
-
 pub(super) fn discover<'a>(
     blocks: &'a [IrBlock],
     entry: u64,

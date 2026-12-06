@@ -189,6 +189,8 @@ For 64-bit countdowns initialized by shifting a count into bytes, the C view use
 
 AArch64 disassembly and IR cover register and immediate `CCMP` and `CCMN` at both integer widths. The C view can fold adjacent comparisons followed by a branch into a compound condition. It preserves NZCV assignments when subsequent instructions read those flags.
 
+The disassembly uses the standard `CSET`, `CSETM`, `CINC`, `CINV`, and `CNEG` aliases where applicable. The C view reuses proven integer comparisons for branches and conditional selections across flag-preserving instructions and matching control-flow joins. If an operand has changed or the incoming conditions differ, it keeps the saved NZCV value.
+
 For fixed AArch64 call frames, the C view can omit verified register saves, frame setup, and stack adjustments. It can place outgoing constants in the call expression and represent independently written outgoing arguments as C variables. The renderer keeps explicit memory when an alias may escape or when code reads a stack area that a callee may overwrite. The disassembly and IR retain the underlying instructions.
 
 For 32-bit AArch64 selectors, xdDis can trace bounds through helper returns, branch tests, and AAPCS64 callee-saved registers. It explores the supported helper paths over known values and read-only ELF data. Bounds that depend on a particular invocation carry the direct caller's address in the graph and IR.

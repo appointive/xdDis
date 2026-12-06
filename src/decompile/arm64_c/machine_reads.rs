@@ -105,7 +105,11 @@ impl Printer<'_> {
                         let effect = statement(&line.text, &names, unknown);
                         uses |= effect.reads & !writes;
                         writes |= effect.writes;
-                        effect
+                        let removable = effect.writes != 0
+                            && line
+                                .address
+                                .is_some_and(|address| disposable.contains(&address));
+                        (effect, removable)
                     })
                     .collect::<Vec<_>>();
                 let (terminal, targets) = match &block.exit {
@@ -128,10 +132,10 @@ impl Printer<'_> {
                     Exit::Stop(_) | Exit::DecodeGap { .. } => (unknown, Vec::new()),
                 };
                 (
-                    Effect {
+                    (!lines.iter().any(|&(_, removable)| removable)).then_some(Effect {
                         reads: uses,
                         writes,
-                    },
+                    }),
                     lines,
                     terminal,
                     targets,
@@ -162,7 +166,24 @@ impl Printer<'_> {
         let mut queued = vec![true; effects.len()];
         while let Some(index) = pending.pop_front() {
             queued[index] = false;
-            let bits = effects[index].0.apply(live_out(index, &live_in));
+            let after = live_out(index, &live_in);
+            let (summary, lines, _, _) = &effects[index];
+            // A dead update must not keep its inputs live in a predecessor.
+            let bits = summary.map_or_else(
+                || {
+                    lines
+                        .iter()
+                        .rev()
+                        .fold(after, |after, &(effect, removable)| {
+                            if removable && effect.writes & after == 0 {
+                                after
+                            } else {
+                                effect.apply(after)
+                            }
+                        })
+                },
+                |effect| effect.apply(after),
+            );
             if bits != live_in[index] {
                 live_in[index] = bits;
                 for &prior in &predecessors[index] {
@@ -178,7 +199,7 @@ impl Printer<'_> {
             let mut effects = effects[index].1.iter().rev();
             block.body.reverse();
             block.body.retain_mut(|line| {
-                let effect = effects.next().unwrap();
+                let &(effect, removable) = effects.next().unwrap();
                 let retain = if let Some(args) = reads_machine(&line.text) {
                     if let Some(args) = args {
                         let pieces: Vec<_> = args.split(", ").collect();
@@ -202,13 +223,7 @@ impl Printer<'_> {
                         live & effect.writes != 0
                     }
                 } else {
-                    // This is a pure assignment to a register whose value
-                    // is no longer read by the C view.
-                    !(effect.writes != 0
-                        && effect.writes & live == 0
-                        && line
-                            .address
-                            .is_some_and(|address| disposable.contains(&address)))
+                    !removable || effect.writes & live != 0
                 };
                 if retain {
                     live = effect.apply(live);

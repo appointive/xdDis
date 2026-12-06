@@ -5,7 +5,7 @@ mod ranges;
 
 use super::{
     Arm64Address, Arm64Effect, Arm64Operand, Block, Exit, IrBlock, IrExit, IrFunction, Line,
-    Printer, Register, displacement, integer, machine_reads::FLAGS, push, register_index,
+    Printer, Register, displacement, integer, machine_reads::FLAGS, push, register_index, targets,
     word_offsets,
 };
 use crate::decompile::{Arm64FloatEffect, Arm64Predicate, Arm64VectorEffect};
@@ -210,20 +210,6 @@ fn bare_register(operand: &Arm64Operand, bits: u8) -> Option<Register> {
     }
 }
 
-fn targets(exit: &IrExit) -> impl Iterator<Item = u64> + '_ {
-    let (first, second, cases) = match exit {
-        IrExit::Jump { target } => (Some(*target), None, &[][..]),
-        IrExit::Branch { taken, other, .. } => (Some(*taken), Some(*other), &[][..]),
-        IrExit::Switch {
-            default_target,
-            case_targets,
-            ..
-        } => (Some(*default_target), None, &case_targets[..]),
-        _ => (None, None, &[][..]),
-    };
-    first.into_iter().chain(second).chain(cases.iter().copied())
-}
-
 fn assignment<'a>(block: &'a Block, address: u64, name: &str) -> Option<&'a str> {
     block
         .body
@@ -247,14 +233,14 @@ impl Printer<'_> {
         ir: &IrFunction,
         blocks: &mut BTreeMap<u64, Block>,
         live_in: &BTreeMap<u64, u128>,
+        incoming: &BTreeMap<u64, Vec<&IrBlock>>,
     ) -> BTreeMap<u64, u64> {
         let mut collapsed = BTreeMap::new();
         if live_in.is_empty() {
             return collapsed;
         }
-        let incoming = iteration::predecessors(&ir.blocks);
         let mut names = Names::new(self, blocks);
-        for iteration in iteration::discover(&ir.blocks, ir.entry, &incoming) {
+        for iteration in iteration::discover(&ir.blocks, ir.entry, incoming) {
             let header = iteration.header;
             let latch_address = iteration.latch.address;
             let live_after = live_in.get(&iteration.follow).copied().unwrap_or(u128::MAX);
@@ -279,7 +265,7 @@ impl Printer<'_> {
                 self.render_pointer_iteration(
                     &iteration,
                     ir.entry,
-                    &incoming,
+                    incoming,
                     blocks,
                     live_in,
                     live_after,
@@ -351,7 +337,7 @@ impl Printer<'_> {
                         step: counter.step,
                     },
                     ir.entry,
-                    &incoming,
+                    incoming,
                     &mut omit_before,
                 );
                 if cursors.is_empty() {
@@ -363,7 +349,7 @@ impl Printer<'_> {
             let scaled = !absolute && counter.is_scaled_countdown(preheader);
             let index_step = if scaled { 1 } else { counter.step };
             let (start, stop) = if let Some(bounds) = range {
-                has_nonzero_span |= bounds.nonempty(preheader, ir.entry, &incoming);
+                has_nonzero_span |= bounds.nonempty(preheader, ir.entry, incoming);
                 if let Some(expression) = bounds.capture {
                     start_capture = Some((bounds.initializer, expression));
                 } else {
@@ -390,7 +376,7 @@ impl Printer<'_> {
                         step: index_step,
                     },
                     ir.entry,
-                    &incoming,
+                    incoming,
                     &mut omit_before,
                 );
                 ("0".into(), span)

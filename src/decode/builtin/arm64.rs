@@ -188,13 +188,31 @@ pub(super) fn decode(bytes: &[u8], address: u64) -> Option<Decoded> {
     }
     if word & 0x3fe0_0800 == 0x1a80_0000 {
         let op = (bits(word, 30, 1) << 1) | bits(word, 10, 1);
+        let rm = bits(word, 16, 5);
+        let condition = bits(word, 12, 4) as usize;
+        if rn == rm && condition < 14 {
+            let destination = reg(rd, wide, false);
+            let source = reg(rn, wide, false);
+            let inverse = CONDITIONS[condition ^ 1];
+            let alias = match (op, rn) {
+                (1, 31) => Some(format!("cset {destination}, {inverse}")),
+                (2, 31) => Some(format!("csetm {destination}, {inverse}")),
+                (1, _) => Some(format!("cinc {destination}, {source}, {inverse}")),
+                (2, _) => Some(format!("cinv {destination}, {source}, {inverse}")),
+                (3, _) => Some(format!("cneg {destination}, {source}, {inverse}")),
+                _ => None,
+            };
+            if let Some(alias) = alias {
+                return Some(next(alias));
+            }
+        }
         let name = ["csel", "csinc", "csinv", "csneg"][op as usize];
-        let condition = CONDITIONS[bits(word, 12, 4) as usize];
+        let condition = CONDITIONS[condition];
         return Some(next(format!(
             "{name} {}, {}, {}, {condition}",
             reg(rd, wide, false),
             reg(rn, wide, false),
-            reg(bits(word, 16, 5), wide, false)
+            reg(rm, wide, false)
         )));
     }
     if let Some(compare) = ConditionalCompare::decode(word) {

@@ -89,19 +89,21 @@ fn aarch64_conditional_compares_preserve_flags_for_other_consumers() {
     let c = arm64_c(&[
         0x6b01_001f, // cmp w0, w1
         0x7a47_3840, // ccmp w2, #7, #0, lo
+        0x1a9f_17e3, // cset w3, eq
+        0x5280_02e2, // mov w2, #23
         0x5400_0060, // b.eq pass
         0x1a9f_37e0, // cset w0, hs
         0xd65f_03c0, // ret
-        0x5280_0220, // mov w0, #17
+        0x0b02_0060, // add w0, w3, w2
         0xd65f_03c0, // ret
     ])
     .to_string();
-    assert!(c.contains("if ((result < arg_1) && (arg_2 == 7))"), "{c}");
+    assert!(c.contains("w3 = (result < arg_1) && (w2 == 7);"), "{c}");
     assert!(
-        c.contains("nzcv = __nzcv_lo(nzcv) ? __sub_flags32(arg_2, 7) : __arm64_nzcv_bits(0x0);"),
+        c.contains("nzcv = __nzcv_lo(nzcv) ? __sub_flags32(w2, 7) : __arm64_nzcv_bits(0x0);"),
         "{c}"
     );
-    assert!(c.contains("return __nzcv_lo(nzcv)"), "{c}");
+    assert!(c.contains("return __nzcv_hs(nzcv)"), "{c}");
 
     let c = arm64_c(&[
         0x3a5f_f80f, // ccmn w0, #31, #15, nv
@@ -110,9 +112,111 @@ fn aarch64_conditional_compares_preserve_flags_for_other_consumers() {
     ])
     .to_string();
     assert!(
-        c.contains("nzcv = __add_flags32(result, 31);") && !c.contains("__nzcv_nv"),
+        c.contains("return __nzcv_vs(__add_flags32(result, 31));") && !c.contains("nzcv ="),
         "{c}"
     );
+}
+
+#[test]
+fn aarch64_conditional_selects_fold_flags_through_unrelated_register_writes() {
+    let c = arm64_c(&[
+        0xeb01_001f, // cmp x0, x1
+        0x1100_0c42, // add w2, w2, #3
+        0x7a47_3860, // ccmp w3, #7, #0, lo
+        0x1100_0442, // add w2, w2, #1
+        0x1a83_0040, // csel w0, w2, w3, eq
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(
+        c.contains("(result < arg_1) && (arg_3 == 7) ? w2 : arg_3"),
+        "{c}"
+    );
+    assert!(!c.contains("nzcv"), "{c}");
+
+    let mask = [
+        0x6b01_001f, // cmp w0, w1
+        0x7a47_1844, // ccmp w2, #7, #4, ne
+        0xda9f_13e0, // csetm x0, eq
+        0xd65f_03c0, // ret
+    ];
+    let c = arm64_c(&mask).to_string();
+    assert!(
+        c.contains("|| (arg_2 == 7) ? 0xffffffffffffffff : 0"),
+        "{c}"
+    );
+    with_arm64(&mask, |report| {
+        assert_eq!(report.instructions[&(BASE + 8)].text, "csetm x0, eq");
+    });
+
+    let c = arm64_c(&[
+        0xeb01_001f, // cmp x0, x1
+        0x2a02_03e0, // mov w0, w2
+        0x1a9f_27e0, // cset w0, lo
+        0xd65f_03c0, // ret
+    ])
+    .to_string();
+    assert!(
+        c.contains("nzcv = __sub_flags64(result, arg_1);") && c.contains("__nzcv_lo(nzcv)"),
+        "{c}"
+    );
+}
+
+#[test]
+fn aarch64_conditional_selects_merge_equivalent_flag_sources_at_joins() {
+    let mut words = [
+        0xb400_0064, // cbz x4, second
+        0xeb01_001f, // cmp x0, x1
+        0x1400_0002, // b join
+        0xeb01_001f, // second: cmp x0, x1
+        0xfa43_3042, // join: ccmp x2, x3, #2, lo
+        0x1a9f_27e0, // cset w0, lo
+        0xd65f_03c0, // ret
+    ];
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains("(result < arg_1) && (arg_2 < arg_3)") && !c.contains("nzcv"),
+        "{c}"
+    );
+
+    words[3] = 0xeb00_003f; // cmp x1, x0
+    let c = arm64_c(&words).to_string();
+    assert!(
+        c.contains("nzcv = __sub_flags64(result, arg_1);")
+            && c.contains("nzcv = __sub_flags64(arg_1, result);")
+            && c.contains("__nzcv_lo(nzcv)"),
+        "{c}"
+    );
+}
+
+#[test]
+fn aarch64_disassembly_uses_preferred_conditional_select_aliases() {
+    let words = [
+        0xeb01_001f, // cmp x0, x1
+        0x9a82_1440, // cinc x0, x2, eq
+        0xda80_2008, // cinv x8, x0, lo
+        0xda88_3500, // cneg x0, x8, hs
+        0x1a9f_27e0, // cset w0, lo
+        0x1a9f_e7e0, // csinc w0, wzr, wzr, al
+        0xd65f_03c0, // ret
+    ];
+    with_arm64(&words, |report| {
+        for (index, expected) in [
+            "cinc x0, x2, eq",
+            "cinv x8, x0, lo",
+            "cneg x0, x8, hs",
+            "cset w0, lo",
+            "csinc w0, wzr, wzr, al",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                report.instructions[&(BASE + 4 + 4 * index as u64)].text,
+                expected
+            );
+        }
+    });
 }
 
 #[test]
@@ -498,7 +602,7 @@ fn aarch64_pointer_end_loops_capture_compare_offset_at_function_entry() {
     flags[5] = 0x1a9f_37e0; // cset w0, hs
     let code = arm64_c(&flags).to_string();
     assert!(
-        code.contains("while (__nzcv_ne(nzcv))") && code.contains("__nzcv_lo(nzcv)"),
+        code.contains("while (__nzcv_ne(nzcv))") && code.contains("__nzcv_hs(nzcv)"),
         "{code}"
     );
 }
@@ -518,7 +622,7 @@ fn aarch64_counted_loops_keep_flags_observed_after_the_loop() {
         code.contains("do {") && code.contains("__sub_flags64(x8, 1)"),
         "{code}"
     );
-    assert!(code.contains("__nzcv_lo(nzcv)"), "{code}");
+    assert!(code.contains("__nzcv_hs(nzcv)"), "{code}");
 }
 
 #[test]
@@ -980,11 +1084,7 @@ fn aarch64_c_preserves_inline_flags_and_navigation_after_decode_gaps() {
     ])
     .to_string();
     assert!(
-        flags.contains("nzcv = __sub_flags32(result, arg_1);"),
-        "{flags}"
-    );
-    assert!(
-        flags.contains("return __nzcv_hs(nzcv) ? result : arg_1;"),
+        flags.contains("return result >= arg_1 ? result : arg_1;") && !flags.contains("nzcv"),
         "{flags}"
     );
 

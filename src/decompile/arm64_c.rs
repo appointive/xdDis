@@ -1,4 +1,5 @@
 mod call;
+mod conditions;
 mod float;
 mod frame;
 mod loops;
@@ -86,13 +87,17 @@ pub(super) fn decompile(
     );
     let mut blocks = BTreeMap::new();
     let mut recovered = BTreeMap::new();
+    let conditions = conditions::Conditions::new(&ir);
     for block in &ir.blocks {
         let destination = if block.recovered {
             &mut recovered
         } else {
             &mut blocks
         };
-        destination.insert(block.address, printer.block(block, ir.blocks.len() == 1));
+        destination.insert(
+            block.address,
+            printer.block(block, ir.blocks.len() == 1, &conditions),
+        );
     }
     let mut disposable = machine_reads::disposable_assignments(&ir, printer.frame.hide_sp);
     disposable.append(&mut printer.folded_flags);
@@ -113,7 +118,7 @@ pub(super) fn decompile(
             printer.fold_vector_return(&mut block.body, value, straight_line);
         }
     }
-    let collapsed = printer.render_counted_loops(&ir, &mut blocks, &live_in);
+    let collapsed = printer.render_counted_loops(&ir, &mut blocks, &live_in, &conditions.incoming);
     printer.link_addresses(&ir, &blocks, &recovered, &collapsed);
     let name = identifier(&ir.name, entry);
     let mut arguments: Vec<_> = printer
@@ -743,10 +748,15 @@ impl<'a> Printer<'a> {
         locals
     }
 
-    fn block(&mut self, block: &IrBlock, straight_line: bool) -> Block {
+    fn block(
+        &mut self,
+        block: &IrBlock,
+        straight_line: bool,
+        conditions: &conditions::Conditions<'_>,
+    ) -> Block {
         let mut body = Vec::new();
         let mut previous = None;
-        for operation in &block.operations {
+        for (index, operation) in block.operations.iter().enumerate() {
             if let Some(snapshots) = self.snapshots.get(&operation.address) {
                 for (target, selector) in snapshots {
                     let value = self.register(selector.register, selector.width);
@@ -762,7 +772,8 @@ impl<'a> Printer<'a> {
                     );
                 }
             }
-            self.statement(operation, &mut body, previous);
+            let select = self.conditional_value(conditions, block, index);
+            self.statement(operation, &mut body, previous, select);
             previous = float::advance_comparison(previous, operation);
         }
         let mut exit = if let Some(call) = &block.terminator.arm64_call {
@@ -771,10 +782,14 @@ impl<'a> Printer<'a> {
             self.exit(block, previous)
         };
         if let Exit::Branch { condition, .. } = &mut exit
-            && let Some((expression, sources)) = self.conditional_compare_branch(block)
+            && let Some(Arm64Predicate::Flags { condition: tested }) =
+                block.terminator.arm64_condition
+            && !matches!(tested, "al" | "nv")
+            && inline_test(block).is_none()
+            && let Some(predicate) = conditions.recover(self, block, block.operations.len(), tested)
         {
-            *condition = expression;
-            self.folded_flags.extend(sources);
+            *condition = predicate.expression;
+            self.folded_flags.extend(predicate.sources);
         }
         if self.frame.hide_sp {
             self.fold_scratch_updates(&mut body);
@@ -863,6 +878,7 @@ impl<'a> Printer<'a> {
         operation: &IrOperation,
         body: &mut Vec<Line>,
         previous: Option<super::Arm64FloatEffect>,
+        conditional_value: Option<String>,
     ) {
         let address = operation.address;
         if self.frame.omit_instructions.contains(&address) {
@@ -924,7 +940,8 @@ impl<'a> Printer<'a> {
                     );
                 }
                 if *destination != Register::Zero {
-                    let expr = compute(operator, *width, &args);
+                    let expr =
+                        conditional_value.unwrap_or_else(|| compute(operator, *width, &args));
                     self.assign(body, address, *destination, *width, expr);
                 }
             }
@@ -1369,88 +1386,6 @@ impl<'a> Printer<'a> {
         format!("{} {relation} {}", operand(left), operand(right))
     }
 
-    fn conditional_compare_branch(&self, block: &IrBlock) -> Option<(String, Vec<u64>)> {
-        let Arm64Predicate::Flags { mut condition } = block.terminator.arm64_condition? else {
-            return None;
-        };
-        let mut operations = block.operations.iter().rev();
-        let mut address_sources = Vec::new();
-        let mut tests = Vec::new();
-        let mut base = operations.next()?;
-        // All operands stay live because this suffix only writes NZCV.
-        while let Some(Arm64Effect::ConditionalCompare {
-            width,
-            subtract,
-            left,
-            right,
-            condition: gate,
-            else_nzcv,
-        }) = &base.arm64_effect
-        {
-            let code = cpu::CONDITIONS.iter().position(|&name| name == condition)? as u8;
-            let fallback = cpu::condition_holds(code, *else_nzcv);
-            let gate = cpu::CONDITIONS.iter().position(|name| name == gate)?;
-            let conditional = gate < 14;
-            tests.push((
-                self.comparison_test(*width, *subtract, left, right, condition),
-                conditional.then_some(fallback),
-            ));
-            address_sources.push(base.address);
-            condition = cpu::CONDITIONS[gate ^ usize::from(conditional && fallback)];
-            if tests.len() >= 16 {
-                return None;
-            }
-            base = operations.next()?;
-        }
-        let Some(Arm64Effect::Compute {
-            destination: Register::Zero,
-            width,
-            operator: operator @ ("sub" | "add"),
-            operands,
-            sets_flags: true,
-        }) = &base.arm64_effect
-        else {
-            return None;
-        };
-        let [left, right] = operands.as_slice() else {
-            return None;
-        };
-        if tests.is_empty() {
-            return None;
-        }
-        address_sources.push(base.address);
-        let mut expression =
-            self.comparison_test(*width, *operator == "sub", left, right, condition);
-        for (comparison, fallback) in tests.into_iter().rev() {
-            expression = match fallback {
-                None => comparison,
-                Some(true) => format!("({expression}) || ({comparison})"),
-                Some(false) => format!("({expression}) && ({comparison})"),
-            };
-        }
-        Some((expression, address_sources))
-    }
-
-    fn comparison_test(
-        &self,
-        width: u8,
-        subtract: bool,
-        left: &Arm64Operand,
-        right: &Arm64Operand,
-        condition: &str,
-    ) -> String {
-        if matches!(condition, "al" | "nv") {
-            return "1".into();
-        }
-        if subtract && let Some((relation, signed)) = subtract_relation(condition) {
-            return self.subtract_test(width, left, right, relation, signed);
-        }
-        let operator = if subtract { "sub" } else { "add" };
-        let left = self.operand(left, width);
-        let right = self.operand(right, width);
-        format!("__nzcv_{condition}(__{operator}_flags{width}({left}, {right}))")
-    }
-
     fn fold_return(&self, block: &IrBlock, body: &mut Vec<Line>, expression: &mut String) {
         let Some(last) = body.last() else { return };
         let Some(address) = last.address else { return };
@@ -1888,6 +1823,30 @@ fn indirect_register(instruction: &Instruction) -> Option<Register> {
     let index = ((word >> 5) & 31) as u8;
     (index < 31 && matches!(word & 0xffff_fc1f, 0xd61f_0000 | 0xd63f_0000))
         .then_some(Register::General { index })
+}
+
+fn targets(exit: &IrExit) -> impl Iterator<Item = u64> + '_ {
+    let (first, second, cases) = match exit {
+        IrExit::Jump { target } => (Some(*target), None, &[][..]),
+        IrExit::Branch { taken, other, .. } => (Some(*taken), Some(*other), &[][..]),
+        IrExit::Switch {
+            default_target,
+            case_targets,
+            ..
+        } => (Some(*default_target), None, &case_targets[..]),
+        _ => (None, None, &[][..]),
+    };
+    first.into_iter().chain(second).chain(cases.iter().copied())
+}
+
+fn predecessors(blocks: &[IrBlock]) -> BTreeMap<u64, Vec<&IrBlock>> {
+    let mut incoming = BTreeMap::<u64, Vec<&IrBlock>>::new();
+    for block in blocks {
+        for target in targets(&block.terminator.exit).collect::<BTreeSet<_>>() {
+            incoming.entry(target).or_default().push(block);
+        }
+    }
+    incoming
 }
 
 fn register_index(register: Register) -> Option<usize> {
