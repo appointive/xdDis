@@ -19,8 +19,14 @@ fn discord_presence_follows_the_open_file_and_active_function() {
     assert!(pending.function.is_none());
     finish_load(&mut app, &context);
     let active = app.discord_presence();
-    assert_eq!(active.binary.unwrap().platform, Some(("ELF", "x86-64")));
-    assert_eq!(active.function.unwrap().address, 0x1000);
+    let activity = serde_json::to_value(active.activity(123)).unwrap();
+    assert_eq!(activity["state"], "first.elf · ELF · x86-64");
+    assert_eq!(activity["details"], "0x1000 · entry");
+    assert_eq!(activity["status_display_type"], 1);
+
+    app.open_function(0x1000);
+    let activity = serde_json::to_value(app.discord_presence().activity(123)).unwrap();
+    assert_eq!(activity["status_display_type"], 2);
 
     app.open_function(0x1006);
     let function = app.discord_presence().function.unwrap();
@@ -33,10 +39,10 @@ fn discord_presence_follows_the_open_file_and_active_function() {
         .write()
         .unwrap()
         .edit(Target::Function(0x1006), Some("dispatch_event".into()));
-    assert_eq!(
-        app.discord_presence().function.unwrap().name,
-        "dispatch_event"
-    );
+    let activity = serde_json::to_value(app.discord_presence().activity(123)).unwrap();
+    assert_eq!(activity["details"], "0x1006 · dispatch_event");
+    assert_eq!(activity["state"], "first.elf · ELF · x86-64");
+    assert_eq!(activity["status_display_type"], 2);
     app.close_function_tab(1);
     assert_eq!(app.discord_presence().function.unwrap().address, 0x1000);
     app.close_function_tab(0);
@@ -53,6 +59,7 @@ fn discord_presence_follows_the_open_file_and_active_function() {
     let active = app.discord_presence();
     assert_eq!(active.binary.unwrap().name, "second.elf");
     assert_eq!(active.function.unwrap().address, 0x1000);
+    assert!(!active.focus_function);
 }
 
 fn save_paused_recovery(store: &RecoveryStore, binary: &Path) -> SavedRecovery {

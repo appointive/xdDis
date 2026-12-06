@@ -176,6 +176,7 @@ pub struct App {
     annotation_editor: Option<EditDialog>,
     favorite_editor: Option<favorites::Editor>,
     discord: Discord,
+    discord_focus_function: bool,
     favorites: Vec<Favorite>,
     choose_symbols: bool,
     choose_plugin: bool,
@@ -711,6 +712,13 @@ impl App {
                 let resume = requested.filter(|(location, _)| {
                     workspace.report.functions.contains_key(&location.function)
                 });
+                if !load.reanalyze && load.resume.is_none() {
+                    // A fresh binary can open at its entry point automatically.
+                    self.discord_focus_function = load
+                        .session
+                        .as_ref()
+                        .is_some_and(|request| request.session.active.is_some());
+                }
                 self.explorer.reset(&workspace);
                 self.search = SearchPanel::default();
                 self.plugins.clear_workspace();
@@ -931,6 +939,7 @@ impl App {
     }
 
     fn select_pane(&mut self, pane: Pane) {
+        self.discord_focus_function = self.location.is_some();
         if self.pane != pane {
             self.reveal_instruction = self.location.map(|location| location.address);
             self.reveal_pseudocode = self.reveal_instruction;
@@ -1013,6 +1022,7 @@ impl App {
     }
 
     fn open_function(&mut self, address: u64) {
+        self.discord_focus_function = true;
         if self
             .location
             .is_some_and(|location| location.function == address)
@@ -1047,6 +1057,7 @@ impl App {
     }
 
     fn clear_active_function(&mut self) {
+        self.discord_focus_function = false;
         self.function = None;
         self.location = None;
         self.reveal_instruction = None;
@@ -1127,6 +1138,7 @@ impl App {
     }
 
     fn navigate(&mut self, location: Location, reveal_assembly: bool) {
+        self.discord_focus_function = true;
         if self.location != Some(location) {
             if let Some(current) = self.location {
                 self.back.push(current);
@@ -1254,6 +1266,7 @@ impl App {
             (&mut self.forward, &mut self.back)
         };
         if let Some(previous) = source.pop() {
+            self.discord_focus_function = true;
             if let Some(current) = self.location {
                 destination.push(current);
             }
@@ -2694,9 +2707,18 @@ impl App {
                 Pane::References => "Following cross-references",
             }
         };
+        let opening_binary = self
+            .loading
+            .as_ref()
+            .filter(|load| !load.reanalyze && load.resume.is_none());
+        let function = if opening_binary.is_none() && !self.show_plugins {
+            self.discord_function()
+        } else {
+            None
+        };
         Presence {
             details,
-            binary: if let Some(load) = &self.loading {
+            binary: if let Some(load) = opening_binary {
                 Some(BinaryContext {
                     name: load.task.name.clone(),
                     platform: None,
@@ -2709,14 +2731,12 @@ impl App {
                     })
                 })
             },
-            function: self.discord_function(),
+            focus_function: function.is_some() && self.discord_focus_function,
+            function,
         }
     }
 
     fn discord_function(&self) -> Option<FunctionContext> {
-        if self.loading.is_some() || self.show_plugins {
-            return None;
-        }
         let address = self.location?.function;
         let name = self
             .workspace
