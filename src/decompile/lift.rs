@@ -458,7 +458,7 @@ fn widen_setcc(
 #[derive(Clone, Copy)]
 struct TailAssignment {
     register: &'static str,
-    address_calculation: bool,
+    discardable: bool,
     named_load: bool,
 }
 
@@ -469,14 +469,20 @@ fn inlineable_assignment(
     statement: &str,
 ) -> Option<TailAssignment> {
     use Mnemonic::*;
+    let destination = if instruction.mnemonic() == Cdqe && mode == Mode::X64 {
+        Register::RAX
+    } else {
+        instruction.op0_register()
+    };
     if !site.recovered()
-        || instruction.op0_kind() != OpKind::Register
-        || instruction.op0_register().size() < 4
+        || !destination.is_gpr()
+        || destination.size() < 4
         || !matches!(
             instruction.mnemonic(),
             Mov | Movsx
                 | Movsxd
                 | Movzx
+                | Cdqe
                 | Lea
                 | Add
                 | Sub
@@ -507,12 +513,12 @@ fn inlineable_assignment(
     if has_memory && !address_calculation && !named_load && site.stack().is_none() {
         return None;
     }
-    let (register, _) = register_view(instruction.op0_register(), mode);
+    let (register, _) = register_view(destination, mode);
     let name = site.temporary(register)?;
     assignment_value(statement, name)?;
     Some(TailAssignment {
         register: name,
-        address_calculation,
+        discardable: !has_memory || address_calculation,
         named_load,
     })
 }
@@ -538,7 +544,7 @@ fn fold_return(
         };
         match super::word_offsets(&expression, register).count() {
             1 => {}
-            0 if folded_named_load && assignment.address_calculation => {
+            0 if folded_named_load && assignment.discardable => {
                 used += 1;
                 continue;
             }
@@ -734,6 +740,15 @@ fn lower(
 ) -> Option<String> {
     use Mnemonic::*;
     let mnemonic = instruction.mnemonic();
+    if mnemonic == Cdqe && mode == Mode::X64 {
+        let value = Operand::Register(Register::EAX, None).read(mode);
+        return Operand::Register(Register::RAX, None).write(
+            mode,
+            &cast("int32_t", &value),
+            returned,
+            false,
+        );
+    }
     if mnemonic == Leave {
         let (sp, bp) = match mode {
             Mode::X86 => ("esp", "ebp"),

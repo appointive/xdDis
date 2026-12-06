@@ -275,8 +275,7 @@ mod tests {
         assert!(overlap.scalar_field(0, 32, false).is_none());
     }
 
-    #[test]
-    fn x64_recovers_record_members_across_scaled_indices_and_matching_joins() {
+    fn x64_reading() -> DebugType {
         let integer = DebugType::named("int", Some(ValueType::Signed(32)), Some(4));
         let mut reading = DebugType::named("struct Reading", None, Some(8));
         reading.record_layout = RecordLayout::new(
@@ -286,14 +285,10 @@ mod tests {
                 RecordField::new("status".into(), 4, &integer).unwrap(),
             ],
         );
-        let mut record = DebugType::named("struct Record", None, Some(12));
-        record.record_layout = RecordLayout::new(
-            12,
-            vec![
-                RecordField::new("header".into(), 0, &integer).unwrap(),
-                RecordField::new("data".into(), 4, &reading).unwrap(),
-            ],
-        );
+        reading
+    }
+
+    fn render_x64_members(bytes: &[u8], parameters: &[(&str, DebugType)]) -> String {
         let symbols = DebugSymbols {
             format: DebugFormat::Pdb,
             path: "records.pdb".into(),
@@ -302,21 +297,19 @@ mod tests {
                 DebugEntry {
                     function: DebugFunction {
                         name: "access".into(),
-                        return_type: Some(integer),
-                        parameters: [
-                            ("p", record.pointer(8, "*")),
-                            (
-                                "i",
-                                DebugType::named("long long", Some(ValueType::Signed(64)), Some(8)),
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(name, ty)| DebugVariable {
-                            name: name.into(),
-                            value_type: Some(ty),
-                            locations: Vec::new(),
-                        })
-                        .collect(),
+                        return_type: Some(DebugType::named(
+                            "int",
+                            Some(ValueType::Signed(32)),
+                            Some(4),
+                        )),
+                        parameters: parameters
+                            .iter()
+                            .map(|(name, ty)| DebugVariable {
+                                name: (*name).into(),
+                                value_type: Some(ty.clone()),
+                                locations: Vec::new(),
+                            })
+                            .collect(),
                         locals: Vec::new(),
                         variadic: false,
                         parameters_known: true,
@@ -325,13 +318,32 @@ mod tests {
                 },
             )]),
         };
-        let render = |bytes: &[u8]| {
-            let image = Image::raw(bytes, Mode::X64, 0x1000).unwrap();
-            let report = analyze(&image, &[], Options::default()).unwrap();
-            decompile_with_debug(&report, Mode::X64, 0x1000, Abi::WindowsX64, Some(&symbols))
-                .unwrap()
-                .to_string()
-        };
+        let image = Image::raw(bytes, Mode::X64, 0x1000).unwrap();
+        let report = analyze(&image, &[], Options::default()).unwrap();
+        decompile_with_debug(&report, Mode::X64, 0x1000, Abi::WindowsX64, Some(&symbols))
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn x64_recovers_record_members_across_scaled_indices_and_matching_joins() {
+        let integer = DebugType::named("int", Some(ValueType::Signed(32)), Some(4));
+        let mut record = DebugType::named("struct Record", None, Some(12));
+        record.record_layout = RecordLayout::new(
+            12,
+            vec![
+                RecordField::new("header".into(), 0, &integer).unwrap(),
+                RecordField::new("data".into(), 4, &x64_reading()).unwrap(),
+            ],
+        );
+        let parameters = [
+            ("p", record.pointer(8, "*")),
+            (
+                "i",
+                DebugType::named("long long", Some(ValueType::Signed(64)), Some(8)),
+            ),
+        ];
+        let render = |bytes: &[u8]| render_x64_members(bytes, &parameters);
         // lea r8, [rdx + rdx*2]; mov eax, [rcx + r8*4 + 4]; ret
         let c = render(&[0x4c, 0x8d, 0x04, 0x52, 0x42, 0x8b, 0x44, 0x81, 4, 0xc3]);
         assert!(c.contains("p[i].data.rax") && !c.contains("r8 ="), "{c}");
@@ -348,6 +360,45 @@ mod tests {
         assert!(c.contains("*(uint32_t *)") && !c.contains("p->"), "{c}");
         let c = render(&[0x0f, 0xb6, 0x41, 4, 0xc3]); // movzx eax, byte ptr [rcx + 4]; ret
         assert!(c.contains("*(uint8_t *)") && !c.contains("p->"), "{c}");
+    }
+
+    #[test]
+    fn x64_preserves_narrow_index_arithmetic_and_extension() {
+        let unsigned = DebugType::named("unsigned int", Some(ValueType::Unsigned(32)), Some(4));
+        let parameters = [
+            ("p", x64_reading().pointer(8, "*")),
+            ("i", unsigned.clone()),
+            ("k", unsigned),
+        ];
+        let cases: [(&[u8], &str); 3] = [
+            (&[0x8b, 0xc2], "p[i].status"),                // mov eax, edx
+            (&[0x48, 0x63, 0xc2], "p[(int32_t)i].status"), // movsxd rax, edx
+            (
+                &[0x8b, 0xc2, 0x44, 0x01, 0xc0, 0x48, 0x98],
+                "p[(int32_t)(i + k)].status",
+            ), // mov; add eax, r8d; cdqe
+        ];
+        for (setup, field) in cases {
+            let mut code = setup.to_vec();
+            code.extend([0x8b, 0x44, 0xc1, 4, 0xc3]); // mov eax, [rcx + rax*8 + 4]; ret
+            let c = render_x64_members(&code, &parameters);
+            assert!(
+                c.contains(field) && !c.contains("__asm") && !c.contains("__machine_result"),
+                "{c}"
+            );
+        }
+
+        let disagreeing_join = [
+            0x45, 0x85, 0xc0, 0x74, 5, // test r8d, r8d; je unsigned
+            0x48, 0x63, 0xc2, 0xeb, 2, // movsxd rax, edx; jmp access
+            0x8b, 0xc2, // unsigned: mov eax, edx
+            0x8b, 0x44, 0xc1, 4, 0xc3, // access: mov eax, [rcx + rax*8 + 4]; ret
+        ];
+        let wrapped_address = [0x48, 0x63, 0xc2, 0x67, 0x8b, 0x44, 0xc1, 4, 0xc3];
+        for code in [&disagreeing_join[..], &wrapped_address[..]] {
+            let c = render_x64_members(code, &parameters);
+            assert!(c.contains("*(uint32_t *)") && !c.contains("p["), "{c}");
+        }
     }
 
     fn flags_record() -> DebugType {

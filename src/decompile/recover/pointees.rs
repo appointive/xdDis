@@ -14,6 +14,7 @@ const OFFSET: Coefficients = [0; 6];
 struct Address {
     arguments: Coefficients,
     displacement: Option<i64>,
+    narrow: Option<NarrowIndex>,
 }
 
 impl Address {
@@ -21,14 +22,75 @@ impl Address {
         Self {
             arguments: OFFSET,
             displacement,
+            narrow: None,
         }
     }
+
+    fn low_word(self) -> Option<LowWord> {
+        let mut word = LowWord {
+            arguments: self.arguments,
+            displacement: self.displacement? as u32,
+        };
+        if let Some(index) = self.narrow {
+            word = word.add(index.word, index.scale)?;
+        }
+        Some(word)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct LowWord {
+    pub(super) arguments: Coefficients,
+    pub(super) displacement: u32,
+}
+
+impl LowWord {
+    const ZERO: Self = Self {
+        arguments: OFFSET,
+        displacement: 0,
+    };
+
+    fn add(mut self, right: Self, scale: i64) -> Option<Self> {
+        combine_arguments(&mut self.arguments, right.arguments, scale)?;
+        self.displacement = self
+            .displacement
+            .wrapping_add(right.displacement.wrapping_mul(scale as u32));
+        Some(self)
+    }
+
+    fn extend(self, signed: bool) -> Address {
+        if self.arguments == OFFSET {
+            let value = if signed {
+                i64::from(self.displacement as i32)
+            } else {
+                i64::from(self.displacement)
+            };
+            return Address::constant(Some(value));
+        }
+        Address {
+            arguments: OFFSET,
+            displacement: Some(0),
+            narrow: Some(NarrowIndex {
+                word: self,
+                signed,
+                scale: 1,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct NarrowIndex {
+    pub(super) word: LowWord,
+    pub(super) signed: bool,
+    pub(super) scale: i64,
 }
 
 pub(super) struct MemoryOrigin {
     pub(super) arguments: Coefficients,
     pub(super) displacement: i64,
     pub(super) store: bool,
+    pub(super) narrow: Option<NarrowIndex>,
 }
 
 pub(super) fn register_index(register: Register) -> Option<usize> {
@@ -67,6 +129,7 @@ pub(super) fn recover(
             initial[register] = Some(Address {
                 arguments: coefficients,
                 displacement: trace_layouts.then_some(0),
+                narrow: None,
             });
         }
     }
@@ -75,7 +138,7 @@ pub(super) fn recover(
     while let Some(address) = pending.pop_front() {
         let mut state = states[&address];
         for fact in &machine[&address] {
-            step(&mut state, fact, mode);
+            step(&mut state, fact, mode, trace_layouts);
         }
         for edge in &report.blocks[&address].successors {
             let next = edge.target;
@@ -93,7 +156,7 @@ pub(super) fn recover(
                     for (old, new) in previous.iter_mut().zip(state) {
                         // Keep the coarse root when offsets diverge, such as on a loop back edge.
                         let joined = (*old).zip(new).and_then(|(mut left, right)| {
-                            if left.arguments != right.arguments {
+                            if left.arguments != right.arguments || left.narrow != right.narrow {
                                 return None;
                             }
                             if left.displacement != right.displacement {
@@ -128,6 +191,7 @@ pub(super) fn recover(
                     && let Some(Address {
                         arguments,
                         displacement: Some(displacement),
+                        narrow,
                     }) = operand
                     && arguments != OFFSET
                     && !instruction.has_lock_prefix()
@@ -140,12 +204,17 @@ pub(super) fn recover(
                             arguments,
                             displacement,
                             store: fact.memory_written,
+                            narrow,
                         },
                     );
                 }
-                if let Some(argument) =
-                    operand.and_then(|address| single_argument(address.arguments))
-                {
+                if let Some(argument) = operand.and_then(|address| {
+                    address
+                        .narrow
+                        .is_none()
+                        .then(|| single_argument(address.arguments))
+                        .flatten()
+                }) {
                     let hint = &mut evidence[argument];
                     hint.memory(instruction, memory_pointee(fact, facts.get(index + 1)));
                     if hint.pointee.is_some() {
@@ -161,7 +230,7 @@ pub(super) fn recover(
                 }
             }
             uncertain_write |= matches!(fact.flow, Flow::Call { .. });
-            step(&mut state, fact, mode);
+            step(&mut state, fact, mode, trace_layouts);
         }
     }
     if uncertain_write {
@@ -181,7 +250,7 @@ fn single_argument(coefficients: Coefficients) -> Option<usize> {
     (value == 1 && nonzero.next().is_none()).then_some(index)
 }
 
-fn step(state: &mut State, fact: &Fact, mode: Mode) {
+fn step(state: &mut State, fact: &Fact, mode: Mode, trace_layouts: bool) {
     if matches!(fact.flow, Flow::Call { .. }) {
         *state = [None; 16];
         return;
@@ -190,7 +259,12 @@ fn step(state: &mut State, fact: &Fact, mode: Mode) {
         return;
     }
     let instruction = &fact.instruction;
-    let register = instruction.op0_register();
+    let register = if trace_layouts && instruction.mnemonic() == Mnemonic::Cdqe && mode == Mode::X64
+    {
+        Register::RAX
+    } else {
+        instruction.op0_register()
+    };
     let position = register_index(register);
     let value = position.and_then(|position| {
         if fact.gpr_writes & (1 << position) == 0 {
@@ -207,6 +281,13 @@ fn step(state: &mut State, fact: &Fact, mode: Mode) {
             return Some(Address::constant(Some(0)));
         }
         if !native {
+            if trace_layouts
+                && mode == Mode::X64
+                && register.is_gpr32()
+                && let Some(word) = low_word_operation(state, instruction, destination)
+            {
+                return Some(word.extend(false));
+            }
             return (register.is_gpr32()
                 && matches!(instruction.mnemonic(), Movzx | Movsx)
                 && instruction.op1_kind() == OpKind::Memory)
@@ -214,6 +295,14 @@ fn step(state: &mut State, fact: &Fact, mode: Mode) {
         }
         match instruction.mnemonic() {
             Mov => other(),
+            Movsxd
+                if trace_layouts
+                    && register.is_gpr64()
+                    && instruction.op1_register().is_gpr32() =>
+            {
+                Some(other()?.low_word()?.extend(true))
+            }
+            Cdqe => Some(destination?.low_word()?.extend(true)),
             Lea => memory_address(state, instruction, mode),
             Add => combine(destination?, other()?, 1),
             Sub => combine(destination?, other()?, -1),
@@ -250,6 +339,49 @@ fn step(state: &mut State, fact: &Fact, mode: Mode) {
         if fact.gpr_writes & (1 << index) != 0 {
             *register = if Some(index) == position { value } else { None };
         }
+    }
+}
+
+fn low_word_operation(
+    state: &State,
+    instruction: &Instruction,
+    destination: Option<Address>,
+) -> Option<LowWord> {
+    use Mnemonic::*;
+    let destination = || destination?.low_word();
+    let other = || operand_value(state, instruction, 1)?.low_word();
+    match instruction.mnemonic() {
+        Mov => other(),
+        Lea => {
+            let register_word = |register| match register {
+                Register::None => Some(LowWord::ZERO),
+                _ => state[register_index(register)?]?.low_word(),
+            };
+            let base = register_word(instruction.memory_base())?;
+            let index = register_word(instruction.memory_index())?;
+            let mut word = base.add(index, i64::from(instruction.memory_index_scale()))?;
+            word.displacement = word
+                .displacement
+                .wrapping_add(instruction.memory_displacement32());
+            Some(word)
+        }
+        Add => destination()?.add(other()?, 1),
+        Sub => destination()?.add(other()?, -1),
+        Inc | Dec => {
+            let one = LowWord {
+                arguments: OFFSET,
+                displacement: 1,
+            };
+            destination()?.add(one, if instruction.mnemonic() == Inc { 1 } else { -1 })
+        }
+        Shl if instruction.op1_kind() == OpKind::Immediate8 => {
+            LowWord::ZERO.add(destination()?, 1i64 << (instruction.immediate(1) & 31))
+        }
+        Imul if instruction.op_count() == 3 && instruction.op1_kind() == OpKind::Register => {
+            let multiplier = operand_value(state, instruction, 2)?;
+            LowWord::ZERO.add(other()?, multiplier.displacement?)
+        }
+        _ => None,
     }
 }
 
@@ -292,11 +424,26 @@ fn memory_address(state: &State, instruction: &Instruction, mode: Mode) -> Optio
 }
 
 fn combine(mut left: Address, right: Address, scale: i64) -> Option<Address> {
-    for (left, right) in left.arguments.iter_mut().zip(right.arguments) {
-        *left = left.checked_add(i8::try_from(i64::from(right).checked_mul(scale)?).ok()?)?;
+    combine_arguments(&mut left.arguments, right.arguments, scale)?;
+    if let Some(mut index) = right.narrow {
+        index.scale = index.scale.checked_mul(scale)?;
+        if let Some(previous) = left.narrow {
+            if previous.word != index.word || previous.signed != index.signed {
+                return None;
+            }
+            index.scale = index.scale.checked_add(previous.scale)?;
+        }
+        left.narrow = (index.scale != 0).then_some(index);
     }
     left.displacement = left
         .displacement
         .and_then(|value| value.checked_add(right.displacement?.checked_mul(scale)?));
     Some(left)
+}
+
+fn combine_arguments(left: &mut Coefficients, right: Coefficients, scale: i64) -> Option<()> {
+    for (left, right) in left.iter_mut().zip(right) {
+        *left = left.checked_add(i8::try_from(i64::from(right).checked_mul(scale)?).ok()?)?;
+    }
+    Some(())
 }

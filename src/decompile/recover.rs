@@ -320,10 +320,16 @@ impl<'a> Site<'a> {
                 Some(ValueType::Signed(64) | ValueType::Unsigned(64))
             ) && index.is_none()
             {
-                index = Some((parameter, i64::from(stride)));
+                index = Some((parameter.name.clone(), i64::from(stride)));
             } else {
                 return None;
             }
+        }
+        if let Some(narrow) = origin.narrow {
+            if index.is_some() {
+                return None;
+            }
+            index = Some((self.narrow_index(narrow)?, narrow.scale));
         }
         let (base, layout) = pointer?;
         let stride = i64::try_from(layout.size).ok()?;
@@ -342,12 +348,11 @@ impl<'a> Site<'a> {
                 return None;
             }
             if element == 0 {
-                format!("{base}[{}].{field}", index.name)
+                format!("{base}[{index}].{field}")
             } else {
                 let operator = if element < 0 { '-' } else { '+' };
                 format!(
-                    "{base}[(intptr_t){} {operator} {}].{field}",
-                    index.name,
+                    "{base}[(intptr_t){index} {operator} {}].{field}",
                     element.unsigned_abs()
                 )
             }
@@ -357,6 +362,71 @@ impl<'a> Site<'a> {
             format!("{base}[{element}].{field}")
         };
         Some((expression, signed))
+    }
+
+    fn narrow_index(self, index: pointees::NarrowIndex) -> Option<String> {
+        let parameters = &self.recovery.params;
+        let mut terms = Vec::new();
+        for (slot, coefficient) in index
+            .word
+            .arguments
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, coefficient)| coefficient != 0)
+        {
+            let parameter = &parameters[self.recovery.reg_params[slot]?];
+            let ty = parameter.source_type.as_ref()?.representation?;
+            if !matches!(
+                ty,
+                ValueType::Signed(32 | 64) | ValueType::Unsigned(32 | 64)
+            ) {
+                return None;
+            }
+            terms.push((parameter.name.as_str(), ty, coefficient));
+        }
+        let (cast, matching) = if index.signed {
+            ("int32_t", ValueType::Signed(32))
+        } else {
+            ("uint32_t", ValueType::Unsigned(32))
+        };
+        if let [(name, ty, 1)] = terms.as_slice()
+            && index.word.displacement == 0
+        {
+            return Some(if *ty == matching {
+                (*name).to_owned()
+            } else {
+                format!("({cast}){name}")
+            });
+        }
+
+        let mut expression = String::new();
+        for (name, ty, coefficient) in terms {
+            let term = if ty == ValueType::Unsigned(32) {
+                name.to_owned()
+            } else {
+                format!("(uint32_t){name}")
+            };
+            let multiplier = coefficient.unsigned_abs();
+            let term = if multiplier == 1 {
+                term
+            } else {
+                format!("{term} * {multiplier}u")
+            };
+            if expression.is_empty() {
+                if coefficient < 0 {
+                    expression.push('-');
+                }
+            } else {
+                expression.push_str(if coefficient < 0 { " - " } else { " + " });
+            }
+            expression.push_str(&term);
+        }
+        if index.word.displacement != 0 {
+            let displacement = index.word.displacement as i32;
+            let operator = if displacement < 0 { " - " } else { " + " };
+            expression.push_str(&format!("{operator}{}u", displacement.unsigned_abs()));
+        }
+        Some(format!("({cast})({expression})"))
     }
 
     pub fn frame_operation(self) -> bool {
