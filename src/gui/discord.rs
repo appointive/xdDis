@@ -119,17 +119,19 @@ impl Presence {
     pub(super) fn activity(&self, start: i64) -> activity::Activity<'static> {
         use activity::StatusDisplayType;
 
-        let state = self.binary.as_ref().map(BinaryContext::status);
-        let status_display = if self.focus_function && self.function.is_some() {
-            StatusDisplayType::Details
-        } else if state.is_some() {
-            StatusDisplayType::State
+        let binary = self.binary.as_ref().map(BinaryContext::status);
+        let function = self.function.as_ref().map(FunctionContext::status);
+        let (status_display, logo_text) = if binary.is_some() || function.is_some() {
+            (StatusDisplayType::Details, self.details)
         } else {
-            StatusDisplayType::Name
+            (StatusDisplayType::Name, "xdDis")
         };
-        let (details, logo_text) = match &self.function {
-            Some(function) => (function.status(), self.details),
-            None => (self.details.to_owned(), "xdDis"),
+        // Keep the compact status and the first line of the card in sync.
+        let (details, state) = match (binary, function) {
+            (Some(binary), Some(function)) if !self.focus_function => (binary, Some(function)),
+            (binary, Some(function)) => (function, binary),
+            (Some(binary), None) => (binary, Some(self.details.to_owned())),
+            (None, None) => (self.details.to_owned(), None),
         };
         let mut output = activity::Activity::new()
             .activity_type(activity::ActivityType::Playing)
@@ -577,7 +579,10 @@ mod tests {
         };
         updates.send(presence.clone()).unwrap();
         let opened = activities.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(opened["args"]["activity"]["state"], "sample.exe");
+        let activity = &opened["args"]["activity"];
+        assert_eq!(activity["details"], "sample.exe");
+        assert_eq!(activity["state"], "Analyzing a binary");
+        assert_eq!(activity["status_display_type"], 2);
 
         presence.details = "Disassembling a function";
         presence.focus_function = true;
@@ -605,9 +610,9 @@ mod tests {
         updates.send(presence).unwrap();
         let reopened = activities.recv_timeout(Duration::from_secs(3)).unwrap();
         let activity = &reopened["args"]["activity"];
-        assert_eq!(activity["details"], "Analyzing a binary");
-        assert_eq!(activity["state"], "second.elf");
-        assert_eq!(activity["status_display_type"], 1);
+        assert_eq!(activity["details"], "second.elf");
+        assert_eq!(activity["state"], "Analyzing a binary");
+        assert_eq!(activity["status_display_type"], 2);
         drop(updates);
         worker.join().unwrap();
     }
@@ -675,21 +680,22 @@ mod tests {
             focus_function: false,
         };
         let payload = serde_json::to_value(presence.activity(123)).unwrap();
-        assert_eq!(payload["status_display_type"], 1);
-        assert_eq!(payload["state"], "sample.exe");
-        assert_eq!(payload["details"], "Analyzing a binary");
+        assert_eq!(payload["status_display_type"], 2);
+        assert_eq!(payload["details"], "sample.exe");
+        assert_eq!(payload["state"], "Analyzing a binary");
 
         presence.binary.as_mut().unwrap().platform = Some(("PE", "x86-64"));
         presence.details = "Browsing an analysis workspace";
         let payload = serde_json::to_value(presence.activity(123)).unwrap();
-        assert_eq!(payload["status_display_type"], 1);
-        assert_eq!(payload["state"], "sample.exe · PE · x86-64");
+        assert_eq!(payload["status_display_type"], 2);
+        assert_eq!(payload["details"], "sample.exe · PE · x86-64");
+        assert_eq!(payload["state"], "Browsing an analysis workspace");
 
         let binary = presence.binary.as_mut().unwrap();
         binary.name = " 界 ".into();
         binary.platform = None;
         let payload = serde_json::to_value(presence.activity(123)).unwrap();
-        assert_eq!(payload["state"], "File 界");
+        assert_eq!(payload["details"], "File 界");
     }
 
     #[test]

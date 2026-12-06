@@ -20,13 +20,14 @@ fn discord_presence_follows_the_open_file_and_active_function() {
     finish_load(&mut app, &context);
     let active = app.discord_presence();
     let activity = serde_json::to_value(active.activity(123)).unwrap();
-    assert_eq!(activity["state"], "first.elf · ELF · x86-64");
-    assert_eq!(activity["details"], "0x1000 · entry");
-    assert_eq!(activity["status_display_type"], 1);
+    assert_eq!(activity["details"], "first.elf · ELF · x86-64");
+    assert_eq!(activity["state"], "0x1000 · entry");
+    assert_eq!(activity["status_display_type"], 2);
 
     app.open_function(0x1000);
     let activity = serde_json::to_value(app.discord_presence().activity(123)).unwrap();
-    assert_eq!(activity["status_display_type"], 2);
+    assert_eq!(activity["details"], "0x1000 · entry");
+    assert_eq!(activity["state"], "first.elf · ELF · x86-64");
 
     app.open_function(0x1006);
     let function = app.discord_presence().function.unwrap();
