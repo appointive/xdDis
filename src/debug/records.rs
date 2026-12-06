@@ -277,6 +277,7 @@ mod tests {
             vec![
                 RecordField::bitfield("enabled".into(), 0, 3, &u32_type).unwrap(),
                 RecordField::bitfield("delta".into(), 3, 5, &i32_type).unwrap(),
+                RecordField::bitfield("wide".into(), 8, 12, &u32_type).unwrap(),
             ],
         );
         flags
@@ -296,14 +297,18 @@ mod tests {
                     function: DebugFunction {
                         name: "access".into(),
                         return_type: Some(i32_type.clone()),
-                        parameters: [("field", ty.pointer(8, "*")), ("branch", i32_type)]
-                            .into_iter()
-                            .map(|(name, ty)| DebugVariable {
-                                name: name.into(),
-                                value_type: Some(ty),
-                                locations: Vec::new(),
-                            })
-                            .collect(),
+                        parameters: [
+                            ("field", ty.pointer(8, "*")),
+                            ("branch", i32_type.clone()),
+                            ("value", i32_type),
+                        ]
+                        .into_iter()
+                        .map(|(name, ty)| DebugVariable {
+                            name: name.into(),
+                            value_type: Some(ty),
+                            locations: Vec::new(),
+                        })
+                        .collect(),
                         locals: Vec::new(),
                         variadic: false,
                         parameters_known: true,
@@ -403,5 +408,38 @@ mod tests {
                 "{c}"
             );
         }
+    }
+
+    #[test]
+    fn aarch64_combined_writes_require_disjoint_fields_with_independent_inputs() {
+        let flags = flags_record();
+        let ret = 0xd65f_03c0;
+        let operations = [
+            0x531d_1028, // ubfiz w8, w1, #3, #5
+            0xb940_0009, // ldr w9, [x0]
+            0x3318_2c48, // bfi w8, w2, #8, #12
+            0x120c_3929, // and w9, w9, #0xfff00007
+            0x2a09_0108, // orr w8, w8, w9
+            0xb900_0008, // str w8, [x0]
+        ];
+        let mut words = operations.to_vec();
+        words.push(ret);
+        let c = render_bitfields(&words, flags.clone());
+        assert!(
+            c.contains("field->delta = branch;")
+                && c.contains("field->wide = value;")
+                && !c.contains("__write"),
+            "{c}"
+        );
+
+        for insert in [0x331d_1048, 0x3318_2d28] {
+            words[2] = insert;
+            let c = render_bitfields(&words, flags.clone());
+            assert!(c.contains("__write32") && !c.contains("field->"), "{c}");
+        }
+        let mut words = operations.to_vec();
+        words.extend([0x0b08_0040, ret]); // add w0, w2, w8
+        let c = render_bitfields(&words, flags);
+        assert!(c.contains("__write32") && !c.contains("field->"), "{c}");
     }
 }

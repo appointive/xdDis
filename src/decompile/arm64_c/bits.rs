@@ -4,7 +4,7 @@ use super::{
 };
 use crate::debug::BitfieldAccess;
 use cpu::{BitfieldKind, BitfieldMove, LogicOperand, ValueOp, low_bits};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn bitfield(operator: &str, width: u8, operands: &[String]) -> Option<String> {
     let kind = BitfieldKind::from_operator(operator)?;
@@ -86,6 +86,7 @@ pub(super) fn immediate(text: &str) -> Option<u8> {
     }
 }
 
+#[derive(Clone, Copy)]
 enum FieldValue {
     Register { index: u8, width: u8, shift: u8 },
     Constant(u64),
@@ -94,8 +95,60 @@ enum FieldValue {
 struct FieldStore<'a> {
     load: &'a IrOperation,
     sequence: &'a [IrOperation],
-    field: (u8, u8, FieldValue),
-    scratch: Option<u8>,
+    fields: Vec<FieldInsertion>,
+    temporaries: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FieldInsertion {
+    lsb: u8,
+    width: u8,
+    value: FieldValue,
+}
+
+impl FieldInsertion {
+    fn mask(self) -> u64 {
+        low_bits(self.width) << self.lsb
+    }
+}
+
+#[derive(Clone, Default)]
+struct PackedWord {
+    // Bits copied at the same positions from the one original load.
+    preserved: u64,
+    fields: Vec<FieldInsertion>,
+}
+
+impl PackedWord {
+    fn field_mask(&self) -> u64 {
+        self.fields
+            .iter()
+            .fold(0, |mask, field| mask | field.mask())
+    }
+
+    fn occupied(&self) -> u64 {
+        self.preserved | self.field_mask()
+    }
+
+    fn insert(&mut self, field: FieldInsertion) -> Option<()> {
+        let mask = field.mask();
+        if self.field_mask() & mask != 0 {
+            return None;
+        }
+        self.preserved &= !mask;
+        self.fields.push(field);
+        Some(())
+    }
+}
+
+fn contiguous_bits(mask: u64) -> Option<(u8, u8)> {
+    if mask == 0 {
+        return None;
+    }
+    let start = mask.trailing_zeros() as u8;
+    let bits = mask >> start;
+    let width = bits.trailing_ones() as u8;
+    (bits == low_bits(width)).then_some((start, width))
 }
 
 fn field_update(
@@ -103,7 +156,7 @@ fn field_update(
     storage: u8,
     access_width: u8,
     constant: Option<(u8, u64)>,
-) -> Option<(u8, u8, FieldValue)> {
+) -> Option<FieldInsertion> {
     match operation {
         ValueOp::Bitfield { dst, src, field }
             if dst == storage
@@ -127,7 +180,11 @@ fn field_update(
                 },
                 _ => return None,
             };
-            Some((range.destination_lsb, range.count, value))
+            Some(FieldInsertion {
+                lsb: range.destination_lsb,
+                width: range.count,
+                value,
+            })
         }
         ValueOp::Logic {
             dst,
@@ -146,89 +203,215 @@ fn field_update(
                 1 => (mask & immediate, mask & immediate), // ORR sets bits.
                 _ => return None,
             };
-            if changed == 0 {
-                return None;
-            }
-            let start = changed.trailing_zeros() as u8;
-            let bits = changed >> start;
-            let width = bits.trailing_ones() as u8;
-            (bits == low_bits(width)).then_some((
-                start,
+            let (start, width) = contiguous_bits(changed)?;
+            Some(FieldInsertion {
+                lsb: start,
                 width,
-                FieldValue::Constant(value >> start),
-            ))
+                value: FieldValue::Constant(value >> start),
+            })
         }
         _ => None,
     }
 }
 
-fn masked_field_update(
-    prepare: ValueOp,
-    clear: ValueOp,
-    merge: ValueOp,
+fn packed_field_store<'a>(
+    sequence: &'a [IrOperation],
+    operations: &[ValueOp],
     storage: u8,
     access_width: u8,
-) -> Option<((u8, u8, FieldValue), u8)> {
-    let ValueOp::Bitfield {
-        dst: scratch,
-        src,
-        field,
-    } = prepare
-    else {
-        return None;
-    };
-    if field.kind != BitfieldKind::Unsigned || scratch == storage || src == storage || scratch == 31
-    {
-        return None;
-    }
-    let ValueOp::Logic {
-        dst,
-        src: preserve,
-        op: 0,
-        value: LogicOperand::Immediate(mask),
-        wide,
-    } = clear
-    else {
-        return None;
-    };
-    let range = field.range();
-    if dst != storage
-        || preserve != storage
-        || (!wide && access_width > 32)
-        || range.destination_lsb + range.count > access_width
-        || (!mask & low_bits(access_width)) != (low_bits(range.count) << range.destination_lsb)
-    {
-        return None;
-    }
-    let ValueOp::Logic {
-        dst,
-        src: left,
-        op: 1,
-        value: LogicOperand::Register(right),
-        wide,
-    } = merge
-    else {
-        return None;
-    };
-    let inputs = (left, right.register);
-    if dst != storage
-        || right.invert
-        || right.amount != 0
-        || (!wide && access_width > 32)
-        || (inputs != (storage, scratch) && inputs != (scratch, storage))
-    {
-        return None;
-    }
-    let value = if src == 31 {
-        FieldValue::Constant(0)
-    } else {
-        FieldValue::Register {
-            index: src,
-            width: field.width,
-            shift: range.source_lsb,
+) -> Option<FieldStore<'a>> {
+    let access_mask = low_bits(access_width);
+    let temporaries = operations
+        .iter()
+        .fold(0, |mask, op| mask | op.writes_mask());
+    let mut load = None;
+    let mut words = BTreeMap::<u8, PackedWord>::new();
+    let mut constants = BTreeMap::<u8, u64>::new();
+    for (instruction, operation) in sequence.iter().zip(operations) {
+        let (destination, word) = match *operation {
+            ValueOp::Load {
+                dst,
+                bytes,
+                signed: false,
+                writeback: None,
+                ..
+            } if load.is_none() && bytes * 8 == access_width => {
+                load = Some(instruction);
+                (
+                    dst,
+                    PackedWord {
+                        preserved: access_mask,
+                        fields: Vec::new(),
+                    },
+                )
+            }
+            ValueOp::Constant { dst, value } if dst < 31 => {
+                words.remove(&dst);
+                constants.insert(dst, value);
+                continue;
+            }
+            ValueOp::MovePart {
+                dst,
+                mask,
+                value,
+                wide,
+            } => {
+                let register = constants.get_mut(&dst)?;
+                let width = if wide { 64 } else { 32 };
+                *register = ((*register & !mask) | value) & low_bits(width);
+                continue;
+            }
+            ValueOp::Bitfield { dst, src, field } => {
+                let range = field.range();
+                if range.destination_lsb + range.count > access_width {
+                    return None;
+                }
+                let constant = if src == 31 {
+                    Some(0)
+                } else {
+                    constants.get(&src).copied()
+                };
+                let value = if let Some(value) = constant {
+                    FieldValue::Constant((value >> range.source_lsb) & low_bits(range.count))
+                } else if cpu::register_mask(src) & temporaries == 0 {
+                    FieldValue::Register {
+                        index: src,
+                        width: field.width,
+                        shift: range.source_lsb,
+                    }
+                } else {
+                    return None;
+                };
+                let mut word = match field.kind {
+                    BitfieldKind::Unsigned => PackedWord::default(),
+                    BitfieldKind::Insert if field.width >= access_width => words.get(&dst)?.clone(),
+                    _ => return None,
+                };
+                word.insert(FieldInsertion {
+                    lsb: range.destination_lsb,
+                    width: range.count,
+                    value,
+                })?;
+                (dst, word)
+            }
+            ValueOp::Logic {
+                dst,
+                src,
+                op: 0,
+                value: LogicOperand::Immediate(mask),
+                wide,
+            } if wide || access_width <= 32 => {
+                let word = if let Some(word) = words.get(&src) {
+                    let mut word = word.clone();
+                    if word.field_mask() & !mask != 0 {
+                        return None;
+                    }
+                    word.preserved &= mask;
+                    word
+                } else {
+                    if cpu::register_mask(src) & temporaries != 0 || src == 31 {
+                        return None;
+                    }
+                    let (lsb, width) = contiguous_bits(mask & access_mask)?;
+                    let value = FieldValue::Register {
+                        index: src,
+                        width: if wide { 64 } else { 32 },
+                        shift: lsb,
+                    };
+                    PackedWord {
+                        preserved: 0,
+                        fields: vec![FieldInsertion { lsb, width, value }],
+                    }
+                };
+                (dst, word)
+            }
+            ValueOp::Logic {
+                dst,
+                src,
+                op: 1,
+                value: LogicOperand::Register(other),
+                wide,
+            } if (wide || access_width <= 32) && !other.invert => {
+                let mut left = words.get(&src)?.clone();
+                if let Some(right) = words.get(&other.register) {
+                    if other.amount != 0 || left.occupied() & right.occupied() != 0 {
+                        return None;
+                    }
+                    left.preserved |= right.preserved;
+                    left.fields.extend(&right.fields);
+                } else if other.amount == 0
+                    && let Some(value) = constants.get(&other.register)
+                {
+                    merge_constant(&mut left, *value & access_mask, access_mask)?;
+                } else {
+                    let lsb = u8::try_from(other.amount).ok()?;
+                    if cpu::register_mask(other.register) & temporaries != 0
+                        || other.register == 31
+                        || other.shift != cpu::Shift::Lsl
+                        || lsb >= access_width
+                    {
+                        return None;
+                    }
+                    let value = FieldValue::Register {
+                        index: other.register,
+                        width: if wide { 64 } else { 32 },
+                        shift: 0,
+                    };
+                    let field = FieldInsertion {
+                        lsb,
+                        width: access_width - lsb,
+                        value,
+                    };
+                    if left.occupied() & field.mask() != 0 {
+                        return None;
+                    }
+                    left.insert(field)?;
+                }
+                (dst, left)
+            }
+            ValueOp::Logic {
+                dst,
+                src,
+                op: 1,
+                value: LogicOperand::Immediate(value),
+                wide,
+            } if wide || access_width <= 32 => {
+                let mut left = words.get(&src)?.clone();
+                merge_constant(&mut left, value & access_mask, access_mask)?;
+                (dst, left)
+            }
+            _ => return None,
+        };
+        if destination >= 31 {
+            return None;
         }
-    };
-    Some(((range.destination_lsb, range.count, value), scratch))
+        constants.remove(&destination);
+        words.insert(destination, word);
+    }
+    let mut word = words.remove(&storage)?;
+    if word.fields.is_empty() || word.occupied() != access_mask {
+        return None;
+    }
+    word.fields.sort_unstable_by_key(|field| field.lsb);
+    Some(FieldStore {
+        load: load?,
+        sequence,
+        fields: word.fields,
+        temporaries,
+    })
+}
+
+fn merge_constant(word: &mut PackedWord, value: u64, access_mask: u64) -> Option<()> {
+    let empty = access_mask & !word.occupied();
+    if value & !empty != 0 {
+        return None;
+    }
+    let (lsb, width) = contiguous_bits(empty)?;
+    word.insert(FieldInsertion {
+        lsb,
+        width,
+        value: FieldValue::Constant(value >> lsb),
+    })
 }
 
 impl Printer<'_> {
@@ -332,25 +515,31 @@ impl Printer<'_> {
         block: &IrBlock,
         index: usize,
         body: &mut Vec<Line>,
-    ) -> Option<String> {
+    ) -> Option<Vec<String>> {
+        let store = &block.operations[index];
         let Arm64Effect::Store {
-            source: storage_register @ Register::General { index: storage },
+            source: Register::General { index: storage },
             second: None,
             address,
             access_width,
             unprivileged: false,
-        } = block.operations[index].arm64_effect.as_ref()?
+        } = store.arm64_effect.as_ref()?
         else {
             return None;
         };
+        let pointer = store.arm64_argument_address?;
+        self.parameter(usize::from(pointer.register))?
+            .source_type
+            .as_ref()?
+            .bitfield_record(true)?;
         let FieldStore {
             load,
             sequence,
-            field: (lsb, width, value),
-            scratch,
+            fields,
+            temporaries,
         } = self.bitfield_store_ops(&block.operations[..index], *storage, *access_width)?;
         let Arm64Effect::Load {
-            destination,
+            destination: Register::General { .. },
             second: None,
             address: original_address,
             access_width: original_width,
@@ -361,44 +550,41 @@ impl Printer<'_> {
         else {
             return None;
         };
-        if destination != storage_register
-            || original_address != address
-            || original_width != access_width
-        {
+        if original_address != address || original_width != access_width {
             return None;
         }
-        let mut removed_registers = cpu::register_mask(*storage);
-        if let Some(register) = scratch {
-            removed_registers |= cpu::register_mask(register);
-        }
-        if cpu::value_op(&self.report.instructions[&load.address]).reads_mask() & removed_registers
-            != 0
-        {
+        if cpu::value_op(&self.report.instructions[&load.address]).reads_mask() & temporaries != 0 {
             return None;
         }
-        let (member, signed) = self.bitfield_memory(
-            load,
-            address,
-            *access_width,
-            lsb,
-            width,
-            BitfieldAccess::Write,
-        )?;
         let line_start = body.len().checked_sub(sequence.len())?;
         if body[line_start..]
             .iter()
             .zip(sequence)
             .any(|(line, operation)| line.address != Some(operation.address))
-            || !self.bitfield_register_dead(blocks, block, index + 1, *storage)
-            || scratch.is_some_and(|register| {
-                !self.bitfield_register_dead(blocks, block, index + 1, register)
+            || (0..31).any(|register| {
+                temporaries & cpu::register_mask(register) != 0
+                    && !self.bitfield_register_dead(blocks, block, index + 1, register)
             })
         {
             return None;
         }
-        let value = self.bitfield_value(value, width, signed);
+        let statements = fields
+            .into_iter()
+            .map(|field| {
+                let (member, signed) = self.bitfield_memory(
+                    load,
+                    address,
+                    *access_width,
+                    field.lsb,
+                    field.width,
+                    BitfieldAccess::Write,
+                )?;
+                let value = self.bitfield_value(field.value, field.width, signed);
+                Some(format!("{member} = {value};"))
+            })
+            .collect::<Option<_>>()?;
         body.truncate(line_start);
-        Some(format!("{member} = {value};"))
+        Some(statements)
     }
 
     fn bitfield_store_ops<'a>(
@@ -419,36 +605,30 @@ impl Printer<'_> {
             ),
             _ => (&operations[operations.len() - 2..], None),
         };
-        if let Some(field) = field_update(decoded(update), storage, width, constant) {
+        let update = decoded(update);
+        if let Some(field) = field_update(update, storage, width, constant)
+            && matches!(decoded(&sequence[0]), ValueOp::Load { dst, .. } if dst == storage)
+        {
             return Some(FieldStore {
                 load: &sequence[0],
                 sequence,
-                field,
-                scratch: constant.map(|(register, _)| register),
+                fields: vec![field],
+                temporaries: cpu::register_mask(storage)
+                    | constant.map_or(0, |(register, _)| cpu::register_mask(register)),
             });
         }
 
-        // A narrow packed transfer may clear and merge an independently prepared field.
-        let [.., first, second, clear, merge] = operations else {
+        if !matches!(
+            update,
+            ValueOp::Bitfield { .. } | ValueOp::Logic { op: 1, .. }
+        ) {
             return None;
-        };
-        let (load, prepare) = if matches!(first.arm64_effect, Some(Arm64Effect::Load { .. })) {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        let (field, scratch) = masked_field_update(
-            decoded(prepare),
-            decoded(clear),
-            decoded(merge),
-            storage,
-            width,
-        )?;
-        Some(FieldStore {
-            load,
-            sequence: &operations[operations.len() - 4..],
-            field,
-            scratch: Some(scratch),
+        }
+        // Look only at the last few adjacent operations in this block.
+        let window = &operations[operations.len().saturating_sub(8)..];
+        let decoded: Vec<_> = window.iter().map(decoded).collect();
+        (0..window.len().saturating_sub(2)).rev().find_map(|start| {
+            packed_field_store(&window[start..], &decoded[start..], storage, width)
         })
     }
 

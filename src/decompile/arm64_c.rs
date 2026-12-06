@@ -828,8 +828,10 @@ impl<'a> Printer<'a> {
                     );
                 }
             }
-            if let Some(statement) = self.fold_bitfield_store(blocks, block, index, &mut body) {
-                push(&mut body, operation.address, statement);
+            if let Some(statements) = self.fold_bitfield_store(blocks, block, index, &mut body) {
+                for statement in statements {
+                    push(&mut body, operation.address, statement);
+                }
                 previous = float::advance_comparison(previous, operation);
                 continue;
             }
