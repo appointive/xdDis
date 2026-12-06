@@ -1,11 +1,14 @@
+use super::records::{RecordField, RecordLayout, RecordTypes};
 use super::{DebugEntry, DebugFunction, DebugLocation, DebugType, DebugVariable, Storage, integer};
 use crate::decode::x86::Register;
 use anyhow::{Result, ensure};
 use object::Architecture;
 use pdb::{FallibleIterator, SymbolData, TypeData, TypeIndex};
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 // CodeView records absent from pdb's typed SymbolData parser.
 const FRAMEPROC: u16 = 0x1012;
@@ -14,6 +17,18 @@ const DEFRANGE_REGISTER: u16 = 0x1141;
 const DEFRANGE_FRAME_REL: u16 = 0x1142;
 const DEFRANGE_FRAME_REL_FULL: u16 = 0x1144;
 const DEFRANGE_REGISTER_REL: u16 = 0x1145;
+const CLASS_RECORDS: [u16; 5] = [0x1004, 0x1005, 0x1504, 0x1505, 0x1609];
+
+type RecordKey<'a> = (u8, bool, &'a [u8]);
+
+fn record_key<'a>(class: &pdb::ClassType<'a>) -> RecordKey<'a> {
+    let name = class.unique_name.unwrap_or(class.name);
+    (
+        class.kind as u8,
+        class.unique_name.is_some(),
+        name.as_bytes(),
+    )
+}
 
 pub(super) fn read(
     path: &Path,
@@ -35,8 +50,20 @@ pub(super) fn read(
     let types = pdb.type_information()?;
     let mut finder = types.finder();
     let mut entries = types.iter();
-    while entries.next()?.is_some() {
+    let mut record_definitions = BTreeMap::new();
+    while let Some(entry) = entries.next()? {
         finder.update(&entries);
+        if architecture == Architecture::Aarch64
+            && CLASS_RECORDS.contains(&entry.raw_kind())
+            && let Ok(TypeData::Class(class)) = entry.parse()
+            && !class.properties.forward_reference()
+            && class.fields.is_some()
+        {
+            record_definitions
+                .entry(record_key(&class))
+                .and_modify(|defined| *defined = None)
+                .or_insert(Some(entry.index()));
+        }
     }
     let ids = pdb.id_information().ok();
     let id_finder = if let Some(ids) = &ids {
@@ -55,6 +82,8 @@ pub(super) fn read(
         architecture,
         types: &finder,
         ids: id_finder.as_ref(),
+        record_definitions,
+        records: RefCell::default(),
     };
     let mut modules = dbi.modules()?;
     let mut functions = BTreeMap::new();
@@ -73,6 +102,8 @@ struct Reader<'a, 'm, 't, 'i> {
     architecture: Architecture,
     types: &'a pdb::TypeFinder<'t>,
     ids: Option<&'a pdb::IdFinder<'i>>,
+    record_definitions: BTreeMap<RecordKey<'t>, Option<TypeIndex>>,
+    records: RefCell<BTreeMap<TypeIndex, Option<Arc<RecordLayout>>>>,
 }
 
 struct Procedure {
@@ -535,10 +566,19 @@ impl Reader<'_, '_, '_, '_> {
     }
 
     fn ty(&self, index: TypeIndex, depth: usize) -> Option<DebugType> {
+        self.type_with_layout(index, depth, RecordTypes::All)
+    }
+
+    fn type_with_layout(
+        &self,
+        index: TypeIndex,
+        depth: usize,
+        records: RecordTypes,
+    ) -> Option<DebugType> {
         if depth >= 24 {
             return None;
         }
-        let nested = |index| self.ty(index, depth + 1);
+        let nested = |index| self.type_with_layout(index, depth + 1, records);
         let ty = match self.types.find(index).ok()?.parse().ok()? {
             TypeData::Primitive(primitive) => primitive_type(primitive)?,
             TypeData::Pointer(pointer) => {
@@ -548,17 +588,32 @@ impl Reader<'_, '_, '_, '_> {
                     pdb::PointerMode::RValueReference => "&&",
                     _ => "*",
                 };
-                let size = u64::from(pointer.attributes.size());
-                let mut ty = nested(pointer.underlying_type)?.pointer(
-                    if size == 0 {
-                        self.architecture
-                            .address_size()
-                            .map_or(4, |size| u64::from(size.bytes()))
-                    } else {
-                        size
-                    },
-                    operator,
+                let member_pointer = matches!(
+                    mode,
+                    pdb::PointerMode::Member | pdb::PointerMode::MemberFunction
                 );
+                let target_records = if member_pointer {
+                    RecordTypes::NamesOnly
+                } else {
+                    records.pointee()
+                };
+                let size = u64::from(pointer.attributes.size());
+                let mut ty = self
+                    .type_with_layout(pointer.underlying_type, depth + 1, target_records)?
+                    .pointer(
+                        if size == 0 {
+                            self.architecture
+                                .address_size()
+                                .map_or(4, |size| u64::from(size.bytes()))
+                        } else {
+                            size
+                        },
+                        operator,
+                    );
+                if member_pointer {
+                    ty.pointee_size = None;
+                    ty.scalar_pointee = None;
+                }
                 if pointer.attributes.is_const() {
                     ty = ty.qualified("const");
                 }
@@ -583,11 +638,20 @@ impl Reader<'_, '_, '_, '_> {
                     pdb::ClassKind::Interface => "interface",
                     _ => "struct",
                 };
-                DebugType::named(
+                let mut ty = DebugType::named(
                     &format!("{kind} {}", class.name),
                     None,
                     (class.size > 0).then_some(class.size),
-                )
+                );
+                if self.architecture == Architecture::Aarch64 && records != RecordTypes::NamesOnly {
+                    ty.record_layout = self.record_layout(index, class, depth);
+                    ty.size = ty
+                        .record_layout
+                        .as_ref()
+                        .map(|layout| layout.size)
+                        .or(ty.size);
+                }
+                ty
             }
             TypeData::Union(union) => DebugType::named(
                 &format!("union {}", union.name),
@@ -643,6 +707,61 @@ impl Reader<'_, '_, '_, '_> {
             _ => return None,
         };
         Some(ty)
+    }
+
+    fn record_layout(
+        &self,
+        index: TypeIndex,
+        class: pdb::ClassType<'_>,
+        depth: usize,
+    ) -> Option<Arc<RecordLayout>> {
+        let (index, class) = if class.properties.forward_reference() {
+            let index = (*self.record_definitions.get(&record_key(&class))?)?;
+            let TypeData::Class(definition) = self.types.find(index).ok()?.parse().ok()? else {
+                return None;
+            };
+            (index, definition)
+        } else {
+            (index, class)
+        };
+        if let Some(layout) = self.records.borrow().get(&index) {
+            return layout.clone();
+        }
+        self.records.borrow_mut().insert(index, None);
+        let layout = self
+            .record_fields(class.fields?, depth)
+            .and_then(|fields| RecordLayout::new(class.size, fields));
+        self.records.borrow_mut().insert(index, layout.clone());
+        layout
+    }
+
+    fn record_fields(&self, mut index: TypeIndex, depth: usize) -> Option<Vec<RecordField>> {
+        let mut fields = Vec::new();
+        let mut visited = BTreeSet::new();
+        while visited.insert(index) {
+            let TypeData::FieldList(list) = self.types.find(index).ok()?.parse().ok()? else {
+                return None;
+            };
+            for entry in list.fields {
+                let TypeData::Member(member) = entry else {
+                    continue;
+                };
+                if let Some(ty) =
+                    self.type_with_layout(member.field_type, depth + 1, RecordTypes::Embedded)
+                {
+                    fields.extend(RecordField::new(
+                        member.name.to_string().into_owned(),
+                        member.offset,
+                        &ty,
+                    ));
+                }
+            }
+            let Some(next) = list.continuation else {
+                return Some(fields);
+            };
+            index = next;
+        }
+        None
     }
 }
 

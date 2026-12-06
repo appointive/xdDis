@@ -962,8 +962,10 @@ impl<'a> Printer<'a> {
                 }
                 if operation.arm64_argument_address.is_some_and(|origin| {
                     self.parameter(usize::from(origin.register))
-                        .and_then(|parameter| parameter.source_type.as_ref()?.scalar_pointee)
-                        .is_some()
+                        .and_then(|parameter| parameter.source_type.as_ref())
+                        .is_some_and(|ty| {
+                            ty.scalar_pointee.is_some() || ty.pointed_record(false).is_some()
+                        })
                 }) {
                     self.folded_assignments.insert(address);
                 }
@@ -1023,17 +1025,18 @@ impl<'a> Printer<'a> {
                         location,
                         *access_width,
                         memory::Access::IntegerLoad,
+                        second.is_some(),
                     )
                 {
-                    for (lane, register) in std::iter::once(*destination).chain(*second).enumerate()
+                    for (register, element) in
+                        std::iter::once(*destination).chain(*second).zip(access)
                     {
-                        let element = access.element(lane);
-                        let value = if access.signed && *signed && access_width < width {
-                            cast(*width, false, &element)
-                        } else if access.signed {
-                            cast(*access_width, false, &element)
+                        let value = if element.signed && *signed && access_width < width {
+                            cast(*width, false, &element.expression)
+                        } else if element.signed {
+                            cast(*access_width, false, &element.expression)
                         } else {
-                            extension(&element)
+                            extension(&element.expression)
                         };
                         self.assign(body, address, register, *width, value);
                     }
@@ -1107,12 +1110,13 @@ impl<'a> Printer<'a> {
                         location,
                         *access_width,
                         memory::Access::IntegerStore,
+                        second.is_some(),
                     )
                 {
-                    push(body, address, format!("{} = {value};", access.element(0)));
-                    if let Some(second) = second {
-                        let value = self.register(*second, *access_width);
-                        push(body, address, format!("{} = {value};", access.element(1)));
+                    let values = std::iter::once(value)
+                        .chain(second.map(|source| self.register(source, *access_width)));
+                    for (element, value) in access.zip(values) {
+                        push(body, address, format!("{} = {value};", element.expression));
                     }
                 } else if let Some(second) = second {
                     push(

@@ -1,3 +1,4 @@
+use super::records::{RecordField, RecordLayout, RecordTypes};
 use super::{DebugEntry, DebugFunction, DebugLocation, DebugType, DebugVariable, Storage, integer};
 use crate::decode::x86::Register;
 use anyhow::Result;
@@ -6,8 +7,10 @@ use gimli::{
 };
 use object::{Object, ObjectSection};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 type Data<'a> = EndianSlice<'a, gimli::LittleEndian>;
 type Reference = (usize, UnitOffset);
@@ -46,6 +49,7 @@ pub(super) fn read(image: &object::File<'_>) -> Result<Option<BTreeMap<u64, Debu
         units,
         x64: image.is_64(),
         arm64: image.architecture() == object::Architecture::Aarch64,
+        records: RefCell::default(),
     };
     Ok(Some(reader.functions()?))
 }
@@ -55,6 +59,7 @@ struct Reader<'a, 'd> {
     units: Vec<Unit<Data<'a>>>,
     x64: bool,
     arm64: bool,
+    records: RefCell<BTreeMap<Reference, Option<Arc<RecordLayout>>>>,
 }
 
 impl<'a> Reader<'a, '_> {
@@ -378,16 +383,109 @@ impl<'a> Reader<'a, '_> {
     }
 
     fn variable_type(&self, key: Reference, depth: usize) -> Result<Option<DebugType>> {
+        self.underlying_type(key, depth, RecordTypes::All)
+    }
+
+    fn underlying_type(
+        &self,
+        key: Reference,
+        depth: usize,
+        records: RecordTypes,
+    ) -> Result<Option<DebugType>> {
         let Some(referenced) = self
             .attr(key, gimli::DW_AT_type, 0)?
             .and_then(|(index, attr)| self.reference(index, attr))
         else {
             return Ok(None);
         };
-        self.ty(referenced, depth + 1)
+        self.type_with_layout(referenced, depth + 1, records)
     }
 
     fn ty(&self, key: Reference, depth: usize) -> Result<Option<DebugType>> {
+        self.type_with_layout(key, depth, RecordTypes::All)
+    }
+
+    fn record_layout(&self, key: Reference, size: u64, depth: usize) -> Option<Arc<RecordLayout>> {
+        if let Some(layout) = self.records.borrow().get(&key) {
+            return layout.clone();
+        }
+        // A placeholder prevents a malformed type cycle from reentering the layout.
+        self.records.borrow_mut().insert(key, None);
+        let layout = self
+            .record_fields(key, depth)
+            .ok()
+            .and_then(|fields| RecordLayout::new(size, fields));
+        self.records.borrow_mut().insert(key, layout.clone());
+        layout
+    }
+
+    fn record_fields(&self, key: Reference, depth: usize) -> Result<Vec<RecordField>> {
+        let mut tree = self.units[key.0].entries_tree(Some(key.1))?;
+        let mut children = tree.root()?.children();
+        let mut fields = Vec::new();
+        while let Some(node) = children.next()? {
+            let member = node.entry();
+            if member.tag() != gimli::DW_TAG_member
+                || member.attr_value(gimli::DW_AT_bit_size)?.is_some()
+                || member.attr_value(gimli::DW_AT_bit_offset)?.is_some()
+                || matches!(
+                    member.attr_value(gimli::DW_AT_declaration)?,
+                    Some(AttributeValue::Flag(true))
+                )
+                || matches!(
+                    member.attr_value(gimli::DW_AT_external)?,
+                    Some(AttributeValue::Flag(true))
+                )
+            {
+                continue;
+            }
+            let offset = match member.attr_value(gimli::DW_AT_data_bit_offset)? {
+                Some(bits) => bits
+                    .udata_value()
+                    .filter(|bits| bits % 8 == 0)
+                    .map(|bits| bits / 8),
+                None => match member.attr_value(gimli::DW_AT_data_member_location)? {
+                    Some(value) => self.member_offset(key.0, value),
+                    None => Some(0),
+                },
+            };
+            let member_key = (key.0, member.offset());
+            let Some(offset) = offset else { continue };
+            let Some(ty) = self.underlying_type(member_key, depth, RecordTypes::Embedded)? else {
+                continue;
+            };
+            if member
+                .attr_value(gimli::DW_AT_byte_size)?
+                .and_then(|attr| attr.udata_value())
+                .is_some_and(|size| Some(size) != ty.size)
+            {
+                continue;
+            }
+            let name = self.name(member_key)?.unwrap_or_default();
+            fields.extend(RecordField::new(name, offset, &ty));
+        }
+        Ok(fields)
+    }
+
+    fn member_offset(&self, unit: usize, value: AttributeValue<Data<'a>>) -> Option<u64> {
+        let expr = match value {
+            AttributeValue::Exprloc(expr) => expr,
+            AttributeValue::Block(bytes) => gimli::Expression(bytes),
+            _ => return value.udata_value(),
+        };
+        let mut operations = expr.operations(self.units[unit].encoding());
+        let Some(gimli::Operation::PlusConstant { value }) = operations.next().ok()? else {
+            return None;
+        };
+        operations.next().ok()?.is_none().then_some(value)
+    }
+
+    fn type_with_layout(
+        &self,
+        key: Reference,
+        depth: usize,
+        records: RecordTypes,
+    ) -> Result<Option<DebugType>> {
         if depth >= 24 {
             return Ok(None);
         }
@@ -397,7 +495,7 @@ impl<'a> Reader<'a, '_> {
             .attr_value(gimli::DW_AT_byte_size)?
             .and_then(|attr| attr.udata_value());
         let void = || DebugType::named("void", None, Some(0));
-        let underlying = || self.variable_type(key, depth);
+        let underlying = || self.underlying_type(key, depth, records);
         let ty = match entry.tag() {
             gimli::DW_TAG_base_type => {
                 let Some(name) = self.name(key)? else {
@@ -451,10 +549,12 @@ impl<'a> Reader<'a, '_> {
                     gimli::DW_TAG_rvalue_reference_type => "&&",
                     _ => "*",
                 };
-                underlying()?.unwrap_or_else(void).pointer(
-                    size.unwrap_or(u64::from(unit.encoding().address_size)),
-                    operator,
-                )
+                self.underlying_type(key, depth, records.pointee())?
+                    .unwrap_or_else(void)
+                    .pointer(
+                        size.unwrap_or(u64::from(unit.encoding().address_size)),
+                        operator,
+                    )
             }
             gimli::DW_TAG_const_type
             | gimli::DW_TAG_volatile_type
@@ -482,6 +582,8 @@ impl<'a> Reader<'a, '_> {
                 typedef.is_const = target.as_ref().is_some_and(|ty| ty.is_const);
                 typedef.pointee_size = target.as_ref().and_then(|ty| ty.pointee_size);
                 typedef.scalar_pointee = target.as_ref().and_then(|ty| ty.scalar_pointee);
+                typedef.record_layout = target.as_ref().and_then(|ty| ty.record_layout.clone());
+                typedef.pointee_const = target.as_ref().is_some_and(|ty| ty.pointee_const);
                 typedef.is_void = target.is_some_and(|ty| ty.is_void);
                 typedef
             }
@@ -505,7 +607,18 @@ impl<'a> Reader<'a, '_> {
                 } else {
                     None
                 };
-                DebugType::named(&format!("{keyword} {name}"), repr, size)
+                let mut ty = DebugType::named(&format!("{keyword} {name}"), repr, size);
+                if self.arm64
+                    && records != RecordTypes::NamesOnly
+                    && matches!(
+                        entry.tag(),
+                        gimli::DW_TAG_structure_type | gimli::DW_TAG_class_type
+                    )
+                    && let Some(size) = size.filter(|&size| size != 0)
+                {
+                    ty.record_layout = self.record_layout(key, size, depth);
+                }
+                ty
             }
             gimli::DW_TAG_array_type => {
                 let Some(mut element) = underlying()? else {

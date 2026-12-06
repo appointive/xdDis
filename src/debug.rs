@@ -1,4 +1,6 @@
 mod dwarf;
+mod records;
+use records::RecordLayout;
 mod ms_pdb;
 
 use crate::decode::x86::Register;
@@ -274,6 +276,8 @@ pub struct DebugType {
     pub(crate) size: Option<u64>,
     pub(crate) pointee_size: Option<u64>,
     pub(crate) scalar_pointee: Option<ScalarPointee>,
+    record_layout: Option<std::sync::Arc<RecordLayout>>,
+    pointee_const: bool,
     pub(crate) is_void: bool,
     pub(crate) float_bits: Option<u8>,
     pub(crate) neon_vector: bool,
@@ -329,6 +333,8 @@ impl DebugType {
             size,
             pointee_size: None,
             scalar_pointee: None,
+            record_layout: None,
+            pointee_const: false,
             is_void: name == "void",
             float_bits: None,
             neon_vector: false,
@@ -337,27 +343,35 @@ impl DebugType {
         }
     }
 
-    fn pointer(mut self, size: u64, operator: &str) -> Self {
-        self.scalar_pointee = if operator == "*" && !self.is_bool && !self.is_void {
-            let layout = match self.representation {
-                Some(ValueType::Signed(bits)) => Some((ScalarKind::Integer { signed: true }, bits)),
-                Some(ValueType::Unsigned(bits)) => {
-                    Some((ScalarKind::Integer { signed: false }, bits))
-                }
-                _ => self
-                    .float_bits
-                    .map(|bits| (ScalarKind::Float, u32::from(bits))),
-            };
-            layout.and_then(|(kind, bits)| {
-                (Some(u64::from(bits)) == self.size?.checked_mul(8)).then_some(ScalarPointee {
-                    kind,
-                    bits: u8::try_from(bits).ok()?,
-                    read_only: self.is_const,
-                })
-            })
-        } else {
-            None
+    fn scalar_storage(&self) -> Option<ScalarPointee> {
+        if self.is_bool || self.is_void {
+            return None;
+        }
+        let (kind, bits) = match self.representation {
+            Some(ValueType::Signed(bits)) => (ScalarKind::Integer { signed: true }, bits),
+            Some(ValueType::Unsigned(bits)) => (ScalarKind::Integer { signed: false }, bits),
+            _ => (ScalarKind::Float, u32::from(self.float_bits?)),
         };
+        (u64::from(bits) == self.size?.checked_mul(8)?).then_some(ScalarPointee {
+            kind,
+            bits: u8::try_from(bits).ok()?,
+            read_only: self.is_const,
+        })
+    }
+
+    pub(crate) fn pointed_record(&self, store: bool) -> Option<&RecordLayout> {
+        if self.representation != Some(ValueType::Pointer) || (store && self.pointee_const) {
+            return None;
+        }
+        self.record_layout.as_deref()
+    }
+
+    fn pointer(mut self, size: u64, operator: &str) -> Self {
+        self.scalar_pointee = (operator == "*").then(|| self.scalar_storage()).flatten();
+        if operator != "*" || self.representation.is_some() {
+            self.record_layout = None;
+        }
+        self.pointee_const = self.is_const;
         self.pointee_size = if operator == "*" && !self.is_void {
             self.size
         } else {
@@ -391,6 +405,8 @@ impl DebugType {
         self.representation = None;
         self.pointee_size = None;
         self.scalar_pointee = None;
+        self.record_layout = None;
+        self.pointee_const = false;
         self.float_bits = None;
         self.neon_vector = false;
         self.size = self

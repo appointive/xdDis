@@ -784,11 +784,17 @@ impl Printer<'_> {
                 }
                 let location = location.into();
                 let bits = destination.width.bits();
-                if let Some(access) =
-                    self.typed_memory(operation, &location, bits, super::memory::Access::FloatLoad)
-                {
-                    for (lane, register) in std::iter::once(destination).chain(second).enumerate() {
-                        self.assign_float(body, address, register, &access.element(lane));
+                if let Some(access) = self.typed_memory(
+                    operation,
+                    &location,
+                    bits,
+                    super::memory::Access::FloatLoad,
+                    second.is_some(),
+                ) {
+                    for (register, element) in
+                        std::iter::once(destination).chain(second).zip(access)
+                    {
+                        self.assign_float(body, address, register, &element.expression);
                     }
                 } else if let Some(second) = second {
                     let memory = self.memory(&location);
@@ -833,12 +839,13 @@ impl Printer<'_> {
                     &location,
                     bits,
                     super::memory::Access::FloatStore,
+                    second.is_some(),
                 ) {
-                    for (lane, register) in std::iter::once(source).chain(second).enumerate() {
+                    for (register, element) in std::iter::once(source).chain(second).zip(access) {
                         push(
                             body,
                             address,
-                            format!("{} = {};", access.element(lane), read(register)),
+                            format!("{} = {};", element.expression, read(register)),
                         );
                     }
                     return;

@@ -1,5 +1,5 @@
 use super::{Arm64Address, Arm64Operand, IrOperation, Printer, ValueType, cast, register_index};
-use crate::debug::ScalarKind;
+use crate::debug::{ScalarKind, ScalarPointee};
 
 #[derive(Clone, Copy)]
 pub(super) enum Access {
@@ -14,20 +14,39 @@ enum Index {
     Register(String),
 }
 
-pub(super) struct TypedAccess<'a> {
-    name: &'a str,
-    index: Index,
+pub(super) struct Element {
+    pub(super) expression: String,
     pub(super) signed: bool,
 }
 
-impl TypedAccess<'_> {
-    pub(super) fn element(&self, lane: usize) -> String {
-        let index = match &self.index {
+impl Access {
+    fn element(self, expression: String, pointee: ScalarPointee, bits: u8) -> Option<Element> {
+        let floating = matches!(self, Self::FloatLoad | Self::FloatStore);
+        if pointee.bits != bits
+            || (pointee.kind == ScalarKind::Float) != floating
+            || (self.store() && pointee.read_only)
+        {
+            return None;
+        }
+        Some(Element {
+            expression,
+            signed: matches!(pointee.kind, ScalarKind::Integer { signed: true }),
+        })
+    }
+
+    fn store(self) -> bool {
+        matches!(self, Self::IntegerStore | Self::FloatStore)
+    }
+}
+
+impl Index {
+    fn expression(&self, name: &str, lane: usize) -> String {
+        let index = match self {
             Index::Fixed(index) => (index + lane as i64).to_string(),
             Index::Register(index) if lane == 0 => index.clone(),
             Index::Register(index) => format!("{index} + {lane}"),
         };
-        format!("{}[{index}]", self.name)
+        format!("{name}[{index}]")
     }
 }
 
@@ -38,7 +57,8 @@ impl Printer<'_> {
         address: &Arm64Address,
         bits: u8,
         access: Access,
-    ) -> Option<TypedAccess<'_>> {
+        paired: bool,
+    ) -> Option<impl Iterator<Item = Element>> {
         let Arm64Address::Base {
             offset,
             index,
@@ -50,29 +70,53 @@ impl Printer<'_> {
         };
         let origin = operation.arm64_argument_address?;
         let parameter = self.parameter(usize::from(origin.register))?;
-        let pointee = parameter.source_type.as_ref()?.scalar_pointee?;
-        let floating = matches!(access, Access::FloatLoad | Access::FloatStore);
-        let store = matches!(access, Access::IntegerStore | Access::FloatStore);
-        if pointee.bits != bits
-            || (pointee.kind == ScalarKind::Float) != floating
-            || (store && pointee.read_only)
-        {
-            return None;
-        }
+        let ty = parameter.source_type.as_ref()?;
         let offset = origin.offset.checked_add(*offset)?;
         let size = i64::from(bits / 8);
-        let index = match index {
-            None if offset % size == 0 => Index::Fixed(offset / size),
-            Some(index) if offset == 0 => {
-                Index::Register(self.element_index(index, size.trailing_zeros() as u8)?)
-            }
-            _ => return None,
+        let name = &parameter.name;
+        let (first, second) = if let Some(record) = ty
+            .pointed_record(access.store())
+            .filter(|_| index.is_none())
+        {
+            let stride = i64::try_from(record.size).ok()?;
+            let field = |offset: i64| {
+                let element = offset.div_euclid(stride);
+                let (member, pointee) =
+                    record.scalar_field(offset.rem_euclid(stride) as u64, bits, access.store())?;
+                let expression = if element == 0 {
+                    format!("{name}->{member}")
+                } else {
+                    format!("{name}[{element}].{member}")
+                };
+                access.element(expression, pointee, bits)
+            };
+            (
+                field(offset)?,
+                if paired {
+                    Some(field(offset.checked_add(size)?)?)
+                } else {
+                    None
+                },
+            )
+        } else {
+            let pointee = ty.scalar_pointee?;
+            let index = match index {
+                None if offset % size == 0 => Index::Fixed(offset / size),
+                Some(index) if offset == 0 => {
+                    Index::Register(self.element_index(index, size.trailing_zeros() as u8)?)
+                }
+                _ => return None,
+            };
+            (
+                access.element(index.expression(name, 0), pointee, bits)?,
+                if paired {
+                    Some(access.element(index.expression(name, 1), pointee, bits)?)
+                } else {
+                    None
+                },
+            )
         };
-        Some(TypedAccess {
-            name: &parameter.name,
-            index,
-            signed: matches!(pointee.kind, ScalarKind::Integer { signed: true }),
-        })
+        Some(std::iter::once(first).chain(second))
     }
 
     fn element_index(&self, operand: &Arm64Operand, scale: u8) -> Option<String> {
